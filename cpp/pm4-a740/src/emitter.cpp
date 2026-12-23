@@ -2665,9 +2665,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 pstate.vs_dp_dwords = bin_ext_ptr
                     ? bin_ext_ptr->binning_vs_dp_dwords
                     : (ext2_ptr ? ext2_ptr->vs_driver_param_dwords : 0u);
-                if (bin_ext_ptr && bin_ext_ptr->binning_vfd_attr_count > 0u) {
+                const uint32_t bin_vfd_cnt =
+                    bin_ext_ptr ? (bin_ext_ptr->binning_vfd_attr_count & NM_BIN_VFD_ATTR_COUNT_MASK) : 0u;
+                if (bin_vfd_cnt > 0u) {
                     pstate.bin_vfd_active = true;
-                    pstate.bin_vfd_attr_count = std::min<uint32_t>(bin_ext_ptr->binning_vfd_attr_count, 16u);
+                    pstate.bin_vfd_attr_count = std::min<uint32_t>(bin_vfd_cnt, 16u);
                     std::memcpy(pstate.bin_vfd_dst_regid, bin_ext_ptr->binning_vfd_dst_regid,
                                 sizeof(pstate.bin_vfd_dst_regid));
                 } else {

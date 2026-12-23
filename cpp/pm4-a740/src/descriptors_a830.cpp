@@ -1078,7 +1078,8 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         A8XX_TEX_MEMOBJ_0_BASE_LO(static_cast<uint32_t>(pixel_va & 0xFFFFFFFFULL));
     out_dwords[1] =
         A8XX_TEX_MEMOBJ_1_BASE_HI(static_cast<uint32_t>((pixel_va >> 32u) & 0x1FFFFULL)) |
-        A8XX_TEX_MEMOBJ_1_TYPE(hw_type);
+        A8XX_TEX_MEMOBJ_1_TYPE(hw_type) |
+        A8XX_TEX_MEMOBJ_1_DEPTH(depth);
     out_dwords[2] =
         A8XX_TEX_MEMOBJ_2_WIDTH(params->width) |
         A8XX_TEX_MEMOBJ_2_HEIGHT(params->height) |
@@ -1115,7 +1116,6 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         return NM_EMIT_OK;
     }
 
-    out_dwords[1] |= A8XX_TEX_MEMOBJ_1_DEPTH(depth);
     out_dwords[6] |= A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET(pitchalign_rel);
     out_dwords[7] = A8XX_TEX_MEMOBJ_7_ARRAY_SLICE_OFFSET(array_pitch);
 

@@ -604,6 +604,16 @@ typedef struct NmRenderPipelineExt2Payload {
     uint32_t reserved1;
 } NmRenderPipelineExt2Payload;
 
+/* NmRenderPipelineBinningExtPayload::binning_vfd_attr_count bit layout:
+ *   bits [15:0]  : binning VFD attribute count (0..16)
+ *   bit  [16]    : NM_BIN_VFD_FLAG_HAS_SIDEBAND — bits [19:17] carry binning VS PC_VS_INPUT_CNTL.SIDEBAND_CNT
+ *   bits [19:17] : binning VS sideband_cnt (0..7, matching binning_sds_va's VFD_CNTL_1)
+ */
+#define NM_BIN_VFD_ATTR_COUNT_MASK   UINT32_C(0x0000FFFF)
+#define NM_BIN_VFD_FLAG_HAS_SIDEBAND UINT32_C(0x00010000)
+#define NM_BIN_VFD_SIDEBAND_SHIFT    17u
+#define NM_BIN_VFD_SIDEBAND_MASK     UINT32_C(0x7)
+
 /* Optional position-only VSC binning VS override appended after NmRenderPipelineExt2Payload. */
 typedef struct NmRenderPipelineBinningExtPayload {
     uint64_t binning_sds_va;

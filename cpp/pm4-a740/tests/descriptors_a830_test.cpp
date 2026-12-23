@@ -148,6 +148,7 @@ void test_texture_descriptors_and_ubwc_gate() {
     nv12.chroma_midpoint_x = 1u;
     nv12.chroma_midpoint_y = 1u;
     assert(nm_a830_pack_texture_descriptor(&nv12, d) == NM_EMIT_OK);
+    assert((d[1] & A8XX_TEX_MEMOBJ_1_DEPTH__MASK) == A8XX_TEX_MEMOBJ_1_DEPTH(1u));
     assert((d[4] & A8XX_TEX_MEMOBJ_4_BASE_U_LO__MASK) == A8XX_TEX_MEMOBJ_4_BASE_U_LO(0x00100000u));
     assert((d[5] & A8XX_TEX_MEMOBJ_5_BASE_U_HI__MASK) == A8XX_TEX_MEMOBJ_5_BASE_U_HI(1u));
     assert(d[7] == (A8XX_TEX_MEMOBJ_7_UV_OFFSET_H(0.25f) | A8XX_TEX_MEMOBJ_7_UV_OFFSET_V(0.25f)));

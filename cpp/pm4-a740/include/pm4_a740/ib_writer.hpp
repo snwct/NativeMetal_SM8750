@@ -134,6 +134,7 @@ struct PersistentComputeState {
     uint32_t pvtmem_total_size = 0;
     uint32_t pvtmem_stack_offset = 0;
     NmResourceToken shader_token{};
+    NmResourceToken pvtmem_token{};
     uint64_t bindless_va[8] = {};
     NmResourceToken bindless_tokens[8] = {};
 };

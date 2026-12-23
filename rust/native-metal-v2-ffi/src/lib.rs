@@ -9508,7 +9508,8 @@ pub extern "C" fn nm_v2_cached_render_pipeline_create(
             ));
         }
         let mut vfd_dst = [0x00FCu16; 16];
-        let cnt = (bnd.binning_vfd_attr_count as usize).min(16);
+        let cnt = ((bnd.binning_vfd_attr_count & 0xFFFF) as usize).min(16);
+        let sideband_bits = bnd.binning_vfd_attr_count & 0x000F_0000;
         if cnt > 0 && !bnd.binning_vfd_dst_regid.is_null() {
             let s = unsafe { core::slice::from_raw_parts(bnd.binning_vfd_dst_regid, cnt) };
             vfd_dst[..cnt].copy_from_slice(s);
@@ -9518,7 +9519,7 @@ pub extern "C" fn nm_v2_cached_render_pipeline_create(
             binning_sds_dwords: bnd.binning_sds_dwords,
             binning_vs_dp_offset: bnd.binning_vs_dp_offset,
             binning_vs_dp_dwords: bnd.binning_vs_dp_dwords,
-            binning_vfd_attr_count: cnt as u32,
+            binning_vfd_attr_count: (cnt as u32) | sideband_bits,
             binning_vfd_dst_regid: vfd_dst,
         })
     } else {
@@ -10356,7 +10357,8 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                         ));
                     }
                     let mut vfd_dst = [0x00FCu16; 16];
-                    let cnt = (bnd.binning_vfd_attr_count as usize).min(16);
+                    let cnt = ((bnd.binning_vfd_attr_count & 0xFFFF) as usize).min(16);
+                    let sideband_bits = bnd.binning_vfd_attr_count & 0x000F_0000;
                     if cnt > 0 && !bnd.binning_vfd_dst_regid.is_null() {
                         let s = unsafe { core::slice::from_raw_parts(bnd.binning_vfd_dst_regid, cnt) };
                         vfd_dst[..cnt].copy_from_slice(s);
@@ -10366,7 +10368,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                         binning_sds_dwords: bnd.binning_sds_dwords,
                         binning_vs_dp_offset: bnd.binning_vs_dp_offset,
                         binning_vs_dp_dwords: bnd.binning_vs_dp_dwords,
-                        binning_vfd_attr_count: cnt as u32,
+                        binning_vfd_attr_count: (cnt as u32) | sideband_bits,
                         binning_vfd_dst_regid: vfd_dst,
                     })
                 } else {

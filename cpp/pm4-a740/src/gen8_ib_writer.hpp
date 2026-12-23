@@ -249,7 +249,17 @@ public:
         return compute_state_;
     }
     void set_compute_state(const PersistentComputeState &cs) {
+        uint64_t saved_va[8]{};
+        NmResourceToken saved_tok[8]{};
+        std::memcpy(saved_va, compute_state_.bindless_va, sizeof(saved_va));
+        std::memcpy(saved_tok, compute_state_.bindless_tokens, sizeof(saved_tok));
         compute_state_ = cs;
+        for (uint32_t s = 0u; s < 8u; ++s) {
+            if (compute_state_.bindless_va[s] == 0ULL && saved_va[s] != 0ULL) {
+                compute_state_.bindless_va[s] = saved_va[s];
+                compute_state_.bindless_tokens[s] = saved_tok[s];
+            }
+        }
     }
     void set_compute_bindless(uint32_t slot, uint64_t va, const NmResourceToken &tok) {
         if (slot < 8u) {
@@ -483,29 +493,37 @@ public:
             case CP_EXEC_CS:
             case CP_EXEC_CS_INDIRECT:
                 dirty_uche_ = true;
+                stale_uche_read_ = true;
                 has_prior_work_ = true;
                 sysmem_fast_chain_ = false;
                 break;
             case CP_BLIT:
                 dirty_ccu_ = true;
                 dirty_blit_ = true;
+                stale_ccu_color_read_ = true;
+                stale_uche_read_ = true;
                 has_prior_work_ = true;
                 sysmem_fast_chain_ = false;
                 break;
             case CP_DRAW_INDX_OFFSET:
             case CP_DRAW_INDIRECT_MULTI:
                 dirty_ccu_ = true;
+                stale_ccu_color_read_ = true;
+                stale_uche_read_ = true;
                 if (!in_pass() || pass_has_depth_) {
                     dirty_ccu_depth_ = true;
+                    stale_ccu_depth_read_ = true;
                 }
                 if (!in_pass() || pass_has_uav_write_) {
                     dirty_uche_ = true;
+                    stale_uche_read_ = true;
                 }
                 has_prior_work_ = true;
                 break;
             case CP_MEM_WRITE:
             case CP_MEM_TO_MEM:
                 dirty_cp_mem_ = true;
+                stale_uche_read_ = true;
                 has_prior_work_ = true;
                 break;
             default:
@@ -520,10 +538,12 @@ public:
         }
         for (size_t i = 0u; i < count; ++i) {
             const uint32_t reg = pairs[i].first;
-            // A2D blit-domain registers (0x8400..0x85FF, e.g. GRAS_A2D_SCISSOR_TL/BR 0x8507..0x8508)
-            // are non-context registers on Gen8 and hang the CP if packed into CP_CONTEXT_REG_BUNCH.
-            if (reg == 0u || reg > 0xFFFFu ||
-                (reg >= 0x8400u && reg <= 0x85FFu) ||
+            // Gen8 CP_CONTEXT_REG_BUNCH strictly forbids non-context, A2D, and debug/perfctr
+            // registers: hardware context banks are 0x8000..0xBFFF with bit 10 (0x0400) == 0,
+            // excluding non-context TPL1 window 0xB2C0..0xB2CF and CP_PROTECT ranges.
+            if (reg < 0x8000u || reg >= 0xC000u ||
+                (reg & 0x0400u) != 0u ||
+                (reg >= 0xB2C0u && reg <= 0xB2CFu) ||
                 is_reg_write_protected(reg)) {
                 return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
             }
@@ -557,14 +577,19 @@ public:
 
     void mark_ccu_depth_dirty() {
         dirty_ccu_depth_ = true;
+        stale_ccu_depth_read_ = true;
+        stale_uche_read_ = true;
         has_prior_work_ = true;
     }
     void mark_ccu_color_dirty() {
         dirty_ccu_ = true;
+        stale_ccu_color_read_ = true;
+        stale_uche_read_ = true;
         has_prior_work_ = true;
     }
     void mark_uche_dirty() {
         dirty_uche_ = true;
+        stale_uche_read_ = true;
         has_prior_work_ = true;
     }
 
@@ -583,9 +608,11 @@ public:
             if (invalidate_reads) {
                 st = emit_event(CCU_INVALIDATE_COLOR);
                 if (st != NM_EMIT_OK) return st;
-                if (clean_depth || dirty_ccu_depth_) {
+                stale_ccu_color_read_ = false;
+                if (clean_depth || dirty_ccu_depth_ || stale_ccu_depth_read_) {
                     st = emit_event(CCU_INVALIDATE_DEPTH);
                     if (st != NM_EMIT_OK) return st;
+                    stale_ccu_depth_read_ = false;
                 }
             }
             dirty_ccu_ = false;
@@ -600,6 +627,7 @@ public:
         if (invalidate_reads) {
             st = emit_event(CACHE_INVALIDATE7);
             if (st != NM_EMIT_OK) return st;
+            stale_uche_read_ = false;
         }
         st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0u);
         if (st != NM_EMIT_OK) return st;
@@ -607,11 +635,9 @@ public:
         return emit_wfi();
     }
 
-    // Domain-aware inter-pass barrier for A830: skips Depth CCU flush/invalidate on color-only
-    // passes, skips all 5 CCU events on pure Compute/SP barriers when CCU/Blit are clean, and
-    // elides redundant back-to-back full flushes immediately following a GMEM epilogue when no
-    // untracked explicit barrier is requested. Respects A830 ubwc_coherency_quirk whenever
-    // UCHE or UBWC writes are active.
+    // Domain-aware inter-pass barrier for A830: tracks write-dirty and read-stale cache domains
+    // separately so flush-only barriers (e.g. NM_CMD_PRESENT_SCANOUT) never cause subsequent
+    // read-invalidation barriers to silently skip CACHE_INVALIDATE7 / CCU_INVALIDATE_*.
     NmEmitStatus emit_barrier_ex(bool flush_writes, bool invalidate_reads,
                                  uint32_t src_stages, uint32_t dst_stages,
                                  uint32_t resource_hints) {
@@ -619,8 +645,11 @@ public:
         const bool is_explicit_untracked = (resource_hints & 128u) != 0u;
         const bool has_ubwc_hint = (resource_hints & 2u) != 0u;
         const bool any_ccu_dirty = dirty_ccu_ || dirty_ccu_depth_ || dirty_blit_;
-        if (has_prior_work_ && !any_dirty() && !is_explicit_untracked) {
-            // Prior pass/epilogue already flushed & invalidated all dirty cache domains.
+        const bool do_inv_reads = invalidate_reads || !flush_writes;
+        const bool any_read_stale =
+            do_inv_reads && (stale_uche_read_ || stale_ccu_color_read_ || stale_ccu_depth_read_);
+        if (has_prior_work_ && !any_dirty() && !any_read_stale && !is_explicit_untracked) {
+            // Prior pass/epilogue already flushed & invalidated all dirty/stale cache domains.
             return NM_EMIT_OK;
         }
         // Preserve conservative full barrier when no prior work was observed in this segment
@@ -633,39 +662,42 @@ public:
         }
         constexpr uint32_t kSpStages = NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
         const bool pure_sp_src =
-            (src_stages != 0u) && ((src_stages & ~kSpStages) == 0u) && !any_ccu_dirty;
-        const bool do_clean_ccu = !pure_sp_src && (dirty_ccu_ || dirty_blit_ || dirty_ccu_depth_);
-        const bool do_clean_depth = dirty_ccu_depth_;
+            (src_stages != 0u) && ((src_stages & ~kSpStages) == 0u) &&
+            !any_ccu_dirty && !stale_ccu_color_read_ && !stale_ccu_depth_read_;
+        const bool do_clean_ccu_color = !pure_sp_src && (dirty_ccu_ || dirty_blit_);
+        const bool do_clean_ccu_depth = !pure_sp_src && dirty_ccu_depth_;
+        const bool do_inv_ccu_color =
+            do_inv_reads && !pure_sp_src && (do_clean_ccu_color || stale_ccu_color_read_);
+        const bool do_inv_ccu_depth =
+            do_inv_reads && !pure_sp_src && (do_clean_ccu_depth || stale_ccu_depth_read_);
         const bool do_flush_uche =
             (flush_writes || !invalidate_reads) &&
-            (dirty_uche_ || has_ubwc_hint || (src_stages == 0u && !do_clean_ccu));
-        const bool do_inv_reads = invalidate_reads || !flush_writes;
+            (dirty_uche_ || has_ubwc_hint ||
+             (src_stages == 0u && !do_clean_ccu_color && !do_clean_ccu_depth && any_dirty()));
 
         NmEmitStatus st = NM_EMIT_OK;
-        if (do_clean_ccu) {
-            if (dirty_ccu_ || dirty_blit_) {
-                st = emit_event(CCU_CLEAN_COLOR);
-                if (st != NM_EMIT_OK) return st;
-                st = emit_event(CCU_RESOLVE_CLEAN);
-                if (st != NM_EMIT_OK) return st;
-            }
-            if (do_clean_depth) {
-                st = emit_event(CCU_CLEAN_DEPTH);
-                if (st != NM_EMIT_OK) return st;
-            }
-            if (do_inv_reads) {
-                if (dirty_ccu_ || dirty_blit_) {
-                    st = emit_event(CCU_INVALIDATE_COLOR);
-                    if (st != NM_EMIT_OK) return st;
-                }
-                if (do_clean_depth) {
-                    st = emit_event(CCU_INVALIDATE_DEPTH);
-                    if (st != NM_EMIT_OK) return st;
-                }
-            }
+        if (do_clean_ccu_color) {
+            st = emit_event(CCU_CLEAN_COLOR);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_event(CCU_RESOLVE_CLEAN);
+            if (st != NM_EMIT_OK) return st;
             dirty_ccu_ = false;
-            dirty_ccu_depth_ = false;
             dirty_blit_ = false;
+        }
+        if (do_clean_ccu_depth) {
+            st = emit_event(CCU_CLEAN_DEPTH);
+            if (st != NM_EMIT_OK) return st;
+            dirty_ccu_depth_ = false;
+        }
+        if (do_inv_ccu_color) {
+            st = emit_event(CCU_INVALIDATE_COLOR);
+            if (st != NM_EMIT_OK) return st;
+            stale_ccu_color_read_ = false;
+        }
+        if (do_inv_ccu_depth) {
+            st = emit_event(CCU_INVALIDATE_DEPTH);
+            if (st != NM_EMIT_OK) return st;
+            stale_ccu_depth_read_ = false;
         }
         if (do_flush_uche) {
             st = emit_event(CACHE_CLEAN);
@@ -675,6 +707,7 @@ public:
         if (do_inv_reads) {
             st = emit_event(CACHE_INVALIDATE7);
             if (st != NM_EMIT_OK) return st;
+            stale_uche_read_ = false;
         }
         st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0u);
         if (st != NM_EMIT_OK) return st;
@@ -828,7 +861,6 @@ public:
             {rb_lrz2.reg, static_cast<uint32_t>(rb_lrz2.value)},
             {pc_980b.reg, static_cast<uint32_t>(pc_980b.value)},
             {pc_mode.reg, static_cast<uint32_t>(pc_mode.value)},
-            {REG_A6XX_SP_PERFCTR_SHADER_MASK, 0x3fu},
             {sp_usize.reg, static_cast<uint32_t>(sp_usize.value)},
             {vfd_mode.reg, static_cast<uint32_t>(vfd_mode.value)},
             {gras_mode.reg, static_cast<uint32_t>(gras_mode.value)},
@@ -850,7 +882,6 @@ public:
             {sp_vs_vgs.reg, static_cast<uint32_t>(sp_vs_vgs.value)},
             {sp_ps_vgs.reg, static_cast<uint32_t>(sp_ps_vgs.value)},
             {vpc_unk.reg, static_cast<uint32_t>(vpc_unk.value)},
-            {rb_a2d_ap.reg, static_cast<uint32_t>(rb_a2d_ap.value)},
             {gfx_bl_inv.reg, static_cast<uint32_t>(gfx_bl_inv.value)},
             {vpc_attr_sz.reg, static_cast<uint32_t>(vpc_attr_sz.value)},
             {vpc_attr_base.reg, static_cast<uint32_t>(vpc_attr_base.value)},
@@ -862,7 +893,14 @@ public:
             {vpc_bv_pos_sz.reg, static_cast<uint32_t>(vpc_bv_pos_sz.value)},
             {pc_bv_pos_sz.reg, static_cast<uint32_t>(pc_bv_pos_sz.value)},
         };
-        return emit_context_reg_bunch(init_3d, sizeof(init_3d) / sizeof(init_3d[0]));
+        NmEmitStatus st = emit_context_reg_bunch(init_3d, sizeof(init_3d) / sizeof(init_3d[0]));
+        if (st != NM_EMIT_OK) return st;
+        // Non-context registers (bit 10 == 1: SP_PERFCTR_SHADER_MASK 0xAE0F and
+        // RB_A2D_DEST_BUFFER_ARRAY_PITCH 0x8C34) MUST use PKT4, never CP_CONTEXT_REG_BUNCH.
+        const uint32_t perf_mask = 0x3fu;
+        st = emit_pkt4(REG_A6XX_SP_PERFCTR_SHADER_MASK, &perf_mask, 1u);
+        if (st != NM_EMIT_OK) return st;
+        return emit_reg32(rb_a2d_ap);
     }
 
     NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count) {
@@ -874,6 +912,9 @@ public:
         dirty_ccu_ = true;
         dirty_ccu_depth_ = true;
         dirty_uche_ = true;
+        stale_ccu_color_read_ = true;
+        stale_ccu_depth_read_ = true;
+        stale_uche_read_ = true;
         return NM_EMIT_OK;
     }
 
@@ -914,6 +955,9 @@ public:
         dirty_ccu_ = true;
         dirty_ccu_depth_ = true;
         dirty_uche_ = true;
+        stale_ccu_color_read_ = true;
+        stale_ccu_depth_read_ = true;
+        stale_uche_read_ = true;
         return NM_EMIT_OK;
     }
 
@@ -968,7 +1012,8 @@ public:
     NmEmitStatus emit_compute_pipeline_state(const PersistentComputeState &state) {
         if (state.shared_size_blocks > 31u || state.ntex > 255u || state.nsamp > 31u ||
             state.nuav > 127u || state.constlen_vec4s > 512u || state.full_regs > 63u ||
-            state.half_regs > 63u || state.branchstack > 64u) {
+            state.half_regs > 63u || state.branchstack > 64u ||
+            state.pvtmem_hw_stack_size > 0xFFu) {
             return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
         }
         uint32_t eff_stack_offset = state.pvtmem_stack_offset;
@@ -1004,13 +1049,18 @@ public:
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
 
+        const uint32_t aligned_constlen = (state.constlen_vec4s + 3u) & ~3u;
+        if (aligned_constlen > 512u) {
+            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+        }
+
         constexpr enum a6xx_threadsize kCsThrsz = THREAD128;
         enum a6xx_const_ram_mode ram_mode = CONSTLEN_128;
-        if (state.constlen_vec4s > 256u) {
+        if (aligned_constlen > 256u) {
             ram_mode = CONSTLEN_512;
-        } else if (state.constlen_vec4s > 192u) {
+        } else if (aligned_constlen > 192u) {
             ram_mode = CONSTLEN_256;
-        } else if (state.constlen_vec4s > 128u) {
+        } else if (aligned_constlen > 128u) {
             ram_mode = CONSTLEN_192;
         }
 
@@ -1022,7 +1072,7 @@ public:
         );
         const auto cs_const_cfg = SP_CS_CONST_CONFIG(
             A8XX,
-            .constlen = state.constlen_vec4s,
+            .constlen = aligned_constlen,
             .enabled = true,
             .read_imm_shared_consts = true,
         );
@@ -1169,6 +1219,9 @@ private:
         dirty_blit_ = false;
         dirty_uche_ = false;
         dirty_cp_mem_ = false;
+        stale_ccu_color_read_ = false;
+        stale_ccu_depth_read_ = false;
+        stale_uche_read_ = false;
         has_prior_work_ = false;
         sysmem_fast_chain_ = false;
         sysmem_fast_gras_sc_ = 0u;
@@ -1273,6 +1326,10 @@ private:
                 st = add_bo_ref(compute_state_.shader_token);
                 if (st != NM_EMIT_OK) return st;
             }
+            if (compute_state_.pvtmem_token.id != 0ULL) {
+                st = add_bo_ref(compute_state_.pvtmem_token);
+                if (st != NM_EMIT_OK) return st;
+            }
             st = emit_compute_pipeline_state(compute_state_);
             if (st != NM_EMIT_OK) return st;
             for (uint32_t slot = 0u; slot < 8u; ++slot) {
@@ -1318,6 +1375,9 @@ private:
     bool dirty_blit_ = false;
     bool dirty_uche_ = false;
     bool dirty_cp_mem_ = false;
+    bool stale_ccu_color_read_ = false;
+    bool stale_ccu_depth_read_ = false;
+    bool stale_uche_read_ = false;
     bool has_prior_work_ = false;
     bool pass_has_depth_ = false;
     bool pass_has_uav_write_ = false;

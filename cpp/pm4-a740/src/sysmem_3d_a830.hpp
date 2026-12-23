@@ -63,7 +63,8 @@ NmEmitStatus emit_render_pipeline_state_binning_dynamic(
     Gen8IbWriter &writer, const NmRenderPipelinePayload &pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
     const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
-    const NmRenderPipelineExt2Payload *ext2 = nullptr);
+    const NmRenderPipelineExt2Payload *ext2 = nullptr,
+    uint32_t sideband_override = UINT32_MAX);
 
 // Compute A8XX PC_VS_INPUT_CNTL.SIDEBAND_CNT from VS system-value VFD register IDs.
 uint32_t compute_vs_sideband_cnt(const NmRenderPipelinePayload &pl);

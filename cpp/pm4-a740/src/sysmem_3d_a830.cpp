@@ -2570,7 +2570,8 @@ NmEmitStatus emit_render_pipeline_state_binning_impl(
     const NmRenderPipelineLinkageExtPayload *link_ext,
     const NmRenderPipelineExt2Payload *ext2,
     bool emit_immutable,
-    bool emit_dynamic) {
+    bool emit_dynamic,
+    uint32_t sideband_override = UINT32_MAX) {
     if (pl.vs_va == 0ULL || (pl.vs_va & 0x7FULL) != 0ULL) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
@@ -2709,7 +2710,8 @@ NmEmitStatus emit_render_pipeline_state_binning_impl(
         A8XX, .stride_in_vpc = vpc_stride, .psize = has_psize,
         .layer = (layer_loc != 255u), .view = (viewport_loc != 255u), .clip_mask = clip_mask);
     const auto pc_stereo = PC_STEREO_RENDERING_CNTL(A8XX, .disablemultipos = true, .views = 1u);
-    const uint32_t vs_sideband_cnt = compute_vs_sideband_cnt(pl);
+    const uint32_t vs_sideband_cnt =
+        (sideband_override != UINT32_MAX) ? (sideband_override & 0x7u) : compute_vs_sideband_cnt(pl);
     const auto pc_vs_in = PC_VS_INPUT_CNTL(A8XX, .instr_cnt = 0u, .sideband_cnt = vs_sideband_cnt);
 
     const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = 0u, .decode_cnt = 0u);
@@ -2915,8 +2917,10 @@ NmEmitStatus emit_render_pipeline_state_binning_dynamic(
     Gen8IbWriter &writer, const NmRenderPipelinePayload &pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext,
     const NmRenderPipelineLinkageExtPayload *link_ext,
-    const NmRenderPipelineExt2Payload *ext2) {
-    return emit_render_pipeline_state_binning_impl(writer, pl, mrt_ext, link_ext, ext2, false, true);
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t sideband_override) {
+    return emit_render_pipeline_state_binning_impl(
+        writer, pl, mrt_ext, link_ext, ext2, false, true, sideband_override);
 }
 
 NmEmitStatus emit_viewports_scissors_state(Gen8IbWriter &writer,

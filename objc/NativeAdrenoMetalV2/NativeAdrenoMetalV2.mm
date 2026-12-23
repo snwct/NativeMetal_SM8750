@@ -48523,7 +48523,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                             pso->_binningSdsEpoch = binSdsSlab->_epoch;
                             pso->_binningVsDpOffset = binExt2.vs_driver_param_offset_vec4;
                             pso->_binningVsDpDwords = binExt2.vs_driver_param_dwords;
-                            pso->_binningVfdAttrCount = attrCount;
+                            const uint32_t binSidebandCnt =
+                                ((binVs->_vfdVertexRegid != 0xFCu && binVs->_vfdVertexRegid <= 0xFFu) ? 1u : 0u) +
+                                ((binVs->_vfdInstanceRegid != 0xFCu && binVs->_vfdInstanceRegid <= 0xFFu) ? 1u : 0u);
+                            pso->_binningVfdAttrCount =
+                                (attrCount & NM_BIN_VFD_ATTR_COUNT_MASK) |
+                                NM_BIN_VFD_FLAG_HAS_SIDEBAND |
+                                ((binSidebandCnt & NM_BIN_VFD_SIDEBAND_MASK) << NM_BIN_VFD_SIDEBAND_SHIFT);
                             const NmAirReflection &bvr = binVs->_airCompiled.reflection;
                             uint32_t binActiveAttrs = 0u;
                             for (uint32_t ai = 0u; ai < attrCount && ai < 16u; ++ai) {
