@@ -716,6 +716,36 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         )
 
 
+def run_binary_archive_codec_tests(repo_root: Path) -> None:
+    objc_dir = repo_root / "objc/NativeAdrenoMetalV2"
+    air_dir = repo_root / "cpp/air-to-nir"
+    with tempfile.TemporaryDirectory() as td:
+        bin_path = Path(td) / "nmv2_binary_archive_codec_test"
+        sources = [
+            str(objc_dir / "NMV2BinaryArchiveCodec.cpp"),
+            str(objc_dir / "tests/nmv2_binary_archive_codec_test.cpp"),
+        ]
+        if sys.platform != "darwin":
+            sources.append(str(air_dir / "src/mtlb_parser.cpp"))
+        cmd = [
+            "g++",
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DNM_V2_HOST_TEST=1",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            f"-I{objc_dir}",
+            f"-I{air_dir / 'include'}",
+            *sources,
+            "-o",
+            str(bin_path),
+        ]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(bin_path)], check=True)
+
+
 def run_descriptors_a830_tests(repo_root: Path) -> None:
     pm4_dir = repo_root / "cpp/pm4-a740"
     with tempfile.TemporaryDirectory() as td:
@@ -982,6 +1012,7 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
 
 def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
+    run_binary_archive_codec_tests(repo_root)
     run_descriptors_a830_tests(repo_root)
     run_pm4_a830_tests(repo_root)
     run_pm4_a740_tests(repo_root)
