@@ -6384,7 +6384,7 @@ mod tests {
             }
         );
 
-        // Scanout constraints for A830 (OPD2413 Sm8750Dpu: 3392x2400 linear BGRA8, 64B aligned, no UBWC direct).
+        // Scanout constraints for A830 (OPD2413 Sm8750Dpu: 3392x2400 linear BGRA8 or approved UBWC 5.0).
         let mut a830_fb = make_buffer_desc(
             9002,
             ADRENO740_VA_START,
@@ -6402,8 +6402,25 @@ mod tests {
 
         let mut a830_ubwc_fb = a830_fb;
         a830_ubwc_fb.layout = ImageLayout::Ubwc4 as u16;
-        a830_ubwc_fb.visibility.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+        // Missing UBWC_APPROVED_BY_BACKEND must fail closed.
         assert!(validate_scanout_target_for_chip(ADRENO830_CHIP_ID, &a830_ubwc_fb).is_err());
+        a830_ubwc_fb.visibility.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+        // Undersized backing (linear size < UBWC 5.0 total_bo_bytes) must fail closed.
+        let u5_fb = compute_ubwc_layout_for_chip(
+            ADRENO830_CHIP_ID,
+            ADRENO830_SCANOUT_WIDTH,
+            ADRENO830_SCANOUT_HEIGHT,
+            PixelFormat::Bgra8Unorm as u16,
+            1,
+            1,
+            1,
+        )
+        .unwrap();
+        a830_ubwc_fb.gpu_addr.size_bytes = u5_fb.total_bo_bytes - 4096;
+        assert!(validate_scanout_target_for_chip(ADRENO830_CHIP_ID, &a830_ubwc_fb).is_err());
+        // Approved + properly sized UBWC 5.0 scanout passes.
+        a830_ubwc_fb.gpu_addr.size_bytes = u5_fb.total_bo_bytes;
+        assert!(validate_scanout_target_for_chip(ADRENO830_CHIP_ID, &a830_ubwc_fb).is_ok());
 
         // PipelineCacheKey isolates A740 vs A750 vs A830 digests deterministically.
         let mut key = PipelineCacheKeyInput {

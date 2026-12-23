@@ -1102,12 +1102,19 @@ impl ResourceRegistry {
         Ok(())
     }
 
-    /// Read-only precheck verifying that `root_id` is a live root `ExternalIoSurface`
-    /// eligible for in-place scanout layout rebinding before backend state is mutated.
-    pub fn can_rebind_scanout_subtree_layout(&self, root_id: u64) -> Result<(), ResourceError> {
-        let Some(root) = self.resources.get(&root_id) else {
+    /// Read-only precheck verifying that `root_token` is a live, unleased root `ExternalIoSurface`
+    /// whose live child views satisfy all target-layout invariants before backend state is mutated.
+    pub fn can_rebind_scanout_subtree_layout(
+        &self,
+        root_token: NmResourceToken,
+        new_layout: u16,
+    ) -> Result<(), ResourceError> {
+        let Some(root) = self.resources.get(&root_token.id) else {
             return Err(ResourceError::InvalidToken);
         };
+        if root.descriptor.token != root_token {
+            return Err(ResourceError::InvalidToken);
+        }
         if root.state != ResourceLifecycleState::Live {
             return Err(ResourceError::ResourceNotLive(root.descriptor.token));
         }
@@ -1116,6 +1123,32 @@ impl ResourceRegistry {
         {
             return Err(ResourceError::InvalidToken);
         }
+        let want_ubwc = new_layout == native_metal_schema::ImageLayout::Ubwc4 as u16;
+        let root_tok = root.root_token;
+        let root_va = root.descriptor.gpu_addr.va;
+        let root_w = root.descriptor.width;
+        let root_h = root.descriptor.height;
+        let root_stride = root.descriptor.stride_bytes;
+        for r in self.resources.values() {
+            if r.state != ResourceLifecycleState::Live || r.root_token != root_tok {
+                continue;
+            }
+            if r.active_leases != 0 {
+                return Err(ResourceError::UseBeforeRetire);
+            }
+            if want_ubwc {
+                let is_bgra8 = r.descriptor.pixel_format == native_metal_schema::PixelFormat::Bgra8Unorm as u16
+                    || r.descriptor.pixel_format == native_metal_schema::PixelFormat::Bgra8UnormSrgb as u16;
+                if !is_bgra8
+                    || r.descriptor.gpu_addr.va != root_va
+                    || r.descriptor.width != root_w
+                    || r.descriptor.height != root_h
+                    || r.descriptor.stride_bytes != root_stride
+                {
+                    return Err(ResourceError::InvalidToken);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1123,12 +1156,13 @@ impl ResourceRegistry {
     /// between `ImageLayout::Linear` and `ImageLayout::Ubwc4` during runtime DPU mode toggles.
     pub fn rebind_scanout_subtree_layout(
         &mut self,
-        root_id: u64,
+        root_token: NmResourceToken,
         new_layout: u16,
         ubwc_approved: bool,
+        gmem_approved: bool,
     ) -> Result<(), ResourceError> {
-        self.can_rebind_scanout_subtree_layout(root_id)?;
-        let root_tok = self.resources[&root_id].root_token;
+        self.can_rebind_scanout_subtree_layout(root_token, new_layout)?;
+        let root_tok = self.resources[&root_token.id].root_token;
         for r in self.resources.values_mut() {
             if r.state != ResourceLifecycleState::Live || r.root_token != root_tok {
                 continue;
@@ -1142,6 +1176,13 @@ impl ResourceRegistry {
             } else {
                 r.descriptor.visibility.capability_flags &=
                     !native_metal_schema::visibility_flags::UBWC_APPROVED_BY_BACKEND;
+            }
+            if gmem_approved {
+                r.descriptor.visibility.capability_flags |=
+                    native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND;
+            } else {
+                r.descriptor.visibility.capability_flags &=
+                    !native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND;
             }
         }
         Ok(())

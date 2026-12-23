@@ -2314,6 +2314,12 @@ pub extern "C" fn nm_v2_device_display_hold(
         if dev.is_null() || op > backend_xnu_adreno::abi::display_hold_op::NOTE_SYNC {
             return NM_V2_ERR_INVALID_ARG;
         }
+        if op == backend_xnu_adreno::abi::display_hold_op::TAKE_OR_END
+            && ticket == 0
+            && out_ticket.is_null()
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
         if !out_ticket.is_null() {
             unsafe {
                 *out_ticket = 0;
@@ -2684,17 +2690,20 @@ pub extern "C" fn nm_v2_device_trim_on_pressure(
 /// `QUERY` (`params_flags` bits 10..11), avoiding `sysctl-read` sandbox denials on iOS.
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_device_dpu_ubwc_scanout_mode(dev: *mut NmV2Device) -> i32 {
-    if dev.is_null() {
-        return 0;
-    }
-    let d = unsafe { &*dev };
-    let Ok(mut g) = d.inner.lock() else {
-        return 0;
-    };
-    match g.backend.query_dpu_ubwc_scanout_mode() {
-        Ok(mode) if mode <= 2 => mode as i32,
-        _ => 0,
-    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if dev.is_null() {
+            return 0;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return 0;
+        };
+        match g.backend.query_dpu_ubwc_scanout_mode() {
+            Ok(mode) if mode <= 2 => mode as i32,
+            _ => 0,
+        }
+    }))
+    .unwrap_or(0)
 }
 
 fn resource_alloc_impl(
@@ -4209,8 +4218,8 @@ fn rebind_scanout_layout_inner<FPre, FReg, FRestore>(
     restore_backend: FRestore,
 ) -> i32
 where
-    FPre: FnOnce(&ResourceRegistry, u64) -> Result<(), metal_plan::ResourceError>,
-    FReg: FnOnce(&mut ResourceRegistry, u64, u16, bool) -> Result<(), metal_plan::ResourceError>,
+    FPre: FnOnce(&ResourceRegistry, NmResourceToken, u16) -> Result<(), metal_plan::ResourceError>,
+    FReg: FnOnce(&mut ResourceRegistry, NmResourceToken, u16, bool, bool) -> Result<(), metal_plan::ResourceError>,
     FRestore: FnOnce(
         &mut XnuAdrenoBackend<ActiveTransport>,
         NmResourceToken,
@@ -4218,18 +4227,20 @@ where
         u32,
     ) -> Result<(), backend_xnu_adreno::XnuAdrenoError>,
 {
-    if let Err(e) = precheck(&g.registry, tok.id) {
+    if let Err(e) = precheck(&g.registry, tok, new_layout) {
         g.last_error = format!("can_rebind_scanout_subtree_layout: {e:?}");
         return NM_V2_ERR_PLAN;
     }
-    let (prev_layout, prev_caps) = match g.backend.rebind_external_scanout_layout(tok, new_layout) {
+    let (prev_layout, prev_caps, new_caps) = match g.backend.rebind_external_scanout_layout(tok, new_layout) {
         Ok(prev) => prev,
         Err(e) => {
             g.last_error = format!("rebind_external_scanout_layout: {e:?}");
             return NM_V2_ERR_INVALID_ARG;
         }
     };
-    if let Err(e) = rebind_registry(&mut g.registry, tok.id, new_layout, want_ubwc) {
+    let gmem_approved =
+        (new_caps & native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND) != 0;
+    if let Err(e) = rebind_registry(&mut g.registry, tok, new_layout, want_ubwc, gmem_approved) {
         if let Err(rb_err) = restore_backend(&mut g.backend, tok, prev_layout, prev_caps) {
             g.last_error = format!(
                 "rebind_scanout_subtree_layout failed ({e:?}) and backend rollback failed ({rb_err:?})"
@@ -4266,7 +4277,7 @@ pub extern "C" fn nm_v2_resource_rebind_scanout_layout(
         let Ok(mut g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        d.drain_pending_heap_ops(&mut g);
+        d.drain_pending_destroys(&mut g, true, None);
         let tok = NmResourceToken {
             id: root_id,
             generation: root_gen,
@@ -4278,8 +4289,8 @@ pub extern "C" fn nm_v2_resource_rebind_scanout_layout(
             tok,
             new_layout,
             want_ubwc,
-            |reg, id| reg.can_rebind_scanout_subtree_layout(id),
-            |reg, id, lay, ubwc| reg.rebind_scanout_subtree_layout(id, lay, ubwc),
+            |reg, t, lay| reg.can_rebind_scanout_subtree_layout(t, lay),
+            |reg, t, lay, ubwc, gmem| reg.rebind_scanout_subtree_layout(t, lay, ubwc, gmem),
             |be, t, prev_l, prev_c| be.restore_external_scanout_layout(t, prev_l, prev_c),
         )
     })
@@ -21815,8 +21826,8 @@ mod tests {
                 live_tok,
                 ImageLayout::Ubwc4 as u16,
                 true,
-                |reg, id| reg.can_rebind_scanout_subtree_layout(id),
-                |_reg, _id, _lay, _ubwc| Err(metal_plan::ResourceError::ResourceNotLive(live_tok)),
+                |reg, t, lay| reg.can_rebind_scanout_subtree_layout(t, lay),
+                |_reg, _t, _lay, _ubwc, _gmem| Err(metal_plan::ResourceError::ResourceNotLive(live_tok)),
                 |be, t, pl, pc| be.restore_external_scanout_layout(t, pl, pc),
             );
             assert_eq!(rc_rb_ok, NM_V2_ERR_PLAN);
@@ -21829,8 +21840,8 @@ mod tests {
                 live_tok,
                 ImageLayout::Ubwc4 as u16,
                 true,
-                |reg, id| reg.can_rebind_scanout_subtree_layout(id),
-                |_reg, _id, _lay, _ubwc| Err(metal_plan::ResourceError::ResourceNotLive(live_tok)),
+                |reg, t, lay| reg.can_rebind_scanout_subtree_layout(t, lay),
+                |_reg, _t, _lay, _ubwc, _gmem| Err(metal_plan::ResourceError::ResourceNotLive(live_tok)),
                 |_be, _t, _pl, _pc| {
                     Err(backend_xnu_adreno::XnuAdrenoError::InvalidArgument(
                         "injected rollback failure",
@@ -21843,7 +21854,40 @@ mod tests {
             g.backend
                 .restore_external_scanout_layout(live_tok, before_lay, before_caps)
                 .unwrap();
+
+            // Case 5 (P1-06): Active lease on root rejects rebind before backend mutation.
+            let mut lset = metal_plan::ResourceLeaseSet::default();
+            lset.insert_no_tx(live_tok, 1);
+            let test_fence = NmFenceToken {
+                backend_kind: 1,
+                ctx_id: 1,
+                generation: 1,
+                value: 1,
+            };
+            let acquired = g.registry.acquire_leases(&lset, test_fence).unwrap();
+            let rc_leased = rebind_scanout_layout_inner(
+                &mut g,
+                live_tok,
+                ImageLayout::Ubwc4 as u16,
+                true,
+                |reg, t, lay| reg.can_rebind_scanout_subtree_layout(t, lay),
+                |reg, t, lay, ubwc, gmem| reg.rebind_scanout_subtree_layout(t, lay, ubwc, gmem),
+                |be, t, pl, pc| be.restore_external_scanout_layout(t, pl, pc),
+            );
+            assert_eq!(rc_leased, NM_V2_ERR_PLAN);
+            assert_eq!(g.backend.bo_layout_and_caps(live_tok.id).unwrap(), (before_lay, before_caps));
+            g.registry.release_leases_on_completion(&acquired, test_fence);
         }
+        // Case 6 (P1-07): display_hold TAKE with NULL out_ticket rejected without leaking a ticket.
+        assert_eq!(
+            nm_v2_device_display_hold(
+                dev830,
+                backend_xnu_adreno::abi::display_hold_op::TAKE_OR_END,
+                0,
+                core::ptr::null_mut(),
+            ),
+            NM_V2_ERR_INVALID_ARG
+        );
         assert_eq!(
             nm_v2_resource_destroy(
                 dev830,

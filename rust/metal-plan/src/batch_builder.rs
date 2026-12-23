@@ -9258,7 +9258,7 @@ impl CommandPlan {
                 PlannedOp::PresentScanout { target } => {
                     let idx = ensure_res(target, &mut resources, res_index_by_id)?;
                     let desc = resources[idx as usize];
-                    crate::layout::validate_gop_scanout_target(&desc)
+                    crate::layout::validate_scanout_target_for_chip(plan_chip_id, &desc)
                         .map_err(PlanError::InvalidFence)?;
                     emit_barrier_if_needed(
                         hazards,

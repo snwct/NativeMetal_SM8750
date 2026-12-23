@@ -1271,12 +1271,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// and `ImageLayout::Ubwc4` (used for live DPU UBWC 5.0 <-> Linear mode toggles without
     /// unmapping or reallocating the underlying IOSurface).
     ///
-    /// Returns `(prev_layout, prev_capability_flags)` so callers can roll back on downstream errors.
+    /// Returns `(prev_layout, prev_capability_flags, new_capability_flags)` so callers can sync
+    /// registry flags identically and roll back on downstream errors.
     pub fn rebind_external_scanout_layout(
         &mut self,
         token: NmResourceToken,
         new_layout: u16,
-    ) -> Result<(u16, u32), XnuAdrenoError> {
+    ) -> Result<(u16, u32, u32), XnuAdrenoError> {
         let want_ubwc = match new_layout {
             x if x == native_metal_schema::ImageLayout::Linear as u16 => false,
             x if x == native_metal_schema::ImageLayout::Ubwc4 as u16 => true,
@@ -1286,6 +1287,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 ));
             }
         };
+        let as_gen = self.address_space_generation;
         let bo = self.bos.get_mut(&token.id).ok_or(XnuAdrenoError::InvalidBoHandle)?;
         if bo.token != token
             || !bo.is_imported
@@ -1293,6 +1295,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         {
             return Err(XnuAdrenoError::InvalidArgument(
                 "rebind_external_scanout_layout requires a live ExternalIoSurface BO",
+            ));
+        }
+        if bo.as_generation != as_gen {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "rebind_external_scanout_layout stale address_space_generation",
             ));
         }
         let is_bgra8 = bo.descriptor.pixel_format == native_metal_schema::PixelFormat::Bgra8Unorm as u16
@@ -1333,9 +1340,24 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 visibility_flags::UBWC_APPROVED_BY_BACKEND | visibility_flags::GMEM_APPROVED_BY_BACKEND;
         } else {
             bo.descriptor.visibility.capability_flags &= !visibility_flags::UBWC_APPROVED_BY_BACKEND;
+            let bpp = metal_plan::bytes_per_pixel_gmem(bo.descriptor.pixel_format);
+            let linear_gmem_ok = if bo.descriptor.width > 0 && bo.descriptor.height > 0 && bpp > 0 {
+                let aligned_w = ((bo.descriptor.width + 15) / 16) * 16;
+                let aligned_h = ((bo.descriptor.height + 3) / 4) * 4;
+                let req_row = u64::from(aligned_w).saturating_mul(u64::from(bpp));
+                let req_bytes = u64::from(bo.descriptor.stride_bytes).saturating_mul(u64::from(aligned_h));
+                u64::from(bo.descriptor.stride_bytes) >= req_row && bo.size_bytes >= req_bytes
+            } else {
+                false
+            };
+            if linear_gmem_ok {
+                bo.descriptor.visibility.capability_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
+            } else {
+                bo.descriptor.visibility.capability_flags &= !visibility_flags::GMEM_APPROVED_BY_BACKEND;
+            }
         }
         bo.descriptor.layout = new_layout;
-        Ok(prev)
+        Ok((prev.0, prev.1, bo.descriptor.visibility.capability_flags))
     }
 
     pub fn pooled_ib_count(&self) -> usize {
@@ -3178,7 +3200,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         // forbids same-VM `import ro`+`import rw` physical aliasing, and `surfaceFenceProgress` only tracks
         // GPU writes. Keeping them out prevents WS from overflowing the 40-slot manifest!
         let use_manifest = self.manifest_submit_active() && scoped_imports.is_some();
-        let manifest_flex_active = self.manifest_flex_active() && (scoped_imports.is_some() || self.direct_abi);
+        let manifest_flex_active = self.manifest_flex_active() && scoped_imports.is_some();
         let mut resolved_imports: Vec<(u64, u32, bool, u64)> = Vec::new();
         let mut imports_all_valid = true;
         if let Some(leases) = scoped_imports {
@@ -4493,7 +4515,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             }
         }
 
-        let manifest_seq = if use_manifest {
+        let manifest_seq = if use_manifest || manifest_flex_active {
             self.manifest_seq = self.manifest_seq.wrapping_add(1);
             self.manifest_seq
         } else {
@@ -8222,12 +8244,41 @@ mod tests {
         assert_eq!(b_new.manifest_flex_submit_count, 1);
         assert_eq!(b_new.transport().last_manifest_accesses.len(), 1);
 
+        // P0-12: Unmanifested submit_ibs (scoped_imports == None) MUST NOT send Method 21 with
+        // HAS_MANIFEST | COMPLETE and 0 accesses; it falls back cleanly to Selector 5.
+        let f_unman = b_new.submit_ibs(&[&ib], None, 1_000_000).unwrap();
+        assert_eq!(f_unman.value, 2);
+        assert_eq!(b_new.transport().manifest_flex_attempts, 1);
+        assert_eq!(b_new.manifest_flex_submit_count, 1);
+
+        // P1-08: Unlocked prepare_submit_ib_segments_with_manifest increments manifest_seq on Direct ABI.
+        let prep1 = b_new
+            .prepare_submit_ib_segments_with_manifest(&[seg], &acc, None, 1_000_000)
+            .unwrap();
+        assert!(prep1.manifest_flex_active);
+        assert!(prep1.manifest_seq > 0);
+        let seq1 = prep1.manifest_seq;
+        let abort_outcome = || RawSubmitOutcome {
+            res: Err(XnuAdrenoError::InvalidArgument("abort test")),
+            disable_manifest_flex: false,
+            disable_manifest: false,
+            disable_scoped: false,
+            manifest_flex_used: false,
+            manifest_used: false,
+        };
+        b_new.finish_prepared_submit(prep1, abort_outcome()).unwrap_err();
+        let prep2 = b_new
+            .prepare_submit_ib_segments_with_manifest(&[seg], &acc, None, 1_000_000)
+            .unwrap();
+        assert_eq!(prep2.manifest_seq, seq1.wrapping_add(1));
+        b_new.finish_prepared_submit(prep2, abort_outcome()).unwrap_err();
+
         // 3. Runtime refusal of Method 21 disables flex and falls back straight to Selector 5 (never Method 19).
         b_new.transport_mut().reject_manifest_flex = true;
         let f2 = b_new
             .submit_ib_segments_with_manifest(&[seg], &acc, None, 1_000_000)
             .unwrap();
-        assert_eq!(f2.value, 2);
+        assert_eq!(f2.value, 3);
         assert!(!b_new.manifest_flex_active());
         assert_eq!(b_new.manifest_flex_submit_count, 1);
 

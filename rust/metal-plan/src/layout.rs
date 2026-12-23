@@ -2472,7 +2472,8 @@ pub fn validate_gop_scanout_target(desc: &NmResourceDescriptor) -> Result<(), &'
 }
 
 /// Profile-driven scanout validator covering A740/A750 (`3048x2032` / `3000x2120`, optional UBWC4
-/// direct scanout) and A830 / OPD2413 `Sm8750Dpu` (`3392x2400`, linear `'BGRA'` 64B-aligned only).
+/// direct scanout) and A830 / OPD2413 `Sm8750Dpu` (`3392x2400`, 64B-aligned linear `'BGRA'` or
+/// backend-approved UBWC 5.0 direct scanout).
 pub fn validate_scanout_target_for_chip(
     chip_id: u32,
     desc: &NmResourceDescriptor,
@@ -2485,15 +2486,27 @@ pub fn validate_scanout_target_for_chip(
         if desc.width != profile.scanout_width || desc.height != profile.scanout_height {
             return Err("scanout dimensions must match Adreno 830 panel geometry (3392x2400)");
         }
-        if desc.layout != ImageLayout::Linear as u16
-            && desc.layout != ImageLayout::ScanoutLinear as u16
-        {
-            return Err("Adreno 830 Sm8750Dpu scanout requires linear BGRA layout");
-        }
         let valid_fmt = desc.pixel_format == PixelFormat::Bgra8Unorm as u16
             || desc.pixel_format == PixelFormat::Bgra8UnormSrgb as u16;
         if !valid_fmt {
             return Err("Adreno 830 Sm8750Dpu direct flip requires BGRA8 pixel format");
+        }
+        if desc.layout == ImageLayout::Ubwc4 as u16 {
+            if !profile.has_feature(gpu_feature_flags::SCANOUT_UBWC_DIRECT) {
+                return Err("Adreno 830 profile does not enable UBWC 5.0 direct scanout");
+            }
+            if (desc.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND) == 0 {
+                return Err("Adreno 830 UBWC 5.0 scanout missing UBWC_APPROVED_BY_BACKEND");
+            }
+            if validate_ubwc5_surface(desc, 1).is_none() {
+                return Err("Adreno 830 UBWC 5.0 scanout geometry or backing size invalid");
+            }
+            return Ok(());
+        }
+        if desc.layout != ImageLayout::Linear as u16
+            && desc.layout != ImageLayout::ScanoutLinear as u16
+        {
+            return Err("Adreno 830 Sm8750Dpu scanout requires linear BGRA or approved UBWC 5.0 layout");
         }
         let row_align = profile.scanout_row_align.max(1);
         let min_stride = ADRENO830_SCANOUT_STRIDE_BYTES.max(desc.width.saturating_mul(4));
@@ -2506,7 +2519,7 @@ pub fn validate_scanout_target_for_chip(
         }
         return Ok(());
     }
-    let _ = (ADRENO830_SCANOUT_WIDTH, ADRENO830_SCANOUT_HEIGHT, gpu_feature_flags::SCANOUT_UBWC_DIRECT);
+    let _ = (ADRENO830_SCANOUT_WIDTH, ADRENO830_SCANOUT_HEIGHT);
     validate_gop_scanout_target(desc)
 }
 
