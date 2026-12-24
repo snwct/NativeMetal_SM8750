@@ -4571,6 +4571,99 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
         std::printf("[PASS] r5_fp_atomic_cs: 32-bit FP atomic lowered to CAS loop (%zu bytes)\n",
                     res.ir3_bytes.size());
     }
+    // Verify global + threadgroup 32-bit atomic_float (fadd/fsub/fmin/fmax) CAS lowering emits
+    // both global/SSBO and local/shared cmpxchg instructions in IR3 disassembly.
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t tp_tg = mb.t_ptr(tf32, 3);
+        const uint32_t fn_add_g = mb.add_func("air.atomic.global.add.f.f32", mb.t_fn(tf32, {tp_dev, tf32}), true);
+        const uint32_t fn_sub_g = mb.add_func("air.atomic.global.sub.f.f32", mb.t_fn(tf32, {tp_dev, tf32}), true);
+        const uint32_t fn_min_g = mb.add_func("air.atomic.global.min.f.f32", mb.t_fn(tf32, {tp_dev, tf32}), true);
+        const uint32_t fn_max_g = mb.add_func("air.atomic.global.max.f.f32", mb.t_fn(tf32, {tp_dev, tf32}), true);
+        const uint32_t fn_add_l = mb.add_func("air.atomic.local.add.f.f32", mb.t_fn(tf32, {tp_tg, tf32}), true);
+        const uint32_t fn_min_l = mb.add_func("air.atomic.local.min.f.f32", mb.t_fn(tf32, {tp_tg, tf32}), true);
+        const uint32_t fn_max_l = mb.add_func("air.atomic.local.max.f.f32", mb.t_fn(tf32, {tp_tg, tf32}), true);
+
+        const uint32_t fn_t = mb.t_fn(tv, {tp_dev, tp_dev, tp_tg, ti32});
+        const uint32_t fn_id = mb.add_func("r5_fp_atomic_global_shared_cas_cs", fn_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c2 = mb.add_const_int(ti32, 2);
+        const uint32_t c3 = mb.add_const_int(ti32, 3);
+        const uint32_t cf15 = mb.add_const_float(tf32, 1.5f);
+        const uint32_t cf05 = mb.add_const_float(tf32, 0.5f);
+
+        mb.begin_func_body(fn_id, 1);
+        const auto &args = mb.mod.functions[fn_id].arg_value_ids;
+        auto gep = [&](uint32_t base, uint32_t idx, uint32_t ptr_t) -> uint32_t {
+            AirInst g{};
+            g.kind = InstKind::Gep; g.type_id = ptr_t; g.aux_type_id = tf32;
+            g.operands = {base, idx};
+            return mb.emit(fn_id, 0, g);
+        };
+        auto call2 = [&](uint32_t callee_fidx, uint32_t a0, uint32_t a1) -> uint32_t {
+            AirInst c{};
+            c.kind = InstKind::Call; c.type_id = tf32;
+            c.callee_val_id = mb.mod.functions[callee_fidx].value_id;
+            c.operands = {a0, a1};
+            return mb.emit(fn_id, 0, c);
+        };
+        const uint32_t r0 = call2(fn_add_g, gep(args[0], c0, tp_dev), cf15);
+        const uint32_t r1 = call2(fn_sub_g, gep(args[0], c1, tp_dev), cf05);
+        const uint32_t r2 = call2(fn_min_g, gep(args[0], c2, tp_dev), cf05);
+        const uint32_t r3 = call2(fn_max_g, gep(args[0], c3, tp_dev), cf15);
+        const uint32_t t0 = call2(fn_add_l, gep(args[2], c0, tp_tg), cf15);
+        const uint32_t t1 = call2(fn_min_l, gep(args[2], c1, tp_tg), cf05);
+        const uint32_t t2 = call2(fn_max_l, gep(args[2], c2, tp_tg), cf15);
+        auto fadd = [&](uint32_t x, uint32_t y) -> uint32_t {
+            AirInst a{};
+            a.kind = InstKind::BinOp; a.opcode = 0; a.type_id = tf32; a.operands = {x, y};
+            return mb.emit(fn_id, 0, a);
+        };
+        const uint32_t sum = fadd(fadd(fadd(r0, r1), fadd(r2, r3)), fadd(fadd(t0, t1), t2));
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {gep(args[1], args[3], tp_dev), sum};
+        mb.emit(fn_id, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fn_id, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fn_id].value_id;
+        ep.func_name = "r5_fp_atomic_global_shared_cas_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1),
+            make_buf_arg(1, 1, 1),
+            make_buf_arg(2, 0, 3, 256, 4),
+            make_sys_arg(3, AirArgKind::ThreadPosInGrid),
+        };
+
+        LoweringOptions opts{};
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] r5_fp_atomic_global_shared_cas_cs failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+        const bool has_global_cas =
+            (res.disasm_text.find("atomic.b.cmpxchg") != std::string::npos ||
+             res.disasm_text.find("atomic.g.cmpxchg") != std::string::npos);
+        const bool has_local_cas =
+            (res.disasm_text.find("atomic.cmpxchg") != std::string::npos ||
+             res.disasm_text.find("cmpxchg.l") != std::string::npos);
+        if (!has_global_cas || !has_local_cas) {
+            std::fprintf(stderr, "[FAIL] r5_fp_atomic_global_shared_cas_cs missing cmpxchg in IR3 disasm:\n%s\n",
+                         res.disasm_text.c_str());
+            return false;
+        }
+        std::printf("[PASS] r5_fp_atomic_global_shared_cas_cs: global+shared fadd/fsub/fmin/fmax CAS (%zu bytes)\n",
+                    res.ir3_bytes.size());
+    }
     {
         ModBuilder mb;
         const uint32_t tv = mb.t_void();
@@ -8057,6 +8150,109 @@ static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
     return true;
 }
 
+static bool test_v122_vs_vertex_input_float_vs_int_reflection(ir3_compiler *ir3) {
+    // Verify Vertex Shader non-sysval VertexInput slots record float/half vs integer type in
+    // NmAirIoSlot.interp_mode (NM_AIR_VS_INPUT_TYPE_FLOAT vs NM_AIR_VS_INPUT_TYPE_INT) so the
+    // runtime sets NM_VTX_DST_REGID_FLOAT_CONVERT (VFD USCALED/SSCALED) only for float/half inputs.
+    ModBuilder mb;
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tf16 = mb.t_half();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tv4f = mb.t_vec(tf32, 4);
+    const uint32_t tv2h = mb.t_vec(tf16, 2);
+    const uint32_t tv2i = mb.t_vec(ti32, 2);
+    const uint32_t tfn = mb.t_fn(tv4f, {tv4f, tv2h, tv2i, ti32});
+    const uint32_t fidx = mb.add_func("v122_vs_mixed_vfd", tfn, false);
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+    const uint32_t c1 = mb.add_const_int(ti32, 1);
+    const uint32_t c2 = mb.add_const_int(ti32, 2);
+    mb.begin_func_body(fidx, 1);
+    const auto &a = mb.mod.functions[fidx].arg_value_ids;
+    // Use all 4 inputs so IR3 keeps every VertexInput slot live:
+    //   out.x = pos.x + fpext(h2.x)
+    //   out.y = uitofp(u2.x)
+    //   out.z = sitofp(s1)
+    //   out.w = pos.w
+    AirInst eh0{}; eh0.kind = InstKind::ExtractElement; eh0.type_id = tf16; eh0.operands = {a[1], c0};
+    const uint32_t h0 = mb.emit(fidx, 0, eh0);
+    AirInst fext{}; fext.kind = InstKind::Cast; fext.opcode = 8; /* FPExt */ fext.type_id = tf32; fext.operands = {h0};
+    const uint32_t hf0 = mb.emit(fidx, 0, fext);
+    AirInst ep0{}; ep0.kind = InstKind::ExtractElement; ep0.type_id = tf32; ep0.operands = {a[0], c0};
+    const uint32_t px = mb.emit(fidx, 0, ep0);
+    AirInst addx{}; addx.kind = InstKind::BinOp; addx.opcode = 0; /* FAdd */ addx.type_id = tf32; addx.operands = {px, hf0};
+    const uint32_t ox = mb.emit(fidx, 0, addx);
+
+    AirInst eu0{}; eu0.kind = InstKind::ExtractElement; eu0.type_id = ti32; eu0.operands = {a[2], c0};
+    const uint32_t u0 = mb.emit(fidx, 0, eu0);
+    AirInst uitofp{}; uitofp.kind = InstKind::Cast; uitofp.opcode = 4; /* UIToFP */ uitofp.type_id = tf32; uitofp.operands = {u0};
+    const uint32_t oy = mb.emit(fidx, 0, uitofp);
+
+    AirInst sitofp{}; sitofp.kind = InstKind::Cast; sitofp.opcode = 5; /* SIToFP */ sitofp.type_id = tf32; sitofp.operands = {a[3]};
+    const uint32_t oz = mb.emit(fidx, 0, sitofp);
+
+    AirInst ins0{}; ins0.kind = InstKind::InsertElement; ins0.type_id = tv4f; ins0.operands = {a[0], ox, c0};
+    const uint32_t p1 = mb.emit(fidx, 0, ins0);
+    AirInst ins1{}; ins1.kind = InstKind::InsertElement; ins1.type_id = tv4f; ins1.operands = {p1, oy, c1};
+    const uint32_t p2 = mb.emit(fidx, 0, ins1);
+    AirInst ins2{}; ins2.kind = InstKind::InsertElement; ins2.type_id = tv4f; ins2.operands = {p2, oz, c2};
+    const uint32_t pos = mb.emit(fidx, 0, ins2);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {pos};
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Vertex;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "v122_vs_mixed_vfd";
+    AirArgMeta a0{}; a0.arg_index = 0; a0.kind = AirArgKind::VertexInput; a0.location_index = 0; a0.has_location_index = true; a0.arg_name = "pos"; a0.type_name = "float4";
+    AirArgMeta a1{}; a1.arg_index = 1; a1.kind = AirArgKind::VertexInput; a1.location_index = 1; a1.has_location_index = true; a1.arg_name = "h2";  a1.type_name = "half2";
+    AirArgMeta a2{}; a2.arg_index = 2; a2.kind = AirArgKind::VertexInput; a2.location_index = 2; a2.has_location_index = true; a2.arg_name = "u2";  a2.type_name = "uint2";
+    AirArgMeta a3{}; a3.arg_index = 3; a3.kind = AirArgKind::VertexInput; a3.location_index = 3; a3.has_location_index = true; a3.arg_name = "s1";  a3.type_name = "int";
+    ep.inputs = {a0, a1, a2, a3};
+    AirOutputMeta o0{}; o0.kind = AirOutputKind::Position; o0.type_name = "float4";
+    ep.outputs = {o0};
+
+    LoweringOptions opts{};
+    opts.allow_fp16 = true;
+    opts.bindless = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+        std::fprintf(stderr, "[FAIL] v122 VS mixed float/half/uint/int compile failed: st=%d err=%s\n",
+                     res.status, res.error_detail.c_str());
+        return false;
+    }
+    uint32_t seen = 0u;
+    for (const auto &in_slot : res.meta.inputs) {
+        if (in_slot.sysval) continue;
+        if (in_slot.location == 0u || in_slot.location == 1u) {
+            if (in_slot.interp_mode != NM_AIR_VS_INPUT_TYPE_FLOAT) {
+                std::fprintf(stderr, "[FAIL] v122 VS float/half loc=%u expected interp_mode=%u got=%u\n",
+                             in_slot.location, NM_AIR_VS_INPUT_TYPE_FLOAT, in_slot.interp_mode);
+                return false;
+            }
+            seen |= (1u << in_slot.location);
+        } else if (in_slot.location == 2u || in_slot.location == 3u) {
+            if (in_slot.interp_mode != NM_AIR_VS_INPUT_TYPE_INT) {
+                std::fprintf(stderr, "[FAIL] v122 VS uint/int loc=%u expected interp_mode=%u got=%u\n",
+                             in_slot.location, NM_AIR_VS_INPUT_TYPE_INT, in_slot.interp_mode);
+                return false;
+            }
+            seen |= (1u << in_slot.location);
+        }
+    }
+    if (seen != 0xFu) {
+        std::fprintf(stderr, "[FAIL] v122 VS VertexInput reflection missing slots (seen=0x%x)\n", seen);
+        return false;
+    }
+    const char *rev = nm_air_compiler_revision();
+    if (!rev || std::strstr(rev, "air-to-nir-v122-") == nullptr) {
+        std::fprintf(stderr, "[FAIL] v122 expected compiler revision tag air-to-nir-v122-*, got %s\n",
+                     rev ? rev : "(null)");
+        return false;
+    }
+    std::printf("[PASS] v122 VS VertexInput float/half vs uint/int reflection (loc 0,1=FLOAT, loc 2,3=INT, rev=%s)\n", rev);
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
@@ -8407,6 +8603,7 @@ int main() {
     if (!test_v119_metallib_list_functions_long_names()) ++failures;
     if (!test_v39_tier2_bindless_slot_bounds_clamp(ir3)) ++failures;
     if (!test_v118_fp16_ftz_div_widening(ir3)) ++failures;
+    if (!test_v122_vs_vertex_input_float_vs_int_reflection(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
