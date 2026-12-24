@@ -484,10 +484,8 @@ def compile_cpp_and_objc(
             for arg in ("-isystem", str(mesa_compile_dir / sub))
         ),
     ]
-    objc_flags = [
+    objc_cpp_flags = [
         *base_flags,
-        "-fobjc-arc",
-        "-Wno-deprecated-declarations",
         "-Wall",
         "-Wextra",
         "-Wno-missing-field-initializers",
@@ -497,6 +495,11 @@ def compile_cpp_and_objc(
         f"-I{shim_dir / 'include'}",
         f"-I{air_dir / 'include'}",
         f"-I{objc_dir}",
+    ]
+    objc_flags = [
+        *objc_cpp_flags,
+        "-fobjc-arc",
+        "-Wno-deprecated-declarations",
         "-x",
         "objective-c++",
     ]
@@ -509,6 +512,8 @@ def compile_cpp_and_objc(
     for name in AIR_SOURCES:
         src = air_dir / "src" / name
         units.append((src, obj_dir / f"air_{src.stem}.o", air_flags))
+    units.append((objc_dir / "NMV2BinaryArchiveCodec.cpp", obj_dir / "NMV2BinaryArchiveCodec.o", objc_cpp_flags))
+    units.append((objc_dir / "NMV2BinaryArchiveKey.mm", obj_dir / "NMV2BinaryArchiveKey.o", objc_flags))
     units.append((objc_dir / "NativeAdrenoMetalV2.mm", obj_dir / "NativeAdrenoMetalV2.o", objc_flags))
 
     def _compile_one(item: tuple[Path, Path, list[str]]) -> Path:
