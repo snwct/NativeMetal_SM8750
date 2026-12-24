@@ -21452,7 +21452,8 @@ static void nm_v2_populate_function_from_air_compiled(NMV2Function *fn,
             sp.lod_max_clamp = is.lod_max;
             NMV2InlineSamplerSlot &outSlot = fn->_inlineSamplers[fn->_inlineSamplerCount];
             outSlot.slot = is.desc_slot;
-            if (nm_pack_sampler_descriptor_for_chip(nm_v2_state_chip_id(st), &sp, outSlot.dwords) == NM_EMIT_OK) {
+            const uint32_t samplerChipId = nm_v2_state_chip_id(nm_v2_state(fn->_device));
+            if (nm_pack_sampler_descriptor_for_chip(samplerChipId, &sp, outSlot.dwords) == NM_EMIT_OK) {
                 fn->_inlineSamplerCount += 1;
             }
         }
