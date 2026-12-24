@@ -2,10 +2,10 @@ name: pr-checks
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, sm8750]
     types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
-    branches: [main]
+    branches: [main, sm8750]
   workflow_dispatch:
 
 permissions:
@@ -58,7 +58,8 @@ jobs:
             tools/run_cpp_tests.py \
             tools/run_objc_tests.py \
             tools/verify_rust_cpp_e2e.py \
-            tools/generate_rd_manifest.py
+            tools/generate_rd_manifest.py \
+            tools/build_arm64e_bundle.py
 
       - name: Verify schemas and cross-language layouts
         run: python3 tools/verify_schemas.py
