@@ -21549,20 +21549,22 @@ mod tests {
         assert_eq!(u5_scan.flag_pitch, 256);
         assert_eq!(u5_scan.pixel_offset, 0x26000);
         assert_eq!(u5_scan.total_bo_bytes, 0x01f3_4000);
-        let mut scan_backing = vec![0u8; 33_128_448];
+        let scan_size: u64 = 33_128_448;
+        let mut scan_backing = vec![0u8; scan_size as usize + 4096];
+        let scan_addr = ((scan_backing.as_mut_ptr() as usize + 4095) & !4095usize) as u64;
         let mut scan_imp = unsafe { core::mem::zeroed::<NmV2ResourceInfo>() };
         assert_eq!(
             nm_v2_resource_alloc_with_layout(
                 dev830,
                 ResourceKind::ExternalIoSurface as u16,
-                scan_backing.len() as u64,
+                scan_size,
                 4096,
                 PixelFormat::Bgra8Unorm as u16,
                 ImageLayout::Ubwc4 as u16,
                 3392,
                 2400,
                 u5_scan.pixel_pitch,
-                scan_backing.as_mut_ptr() as u64,
+                scan_addr,
                 &mut scan_imp,
             ),
             NM_V2_OK
@@ -21642,7 +21644,7 @@ mod tests {
                 3392,
                 2400,
                 u5_scan.pixel_pitch,
-                scan_backing.as_mut_ptr() as u64,
+                scan_addr,
                 &mut bad_imp,
             ),
             NM_V2_OK
@@ -21651,14 +21653,14 @@ mod tests {
             nm_v2_resource_alloc_with_layout(
                 dev830,
                 ResourceKind::ExternalIoSurface as u16,
-                scan_backing.len() as u64,
+                scan_size,
                 4096,
                 PixelFormat::Bgra8Unorm as u16,
                 ImageLayout::Ubwc4 as u16,
                 3392,
                 2400,
                 u5_scan.pixel_pitch - 256,
-                scan_backing.as_mut_ptr() as u64,
+                scan_addr,
                 &mut bad_imp,
             ),
             NM_V2_OK
@@ -21684,7 +21686,9 @@ mod tests {
             1,
         )
         .unwrap();
-        let mut scan_backing = vec![0u8; 33_128_448];
+        let scan_size: u64 = 33_128_448;
+        let mut scan_backing = vec![0u8; scan_size as usize + 4096];
+        let scan_addr = ((scan_backing.as_mut_ptr() as usize + 4095) & !4095usize) as u64;
 
         // Case 1: Linear -> Ubwc4 where Step 2 (registry subtree rebind) fails after Step 1 succeeds.
         let mut lin_imp = unsafe { core::mem::zeroed::<NmV2ResourceInfo>() };
@@ -21692,14 +21696,14 @@ mod tests {
             nm_v2_resource_alloc_with_layout(
                 dev830,
                 ResourceKind::ExternalIoSurface as u16,
-                scan_backing.len() as u64,
+                scan_size,
                 4096,
                 PixelFormat::Bgra8Unorm as u16,
                 ImageLayout::Linear as u16,
                 3392,
                 2400,
                 u5_scan.pixel_pitch,
-                scan_backing.as_mut_ptr() as u64,
+                scan_addr,
                 &mut lin_imp,
             ),
             NM_V2_OK
@@ -21746,14 +21750,14 @@ mod tests {
             nm_v2_resource_alloc_with_layout(
                 dev830,
                 ResourceKind::ExternalIoSurface as u16,
-                scan_backing.len() as u64,
+                scan_size,
                 4096,
                 PixelFormat::Bgra8Unorm as u16,
                 ImageLayout::Ubwc4 as u16,
                 3392,
                 2400,
                 u5_scan.pixel_pitch,
-                scan_backing.as_mut_ptr() as u64,
+                scan_addr,
                 &mut ubwc_imp,
             ),
             NM_V2_OK
@@ -21799,14 +21803,14 @@ mod tests {
             nm_v2_resource_alloc_with_layout(
                 dev830,
                 ResourceKind::ExternalIoSurface as u16,
-                scan_backing.len() as u64,
+                scan_size,
                 4096,
                 PixelFormat::Bgra8Unorm as u16,
                 ImageLayout::Linear as u16,
                 3392,
                 2400,
                 u5_scan.pixel_pitch,
-                scan_backing.as_mut_ptr() as u64,
+                scan_addr,
                 &mut live_imp,
             ),
             NM_V2_OK
