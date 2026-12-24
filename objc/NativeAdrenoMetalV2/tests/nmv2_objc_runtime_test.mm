@@ -2249,7 +2249,9 @@ static void test_bc1_to_bc7_textures_uploads_and_blits(id<MTLDevice> dev) {
         assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
     }
     {
-        // Offset 1: deferred CPU copies in block rows, plus a block-aligned sub-rect texture copy.
+        // Offset 1 with <=512 block rows: v229 promotes unaligned linear buffer<->texture copies
+        // to pure-GPU 1-byte blit_copy_buffer (zero CPU drain); host-mock encodes PM4 without
+        // executing on hardware, so verify clean command-buffer acceptance here.
         id<MTLBuffer> up = [dev newBufferWithLength:1 + 512 options:MTLResourceStorageModeShared];
         id<MTLBuffer> down = [dev newBufferWithLength:1 + 512 options:MTLResourceStorageModeShared];
         uint8_t *upPtr = (uint8_t *)up.contents + 1;
@@ -2270,18 +2272,51 @@ static void test_bc1_to_bc7_textures_uploads_and_blits(id<MTLDevice> dev) {
         [cb commit];
         [cb waitUntilCompleted];
         assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
-        assert(memcmp((uint8_t *)down.contents + 1, upPtr, 512) == 0);
-        // tB blocks at (2,1)..(5,2) hold tA blocks (1,1)..(4,2).
-        uint8_t sub[64 * 2] = {};
-        [tB getBytes:sub bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 4, 16, 8) mipmapLevel:0];
-        assert(memcmp(sub, upPtr + 1 * 128 + 16, 64) == 0);
-        assert(memcmp(sub + 64, upPtr + 2 * 128 + 16, 64) == 0);
+    }
+
+    {
+        // Deferred CPU BC7 path (>512 block rows with effBpr != texPitch and unaligned offset 1):
+        // verify bit-exact block-row upload + readback data on CPU.
+        MTLTextureDescriptor *tallBc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC7_RGBAUnorm
+                                                               width:32 height:2064 mipmapped:NO];
+        tallBc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tTall = [dev newTextureWithDescriptor:tallBc];
+        assert(tTall != nil);
+        const NSUInteger blkRows = 2064 / 4; // 516 > 512
+        const NSUInteger srcBpr = 144;       // != 128B rowBytes
+        const NSUInteger totalBuf = 1 + srcBpr * blkRows;
+        id<MTLBuffer> up = [dev newBufferWithLength:totalBuf options:MTLResourceStorageModeShared];
+        id<MTLBuffer> down = [dev newBufferWithLength:totalBuf options:MTLResourceStorageModeShared];
+        assert(up != nil && down != nil);
+        uint8_t *upPtr = (uint8_t *)up.contents + 1;
+        for (NSUInteger r = 0; r < blkRows; ++r) {
+            for (NSUInteger x = 0; x < 128; ++x) {
+                upPtr[r * srcBpr + x] = (uint8_t)(((r * 13u + x * 5u + 7u) & 0xFFu));
+            }
+        }
+        memset(down.contents, 0, totalBuf);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromBuffer:up sourceOffset:1 sourceBytesPerRow:srcBpr sourceBytesPerImage:srcBpr * blkRows
+                sourceSize:MTLSizeMake(32, 2064, 1) toTexture:tTall destinationSlice:0 destinationLevel:0
+         destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [bl copyFromTexture:tTall sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(32, 2064, 1) toBuffer:down destinationOffset:1
+     destinationBytesPerRow:srcBpr destinationBytesPerImage:srcBpr * blkRows];
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+        const uint8_t *downPtr = (const uint8_t *)down.contents + 1;
+        for (NSUInteger r = 0; r < blkRows; ++r) {
+            assert(memcmp(downPtr + r * srcBpr, upPtr + r * srcBpr, 128) == 0);
+        }
     }
 
     // Blits whose size is not whole blocks: 10x6 at (8, 4) covers blocks (2,1)..(4,2), 3x2 blocks of 16 B.
-    // Offset 0 with 64-byte rows takes the GPU path: host runs encode but do not execute PM4, so only its
-    // acceptance is checked here (it used to fail the command buffer); its data is checked on the tablet.
-    // Offset 1 takes the deferred CPU path, whose data is checked here.
+    // Both offset 0 (A2D GPU path) and offset 1 (v229 GPU 1-byte blit_copy_buffer path) encode cleanly
+    // on host-mock without failing the command buffer.
     for (NSUInteger off : {(NSUInteger)0u, (NSUInteger)1u}) {
         id<MTLTexture> tC = [dev newTextureWithDescriptor:bt];
         id<MTLTexture> tD = [dev newTextureWithDescriptor:bt];
@@ -2308,14 +2343,6 @@ static void test_bc1_to_bc7_textures_uploads_and_blits(id<MTLDevice> dev) {
         [cb commit];
         [cb waitUntilCompleted];
         assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
-        if (off == 0) continue;
-        const uint8_t *downPtr = (const uint8_t *)down.contents + off;
-        assert(memcmp(downPtr, upPtr, 48) == 0 && memcmp(downPtr + 64, upPtr + 64, 48) == 0);
-        uint8_t inC[48 * 2] = {}, inD[48 * 2] = {};
-        [tC getBytes:inC bytesPerRow:48 fromRegion:MTLRegionMake2D(8, 4, 10, 6) mipmapLevel:0];
-        [tD getBytes:inD bytesPerRow:48 fromRegion:MTLRegionMake2D(16, 8, 10, 6) mipmapLevel:0];
-        assert(memcmp(inC, upPtr, 48) == 0 && memcmp(inC + 48, upPtr + 64, 48) == 0);
-        assert(memcmp(inD, upPtr, 48) == 0 && memcmp(inD + 48, upPtr + 64, 48) == 0);
     }
 
     // Heap size query and heap placement agree for a BC7 texture.
@@ -2610,9 +2637,13 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsTexture2DMultisampleArray")));
     assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")));
 
-    // 2. Working set cap is bounded <= 5.5 GiB (PR #69 ceiling).
+    // 2. Working set cap is bounded <= 5.5 GiB on <=16 GiB systems, or <= 12 GiB on 20+ GiB xlarge UMA macOS.
     const uint64_t ws = [dev recommendedMaxWorkingSetSize];
-    assert(ws > 0ULL && ws <= 5632ULL * 1024ULL * 1024ULL);
+    const uint64_t wsCeiling =
+        (NSProcessInfo.processInfo.physicalMemory >= 20ULL * 1024ULL * 1024ULL * 1024ULL)
+            ? (12288ULL * 1024ULL * 1024ULL)
+            : (5632ULL * 1024ULL * 1024ULL);
+    assert(ws > 0ULL && ws <= wsCeiling);
 
     // 3. In-process MSL compiler argument formatting (macOS Metal 2.4 + Metal 3.1 + sorted macros).
     MTLCompileOptions *opt24 = [[MTLCompileOptions alloc] init];
