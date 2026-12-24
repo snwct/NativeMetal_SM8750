@@ -4953,7 +4953,8 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 if (dst_va == 0ULL || (dst_va & 7ULL) != 0ULL) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
-                const uint32_t seg_flag = writer.in_pass() ? NM_IB_SEG_CONTAINS_RENDER_PASS : 0u;
+                const uint32_t seg_flag =
+                    writer.in_pass() ? static_cast<uint32_t>(NM_IB_SEG_CONTAINS_RENDER_PASS) : 0u;
                 st = writer.ensure_budget(8u, n_bos + 1u, n_relocs, seg_flag);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_refs_for(ci);
