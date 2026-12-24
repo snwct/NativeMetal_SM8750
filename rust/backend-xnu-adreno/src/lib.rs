@@ -11,7 +11,7 @@
 pub mod abi;
 pub mod transport;
 
-use core::sync::atomic::{fence, AtomicU32, Ordering};
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,7 @@ use native_metal_schema::{
 
 use crate::abi::{
     access_flags, as_bytes, as_bytes_mut, bo_alloc_flags, device_flags, manifest_flags, map_flag,
-    map_perm, method, params_flags, status_page, NativeAdrenoAbiBoAlloc,
+    map_perm, method, params_flags, status_page, v3, NativeAdrenoAbiBoAlloc,
     NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap, NativeAdrenoAbiBoCpuMapReply,
     NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree, NativeAdrenoAbiBoImport,
     NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply, NativeAdrenoAbiDeviceInfo,
@@ -155,6 +155,20 @@ struct FencePagePtr(*const NativeAdrenoAbiFencePage);
 // heap mock in tests), accessed exclusively via atomic acquire loads until unmapped in Drop.
 unsafe impl Send for FencePagePtr {}
 
+#[derive(Debug, Clone, Copy)]
+struct GpuPagePtr(*const v3::GpuPage);
+
+// SAFETY: Points to the read-only 16 KiB `gpu_abi.h` v3 `GpuPage` mapped at open (or stable
+// heap mock in tests), accessed exclusively via atomic acquire loads. Never unmapped by userland.
+unsafe impl Send for GpuPagePtr {}
+
+/// Handle + shared-page slot for a `gpu_abi.h` v3 `GpuEvent` (`MTLSharedEvent` timeline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuV3Event {
+    pub handle: u64,
+    pub value_slot: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XnuAdrenoError {
     InvalidArgument(&'static str),
@@ -185,6 +199,8 @@ struct XnuBo {
     cpu_ptr: Option<*mut u8>,
     cpu_token: Option<u32>,
     is_imported: bool,
+    /// True iff created via `gpu_abi.h` v3 `GpuBoSurface` (eligible for `GpuSubmit` `GpuSurfaceUse[]`).
+    is_surface: bool,
     descriptor: NmResourceDescriptor,
 }
 
@@ -560,8 +576,14 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     manifest_seq: u64,
     scoped_submit_supported: bool,
     direct_abi: bool,
+    gpu_abi_v3: bool,
     status_page: Option<SharedStatusPagePtr>,
     fence_page: Option<FencePagePtr>,
+    gpu_page: Option<GpuPagePtr>,
+    v3_value_slot: u32,
+    v3_fault_slot: u32,
+    v3_last_fault: u64,
+    v3_budget_bytes: u64,
     fence_page_epoch: u32,
     fence_page_submitted: u64,
     cached_fault_epoch: u32,
@@ -674,6 +696,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             return Err(XnuAdrenoError::InvalidArgument(
                 "mailbox transport cannot carry 3104-byte NativeAdrenoAbiSubmit; IOKit tunnel required",
             ));
+        }
+        if transport.is_gpu_abi_v3() {
+            return Self::new_v3(transport, address_space_generation);
         }
         let direct_abi = transport.is_direct_abi();
         let mut params = NativeAdrenoAbiParams::default();
@@ -814,8 +839,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             manifest_seq: 0,
             scoped_submit_supported,
             direct_abi,
+            gpu_abi_v3: false,
             status_page,
             fence_page,
+            gpu_page: None,
+            v3_value_slot: 0,
+            v3_fault_slot: 0,
+            v3_last_fault: 0,
+            v3_budget_bytes: 0,
             fence_page_epoch,
             fence_page_submitted: 0,
             cached_fault_epoch,
@@ -827,25 +858,379 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         })
     }
 
+    fn new_v3(
+        mut transport: T,
+        address_space_generation: u64,
+    ) -> Result<Self, XnuAdrenoError> {
+        let mut info = v3::GpuInfo::default();
+        transport.call_v3(v3::method::INFO, &[], as_bytes_mut(&mut info))?;
+        if info.page == 0 || info.chip_id == 0 {
+            return Err(XnuAdrenoError::AbiMismatch("invalid gpu_abi.h v3 GpuInfo"));
+        }
+        let gpu_profile = gpu_profile_for_chip(info.chip_id)
+            .ok_or(XnuAdrenoError::UnsupportedChip(info.chip_id))?;
+        if !gpu_profile.supports_xnu_submit() {
+            return Err(XnuAdrenoError::UnimplementedChip {
+                chip_id: info.chip_id,
+                gpu_gen: gpu_profile.gpu_gen,
+                reason: "XNU Adreno backend transport/submit not yet implemented for this GPU generation",
+            });
+        }
+
+        let mut q_created = v3::GpuQueueCreated::default();
+        transport.call_v3(v3::method::QUEUE_CREATE, &[], as_bytes_mut(&mut q_created))?;
+        if q_created.handle == 0
+            || (q_created.value_slot as usize) >= v3::GPU_PAGE_SLOTS
+            || (q_created.fault_slot as usize) >= v3::GPU_PAGE_SLOTS
+        {
+            if q_created.handle != 0 {
+                let h = v3::GpuHandle { handle: q_created.handle };
+                let _ = transport.call_v3(v3::method::CLOSE, as_bytes(&h), &mut []);
+            }
+            return Err(XnuAdrenoError::AbiMismatch("invalid gpu_abi.h v3 GpuQueueCreated"));
+        }
+
+        let cached = (info.flags & v3::GPU_INFO_CACHED) != 0;
+        let ubwc_mode_bits = if info.ubwc_version >= 5 {
+            2u32 << params_flags::DPU_UBWC_MODE_SHIFT
+        } else {
+            0u32
+        };
+        let params = NativeAdrenoAbiParams {
+            abi_version: 3,
+            input_bits: 48,
+            output_bits: 40,
+            flags: params_flags::HOST_IMPORT
+                | params_flags::GPU_PRIVATE
+                | if cached { params_flags::OWNED_COHERENT } else { 0 }
+                | ubwc_mode_bits,
+            max_bo_bytes: info.max_bo_bytes,
+        };
+        let synthetic_va_size = info.budget_bytes.max(1u64 << 32);
+        let dev_info = NativeAdrenoAbiDeviceInfo {
+            chip_id: info.chip_id,
+            gmem_bytes: info.gmem_bytes,
+            gmem_base: info.gmem_base,
+            uche_trap_base: info.uche_trap_base,
+            va_start: 0x1000_0000,
+            va_size: synthetic_va_size,
+            highest_bank_bit: info.highest_bank_bit,
+            ubwc_swizzle: info.ubwc_swizzle,
+            macrotile_mode: info.macrotile_mode,
+            ubwc_version: info.ubwc_version,
+            flags: if cached { device_flags::CACHED_COHERENT } else { 0 },
+            reserved: 0,
+        };
+        let iova_alloc = IovaAllocator::new(dev_info.va_start, dev_info.va_size)?;
+        let gpu_page = Some(GpuPagePtr(info.page as *const v3::GpuPage));
+
+        let pm4_ring_enabled = std::env::var("NM_V2_DISABLE_PM4_RING").as_deref() != Ok("1");
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+        let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) = {
+            let ws = is_window_server_process();
+            if ws {
+                (true, PM4_RING_BYTES, MAX_POOLED_IB_BYTES_WS)
+            } else {
+                (false, PM4_RING_INITIAL_BYTES_CLIENT, MAX_POOLED_IB_BYTES_CLIENT)
+            }
+        };
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+        let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) =
+            (false, PM4_RING_BYTES, MAX_POOLED_IB_BYTES);
+
+        Ok(Self {
+            transport,
+            params,
+            dev_info,
+            gpu_profile,
+            queue_id: q_created.handle,
+            address_space_generation,
+            next_token_id: 1,
+            iova_alloc,
+            last_faults: 0,
+            last_suspends: 0,
+            bos: metal_plan::FxHashMap::default(),
+            imported_ids: metal_plan::FxHashSet::default(),
+            imported_inline: [0u64; 8],
+            imported_inline_len: 0,
+            imported_inline_valid: true,
+            pending_ibs: VecDeque::new(),
+            retired_ib_bos: Vec::new(),
+            quarantined_ibs: Vec::new(),
+            quarantined_raw_bos: BTreeMap::new(),
+            last_failed_rollback_token: None,
+            retired_ib_bytes: 0,
+            max_pooled_ib_bytes,
+            pm4_ring: None,
+            pm4_ring_enabled,
+            pm4_ring_initial_bytes,
+            pm4_ring_promoted: false,
+            pm4_ring_submit_pinned: false,
+            is_ws_process,
+            pm4_ring_hits: 0,
+            pm4_ring_fallbacks: 0,
+            ib_pool_hits: 0,
+            ib_pool_misses: 0,
+            cpu_clean_count: 0,
+            cpu_clean_bytes: 0,
+            cpu_invalidate_count: 0,
+            status_page_poll_hits: 0,
+            status_page_wait_hits: 0,
+            fence_page_wait_hits: 0,
+            manifest_submit_count: 0,
+            manifest_submit_supported: false,
+            manifest_flex_submit_count: 0,
+            manifest_flex_supported: false,
+            manifest_seq: 0,
+            scoped_submit_supported: false,
+            direct_abi: false,
+            gpu_abi_v3: true,
+            status_page: None,
+            fence_page: None,
+            gpu_page,
+            v3_value_slot: q_created.value_slot,
+            v3_fault_slot: q_created.fault_slot,
+            v3_last_fault: 0,
+            v3_budget_bytes: info.budget_bytes,
+            fence_page_epoch: 0,
+            fence_page_submitted: 0,
+            cached_fault_epoch: 0,
+            cached_suspends: 0,
+            cached_recovery_epoch: 0,
+            status_epoch_valid: false,
+            submit_used_spans: Vec::new(),
+            submit_ib2_place_map: metal_plan::FxHashMap::default(),
+        })
+    }
+
     pub fn status_page_active(&self) -> bool {
-        self.status_page.is_some() && self.status_epoch_valid
+        (self.status_page.is_some() && self.status_epoch_valid)
+            || (self.gpu_abi_v3 && self.gpu_page.is_some())
     }
 
     pub fn is_direct_abi(&self) -> bool {
         self.direct_abi
     }
 
+    pub fn is_gpu_abi_v3(&self) -> bool {
+        self.gpu_abi_v3
+    }
+
+    pub fn gpu_page_raw_ptr(&self) -> Option<usize> {
+        self.gpu_page.map(|p| p.0 as usize)
+    }
+
+    pub fn v3_queue_wait_info(&self) -> Option<(u64, usize, u32, u32)> {
+        if !self.gpu_abi_v3 {
+            return None;
+        }
+        let ptr = self.gpu_page?.0 as usize;
+        Some((self.queue_id, ptr, self.v3_value_slot, self.v3_fault_slot))
+    }
+
+    pub fn v3_budget_bytes(&self) -> u64 {
+        self.v3_budget_bytes
+    }
+
+    #[inline]
+    pub fn peek_v3_page_slot(page_ptr: usize, slot: u32) -> Option<(bool, u64)> {
+        if page_ptr == 0 || (slot as usize) >= v3::GPU_PAGE_SLOTS {
+            return None;
+        }
+        let page = page_ptr as *const v3::GpuPage;
+        unsafe {
+            let lost = (&*(&(*page).lost as *const u32 as *const AtomicU32))
+                .load(Ordering::Acquire);
+            let val = (&*(&(*page).slots[slot as usize] as *const u64 as *const AtomicU64))
+                .load(Ordering::Acquire);
+            Some((lost != 0, val))
+        }
+    }
+
+    #[inline]
+    fn v3_read_lost_and_slots(&self) -> Option<(bool, u64, u64)> {
+        let page = self.gpu_page?.0;
+        if page.is_null() {
+            return None;
+        }
+        unsafe {
+            let lost = (&*(&(*page).lost as *const u32 as *const AtomicU32))
+                .load(Ordering::Acquire);
+            let val = (&*(&(*page).slots[self.v3_value_slot as usize] as *const u64
+                as *const AtomicU64))
+                .load(Ordering::Acquire);
+            let fault = (&*(&(*page).slots[self.v3_fault_slot as usize] as *const u64
+                as *const AtomicU64))
+                .load(Ordering::Acquire);
+            Some((lost != 0, val, fault))
+        }
+    }
+
+    #[inline]
+    fn v3_read_clock_zero(&self) -> Option<u64> {
+        let page = self.gpu_page?.0;
+        if page.is_null() {
+            return None;
+        }
+        unsafe {
+            Some(
+                (&*(&(*page).clock_zero as *const u64 as *const AtomicU64))
+                    .load(Ordering::Acquire),
+            )
+        }
+    }
+
     pub fn fence_page_active(&self) -> bool {
-        self.fence_page.is_some() && self.fence_page_epoch != 0
+        (self.fence_page.is_some() && self.fence_page_epoch != 0)
+            || (self.gpu_abi_v3 && self.gpu_page.is_some())
     }
 
     pub fn gpu_private_supported(&self) -> bool {
-        self.direct_abi && (self.params.flags & params_flags::GPU_PRIVATE) != 0
+        (self.direct_abi || self.gpu_abi_v3)
+            && (self.params.flags & params_flags::GPU_PRIVATE) != 0
+    }
+
+    /// `gpu_abi.h` v3 `GpuMethodBoState` (`Keep` / `Volatile` / `Empty`, `MTLPurgeableState`).
+    pub fn set_bo_state(&mut self, token: NmResourceToken, state: u32) -> Result<u32, XnuAdrenoError> {
+        if !self.gpu_abi_v3 {
+            return Err(XnuAdrenoError::UnsupportedMethod(v3::method::BO_STATE));
+        }
+        if state > v3::bo_state::EMPTY {
+            return Err(XnuAdrenoError::InvalidArgument("invalid GpuBoState value"));
+        }
+        let handle = self
+            .bos
+            .get(&token.id)
+            .filter(|b| b.token == token && !b.is_imported)
+            .map(|b| b.handle)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        let req = v3::GpuBoState {
+            handle,
+            state,
+            zero: 0,
+        };
+        let mut rep = v3::GpuBoState::default();
+        self.transport
+            .call_v3(v3::method::BO_STATE, as_bytes(&req), as_bytes_mut(&mut rep))?;
+        Ok(rep.state)
+    }
+
+    /// Creates a `gpu_abi.h` v3 `GpuEvent` (either new with `initial` value, or imported from `port` with `initial == 0`).
+    pub fn create_v3_event(&mut self, initial: u64, port: u32) -> Result<GpuV3Event, XnuAdrenoError> {
+        if !self.gpu_abi_v3 {
+            return Err(XnuAdrenoError::UnsupportedMethod(v3::method::EVENT_CREATE));
+        }
+        if port != 0 && initial != 0 {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "v3 GpuEventCreate requires initial == 0 when importing port",
+            ));
+        }
+        let req = v3::GpuEventCreate {
+            initial,
+            port,
+            zero: 0,
+        };
+        let mut rep = v3::GpuEventCreated::default();
+        self.transport
+            .call_v3(v3::method::EVENT_CREATE, as_bytes(&req), as_bytes_mut(&mut rep))?;
+        if rep.handle == 0 || (rep.value_slot as usize) >= v3::GPU_PAGE_SLOTS {
+            return Err(XnuAdrenoError::AbiMismatch("invalid GpuEventCreated"));
+        }
+        Ok(GpuV3Event {
+            handle: rep.handle,
+            value_slot: rep.value_slot,
+        })
+    }
+
+    pub fn export_v3_event(&mut self, event: GpuV3Event) -> Result<u32, XnuAdrenoError> {
+        if !self.gpu_abi_v3 {
+            return Err(XnuAdrenoError::UnsupportedMethod(v3::method::EVENT_EXPORT));
+        }
+        let req = v3::GpuHandle { handle: event.handle };
+        let mut rep = v3::GpuPort::default();
+        self.transport
+            .call_v3(v3::method::EVENT_EXPORT, as_bytes(&req), as_bytes_mut(&mut rep))?;
+        Ok(rep.name)
+    }
+
+    pub fn signal_v3_event(&mut self, event: GpuV3Event, value: u64) -> Result<(), XnuAdrenoError> {
+        if !self.gpu_abi_v3 {
+            return Err(XnuAdrenoError::UnsupportedMethod(v3::method::EVENT_SIGNAL));
+        }
+        let req = v3::GpuPoint {
+            handle: event.handle,
+            value,
+        };
+        self.transport
+            .call_v3(v3::method::EVENT_SIGNAL, as_bytes(&req), &mut [])?;
+        Ok(())
+    }
+
+    pub fn read_v3_event_value(&self, event: GpuV3Event) -> Option<u64> {
+        let ptr = self.gpu_page?.0 as usize;
+        Self::peek_v3_page_slot(ptr, event.value_slot).map(|(_, v)| v)
+    }
+
+    pub fn wait_v3_event(
+        &mut self,
+        event: GpuV3Event,
+        target_value: u64,
+        deadline: u64,
+    ) -> Result<bool, XnuAdrenoError> {
+        if !self.gpu_abi_v3 {
+            return Err(XnuAdrenoError::UnsupportedMethod(v3::method::WAIT));
+        }
+        if let Some(ptr) = self.gpu_page.map(|p| p.0 as usize) {
+            if let Some((lost, val)) = Self::peek_v3_page_slot(ptr, event.value_slot) {
+                if val >= target_value {
+                    return Ok(true);
+                }
+                if lost {
+                    return Err(XnuAdrenoError::GpuFault {
+                        faults_before: self.last_faults,
+                        faults_after: self.last_faults + 1,
+                    });
+                }
+            }
+        }
+        let mut req_buf = [0u8; core::mem::size_of::<v3::GpuWait>() + core::mem::size_of::<v3::GpuPoint>()];
+        let hdr = v3::GpuWait {
+            deadline,
+            count: 1,
+            flags: 0,
+        };
+        let pt = v3::GpuPoint {
+            handle: event.handle,
+            value: target_value,
+        };
+        req_buf[..16].copy_from_slice(as_bytes(&hdr));
+        req_buf[16..32].copy_from_slice(as_bytes(&pt));
+        const K_IORETURN_TIMEOUT: i32 = 0xe000_02d6u32 as i32;
+        match self.transport.call_v3(v3::method::WAIT, &req_buf, &mut []) {
+            Ok(_) => Ok(true),
+            Err(XnuAdrenoError::IoKitError {
+                status: K_IORETURN_TIMEOUT,
+                ..
+            }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn close_v3_event(&mut self, event: GpuV3Event) -> Result<(), XnuAdrenoError> {
+        if !self.gpu_abi_v3 {
+            return Err(XnuAdrenoError::UnsupportedMethod(v3::method::CLOSE));
+        }
+        let req = v3::GpuHandle { handle: event.handle };
+        self.transport
+            .call_v3(v3::method::CLOSE, as_bytes(&req), &mut [])?;
+        Ok(())
     }
 
     #[inline]
     fn memory_pressure_active(&self) -> bool {
-        if self.direct_abi {
+        if self.gpu_abi_v3 {
+            false
+        } else if self.direct_abi {
             (self.params.flags & params_flags::DIRECT_MEMORY_PRESSURE_ACTIVE) != 0
         } else {
             (self.params.flags & params_flags::MEMORY_PRESSURE) != 0
@@ -1086,7 +1471,26 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// - `Some(false)`: `non_blocking` poll confirmed fence is still in-flight while IRQ retire is active.
     /// - `None`: caller must fall through to kernel `WAIT_FENCE`.
     pub fn try_fast_wait_fence(&mut self, fence_value: u64, non_blocking: bool) -> Option<bool> {
-        if fence_value == 0 || fence_value > u32::MAX as u64 {
+        if fence_value == 0 {
+            return None;
+        }
+        if self.gpu_abi_v3 {
+            if let Some((lost, done_val, fault_val)) = self.v3_read_lost_and_slots() {
+                if lost || fault_val > self.v3_last_fault {
+                    return None;
+                }
+                if done_val >= fence_value {
+                    self.fence_page_wait_hits += 1;
+                    return Some(true);
+                }
+                if non_blocking {
+                    self.fence_page_wait_hits += 1;
+                    return Some(false);
+                }
+            }
+            return None;
+        }
+        if fence_value > u32::MAX as u64 {
             return None;
         }
         if self.status_epoch_valid {
@@ -1161,7 +1565,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn owned_is_coherent(&self) -> bool {
-        if self.direct_abi {
+        if self.direct_abi || self.gpu_abi_v3 {
             (self.dev_info.flags & device_flags::CACHED_COHERENT) != 0
         } else {
             (self.params.flags & params_flags::OWNED_COHERENT) != 0
@@ -1216,6 +1620,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn has_memory_pressure(&mut self) -> Result<bool, XnuAdrenoError> {
+        if self.gpu_abi_v3 {
+            return Ok(false);
+        }
         if self.direct_abi && (self.params.flags & params_flags::DIRECT_MEMORY_PRESSURE_CAP) == 0 {
             return Ok(false);
         }
@@ -1230,6 +1637,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn query_dpu_ubwc_scanout_mode(&mut self) -> Result<u32, XnuAdrenoError> {
+        if self.gpu_abi_v3 {
+            // 0.15.0+ Sm8750Gpu + NativeGopDisplay + Sm8750Dpu always scan out UBWC 5.0
+            // on compressed 1-plane '&BGA' surfaces (SurfacePixels.h / DpuUbwc.h).
+            return Ok(if self.dev_info.ubwc_version >= 5 { 2 } else { 0 });
+        }
         let mut p = NativeAdrenoAbiParams::default();
         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
         self.params = p;
@@ -1535,7 +1947,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         if self.memory_pressure_active() {
             return false;
         }
-        if self.iova_alloc.free_bytes() < PM4_RING_MIN_FREE_IOVA {
+        if !self.gpu_abi_v3 && self.iova_alloc.free_bytes() < PM4_RING_MIN_FREE_IOVA {
             return false;
         }
         if target_bytes >= PM4_RING_BYTES && self.pm4_ring_initial_bytes < PM4_RING_BYTES {
@@ -1543,6 +1955,45 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
         let ring_bytes = target_bytes;
         let ring_sz = ring_bytes as u64;
+        if self.gpu_abi_v3 {
+            let coherent = self.owned_is_coherent();
+            let req = v3::GpuBoCreate {
+                object: 0,
+                bytes: ring_sz,
+                source: v3::bo_source::NEW,
+                flags: v3::bo_flags::GPU_READ_ONLY
+                    | if coherent { v3::bo_flags::CACHED } else { 0 },
+            };
+            let mut rep = v3::GpuBoCreated::default();
+            if self
+                .transport
+                .call_v3(v3::method::BO_CREATE, as_bytes(&req), as_bytes_mut(&mut rep))
+                .is_err()
+            {
+                return false;
+            }
+            let ptr = rep.cpu as *mut u8;
+            if rep.handle == 0 || rep.iova == 0 || ptr.is_null() || rep.bytes < ring_sz {
+                if rep.handle != 0 {
+                    let h = v3::GpuHandle { handle: rep.handle };
+                    let _ = self.transport.call_v3(v3::method::CLOSE, as_bytes(&h), &mut []);
+                }
+                return false;
+            }
+            self.pm4_ring = Some(Pm4RingArena {
+                handle: rep.handle,
+                iova: rep.iova,
+                size_bytes: ring_bytes,
+                as_generation: self.address_space_generation,
+                cpu_token: 0,
+                cpu_ptr: ptr,
+                tail: 0,
+                in_flight: VecDeque::new(),
+                pending_purge: false,
+                last_used: Instant::now(),
+            });
+            return true;
+        }
         let alloc_req = NativeAdrenoAbiBoAlloc {
             bytes: ring_sz,
             align_log2: 12,
@@ -1783,6 +2234,38 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             .as_ref()
             .is_some_and(|r| !r.in_flight.is_empty());
         if !has_pending {
+            return;
+        }
+        if self.gpu_abi_v3 {
+            let Some((lost, done_val, _)) = self.v3_read_lost_and_slots() else {
+                return;
+            };
+            if lost {
+                return;
+            }
+            let cur_gen = self.address_space_generation;
+            let mut free_now = false;
+            if let Some(ref mut ring) = self.pm4_ring {
+                if ring.as_generation != cur_gen {
+                    return;
+                }
+                while let Some(front) = ring.in_flight.front() {
+                    if front.fence.generation == cur_gen && front.fence.value <= done_val {
+                        ring.in_flight.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if ring.in_flight.is_empty() {
+                    ring.tail = 0;
+                    if ring.pending_purge {
+                        free_now = true;
+                    }
+                }
+            }
+            if free_now {
+                self.purge_pm4_ring(true);
+            }
             return;
         }
         let status_snap = if self.status_epoch_valid {
@@ -2031,6 +2514,28 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         if self.pending_ibs.is_empty() {
             return;
         }
+        if self.gpu_abi_v3 {
+            let Some((lost, done_val, _)) = self.v3_read_lost_and_slots() else {
+                return;
+            };
+            if lost {
+                return;
+            }
+            self.retry_quarantined_ibs();
+            let mut remaining = VecDeque::with_capacity(self.pending_ibs.len());
+            while let Some(ib) = self.pending_ibs.pop_front() {
+                if ib.as_generation == self.address_space_generation
+                    && ib.fence.value > 0
+                    && ib.fence.value <= done_val
+                {
+                    self.push_or_free_retired_ib(ib, false);
+                } else {
+                    remaining.push_back(ib);
+                }
+            }
+            self.pending_ibs = remaining;
+            return;
+        }
         let status_snap = if self.status_epoch_valid {
             self.status_page
                 .and_then(|p| Self::read_shared_status_raw(p.0))
@@ -2129,6 +2634,17 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         cpu_ptr: Option<*mut u8>,
         iova_range: Option<(u64, u64)>,
     ) -> Option<(u32, *mut u8)> {
+        if self.gpu_abi_v3 {
+            let req = v3::GpuHandle { handle };
+            if self
+                .transport
+                .call_v3(v3::method::CLOSE, as_bytes(&req), &mut [])
+                .is_ok()
+            {
+                return None;
+            }
+            return Some((0, core::ptr::null_mut()));
+        }
         if let Some(tok) = cpu_token.filter(|&t| t != 0) {
             if let Some(ptr) = cpu_ptr.filter(|p| !p.is_null()) {
                 if self.transport.unmap_cpu_view(tok, ptr).is_err() {
@@ -2281,7 +2797,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             }
             0usize
         };
-        let iova = self.alloc_iova(aligned_sz, align)?;
+        let iova = if self.gpu_abi_v3 {
+            0
+        } else {
+            self.alloc_iova(aligned_sz, align)?
+        };
         static PRIVATE_NONCOH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let private_noncoh = *PRIVATE_NONCOH.get_or_init(|| {
             matches!(
@@ -2319,7 +2839,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             Ok(m) => m,
             Err(e) => {
                 if let Some((handle, rem_tok, rem_ptr)) = outcome.failed_cleanup {
-                    let iova_rng = if self.address_space_generation == prep.as_generation {
+                    let iova_rng = if !self.gpu_abi_v3 && self.address_space_generation == prep.as_generation {
                         Some((prep.iova, prep.aligned_sz))
                     } else {
                         None
@@ -2331,7 +2851,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         if !rem_ptr.is_null() { Some(rem_ptr) } else { None },
                         iova_rng,
                     );
-                } else if self.address_space_generation == prep.as_generation {
+                } else if !self.gpu_abi_v3 && self.address_space_generation == prep.as_generation {
                     self.iova_alloc.free(prep.iova, prep.aligned_sz);
                 }
                 return Err(e);
@@ -2416,6 +2936,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 cpu_ptr: if !mapped.cpu_ptr.is_null() { Some(mapped.cpu_ptr) } else { None },
                 cpu_token: if mapped.cpu_token != 0 { Some(mapped.cpu_token) } else { None },
                 is_imported: false,
+                is_surface: false,
                 descriptor,
             },
         );
@@ -2428,6 +2949,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     pub fn prepare_host_import(
         &mut self,
         req: &ResourceAllocRequest,
+    ) -> Result<PreparedHostImport, XnuAdrenoError> {
+        self.prepare_host_import_with_iosurface(req, 0)
+    }
+
+    pub fn prepare_host_import_with_iosurface(
+        &mut self,
+        req: &ResourceAllocRequest,
+        iosurface_id: u32,
     ) -> Result<PreparedHostImport, XnuAdrenoError> {
         self.last_failed_rollback_token = None;
         let Some(host_addr) = req.external_handle else {
@@ -2474,7 +3003,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         if (self.params.flags & params_flags::HOST_IMPORT) == 0 {
             return Err(XnuAdrenoError::UnsupportedMethod(method::BO_IMPORT));
         }
-        let iova = self.alloc_iova(aligned_sz, align)?;
+        let iova = if self.gpu_abi_v3 {
+            0
+        } else {
+            self.alloc_iova(aligned_sz, align)?
+        };
         let is_compressed = metal_plan::is_compressed_format(req.pixel_format);
         let mut imp_flags = visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
             | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU
@@ -2511,6 +3044,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Ok(PreparedHostImport {
             req: *req,
             host_addr,
+            iosurface_id: if is_iosurface_import { iosurface_id } else { 0 },
             iova,
             aligned_sz,
             align,
@@ -2537,7 +3071,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             Ok(m) => m,
             Err(e) => {
                 if let Some(handle) = outcome.failed_cleanup_handle {
-                    let iova_rng = if self.address_space_generation == prep.as_generation {
+                    let iova_rng = if !self.gpu_abi_v3 && self.address_space_generation == prep.as_generation {
                         Some((prep.iova, prep.aligned_sz))
                     } else {
                         None
@@ -2549,7 +3083,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         Some(prep.host_addr as *mut u8),
                         iova_rng,
                     );
-                } else if self.address_space_generation == prep.as_generation {
+                } else if !self.gpu_abi_v3 && self.address_space_generation == prep.as_generation {
                     self.iova_alloc.free(prep.iova, prep.aligned_sz);
                 }
                 return Err(e);
@@ -2660,6 +3194,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 cpu_ptr: Some(prep.host_addr as *mut u8),
                 cpu_token: None,
                 is_imported: true,
+                is_surface: mapped.is_surface,
                 descriptor,
             },
         );
@@ -2690,6 +3225,33 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn poll_status(&mut self) -> Result<NativeAdrenoAbiStatus, XnuAdrenoError> {
+        if self.gpu_abi_v3 {
+            if let Some((lost, _done, fault_val)) = self.v3_read_lost_and_slots() {
+                if lost || fault_val > self.v3_last_fault {
+                    let before = self.last_faults;
+                    self.v3_last_fault = fault_val;
+                    self.last_faults = self.last_faults.saturating_add(1);
+                    if lost {
+                        self.address_space_generation += 1;
+                    }
+                    self.purge_pm4_ring(true);
+                    self.purge_ib_pool();
+                    return Err(XnuAdrenoError::GpuFault {
+                        faults_before: before,
+                        faults_after: self.last_faults,
+                    });
+                }
+                self.status_page_poll_hits += 1;
+                return Ok(NativeAdrenoAbiStatus {
+                    faults: self.last_faults,
+                    suspends: self.last_suspends,
+                });
+            }
+            return Ok(NativeAdrenoAbiStatus {
+                faults: self.last_faults,
+                suspends: self.last_suspends,
+            });
+        }
         // M4.9 R2-1: Capture RO status-page snapshot BEFORE any GET_STATUS call.
         // If fault_epoch and suspends are unchanged and page is not poisoned, return in 0 traps.
         let snap_before = self.status_page.and_then(|p| Self::read_shared_status_raw(p.0));
@@ -2756,6 +3318,17 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn query_timestamp(&mut self) -> Result<u64, XnuAdrenoError> {
+        if self.gpu_abi_v3 {
+            let clock_zero = self.v3_read_clock_zero().unwrap_or(0);
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                return Ok(crate::transport::iokit::v3_timestamp_from_clock_zero(clock_zero));
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            {
+                return Ok(v3::ns_to_gpu_ticks(clock_zero));
+            }
+        }
         let mut ts = NativeAdrenoAbiTimestamp::default();
         self.transport
             .call_tunnel(method::GET_TIMESTAMP, &[], as_bytes_mut(&mut ts))?;
@@ -2763,8 +3336,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn set_priority(&mut self, foreground: u32, background: u32) -> Result<(), XnuAdrenoError> {
-        if self.direct_abi {
-            // Selector 17 on Sm8750Gpu is DISPLAY_HOLD, never SET_PRIORITY.
+        if self.direct_abi || self.gpu_abi_v3 {
+            // Selector 17 on Sm8750Gpu v2 is DISPLAY_HOLD; v3 has no SET_PRIORITY.
             return Err(XnuAdrenoError::UnsupportedMethod(method::SET_PRIORITY));
         }
         let req = NativeAdrenoAbiPriority {
@@ -2870,6 +3443,16 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 .ok_or(XnuAdrenoError::InvalidBoHandle)?;
             (bo.handle, bo.cpu_token, bo.cpu_ptr, bo.iova, bo.size_bytes)
         };
+        if self.gpu_abi_v3 {
+            let close_req = v3::GpuHandle { handle };
+            self.transport
+                .call_v3(v3::method::CLOSE, as_bytes(&close_req), &mut [])?;
+            self.bos.remove(&token.id);
+            if self.imported_ids.remove(&token.id) {
+                self.refresh_imported_inline();
+            }
+            return Ok(());
+        }
         if let Some(tok) = cpu_token {
             if let Some(ptr) = cpu_ptr {
                 let _ = self.transport.unmap_cpu_view(tok, ptr);
@@ -3047,7 +3630,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             handle,
             cpu_token,
             cpu_ptr,
-            iova_range: Some((iova, size_bytes)),
+            iova_range: if self.gpu_abi_v3 { None } else { Some((iova, size_bytes)) },
         })
     }
 
@@ -3202,9 +3785,43 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let use_manifest = self.manifest_submit_active() && scoped_imports.is_some();
         let manifest_flex_active = self.manifest_flex_active() && scoped_imports.is_some();
         let mut resolved_imports: Vec<(u64, u32, bool, u64)> = Vec::new();
+        let mut v3_surfaces: Vec<v3::GpuSurfaceUse> = Vec::new();
         let mut imports_all_valid = true;
         if let Some(leases) = scoped_imports {
-            if use_manifest || manifest_flex_active || self.scoped_submit_supported {
+            if self.gpu_abi_v3 {
+                for entry in leases {
+                    if let Some(bo) = self.bos.get(&entry.token.id) {
+                        if bo.token != entry.token
+                            || bo.as_generation != self.address_space_generation
+                        {
+                            imports_all_valid = false;
+                            break;
+                        }
+                        if bo.is_surface {
+                            let acc = v3::surface_access::READ
+                                | if entry.is_write {
+                                    v3::surface_access::WRITE
+                                } else {
+                                    0
+                                };
+                            if let Some(existing) =
+                                v3_surfaces.iter_mut().find(|s| s.bo == bo.handle)
+                            {
+                                existing.access |= acc;
+                            } else {
+                                v3_surfaces.push(v3::GpuSurfaceUse {
+                                    bo: bo.handle,
+                                    access: acc,
+                                    zero: 0,
+                                });
+                            }
+                        }
+                    } else {
+                        imports_all_valid = false;
+                        break;
+                    }
+                }
+            } else if use_manifest || manifest_flex_active || self.scoped_submit_supported {
                 for entry in leases {
                     if let Some(bo) = self.bos.get(&entry.token.id) {
                         if bo.token != entry.token
@@ -3606,6 +4223,59 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 // G4-2: Bucket poolable IB BOs (<= 1 MiB) to power-of-two sizes (16 KiB..1 MiB)
                 // so slight frame-to-frame PM4 size variation hits warm buckets!
                 let alloc_sz = ib_pool_bucket_size(aligned_sz);
+                if self.gpu_abi_v3 {
+                    let create_req = v3::GpuBoCreate {
+                        object: 0,
+                        bytes: alloc_sz,
+                        source: v3::bo_source::NEW,
+                        flags: v3::bo_flags::GPU_READ_ONLY
+                            | if coherent { v3::bo_flags::CACHED } else { 0 },
+                    };
+                    let mut created = v3::GpuBoCreated::default();
+                    let create_res = self.transport.call_v3(
+                        v3::method::BO_CREATE,
+                        as_bytes(&create_req),
+                        as_bytes_mut(&mut created),
+                    );
+                    let create_res = if create_res.is_err()
+                        && (!self.retired_ib_bos.is_empty() || !self.quarantined_ibs.is_empty())
+                    {
+                        self.purge_ib_pool();
+                        self.transport.call_v3(
+                            v3::method::BO_CREATE,
+                            as_bytes(&create_req),
+                            as_bytes_mut(&mut created),
+                        )
+                    } else {
+                        create_res
+                    };
+                    if let Err(e) = create_res {
+                        for (h, tok, ptr, va, sz) in uploaded {
+                            self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
+                        }
+                        return Err(e);
+                    }
+                    let ptr = created.cpu as *mut u8;
+                    if created.handle == 0 || created.iova == 0 || ptr.is_null() || created.bytes < alloc_sz {
+                        if created.handle != 0 {
+                            self.release_or_quarantine_ib(
+                                created.handle,
+                                None,
+                                None,
+                                created.iova,
+                                created.bytes,
+                                rollback_gen,
+                            );
+                        }
+                        for (h, tok, p, va, sz) in uploaded {
+                            self.release_or_quarantine_ib(h, tok, p, va, sz, rollback_gen);
+                        }
+                        return Err(XnuAdrenoError::InvalidArgument(
+                            "v3 BoCreate returned invalid IB BO mapping",
+                        ));
+                    }
+                    (created.handle, 0u32, ptr, created.iova, created.bytes)
+                } else {
                 let alloc_req = NativeAdrenoAbiBoAlloc {
                     bytes: alloc_sz,
                     align_log2: 12,
@@ -3718,6 +4388,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     ));
                 }
                 (handle, cmap_rep.token, ptr, map_rep.iova, alloc_sz)
+                }
             };
             if (total_bytes as u64) > bo_sz {
                 self.release_or_quarantine_ib(handle, Some(cpu_token), Some(ptr), iova, bo_sz, rollback_gen);
@@ -3758,12 +4429,54 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let mut rep = NativeAdrenoAbiSubmitReply::default();
         const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
         const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
+        let submit_res = if self.gpu_abi_v3 {
+            let n_ib = sub.buffer_count as usize;
+            let mut ibs = Vec::with_capacity(n_ib);
+            for b in &sub.buffers[..n_ib] {
+                if (b.iova & 3) != 0 || (b.bytes & 3) != 0 || b.bytes == 0 {
+                    for (h, tok, ptr, va, sz) in uploaded {
+                        self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
+                    }
+                    return Err(XnuAdrenoError::InvalidArgument("v3 IB iova/bytes not 4-byte aligned"));
+                }
+                let dwords = u32::try_from(b.bytes / 4)
+                    .ok()
+                    .filter(|&d| d > 0 && d <= v3::GPU_MAX_IB_DWORDS)
+                    .ok_or(XnuAdrenoError::InvalidArgument("v3 IB dwords out of range"));
+                let dwords = match dwords {
+                    Ok(d) => d,
+                    Err(e) => {
+                        for (h, tok, ptr, va, sz) in uploaded {
+                            self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
+                        }
+                        return Err(e);
+                    }
+                };
+                ibs.push(v3::GpuIb {
+                    iova: b.iova,
+                    dwords,
+                    zero: 0,
+                });
+            }
+            submit_v3_chunks_with(
+                self.queue_id,
+                &ibs,
+                &v3_surfaces,
+                &[],
+                &[],
+                |wire, out| self.transport.call_v3(v3::method::SUBMIT, wire, out),
+            )
+            .map(|val| {
+                rep.fence = val;
+                core::mem::size_of::<v3::GpuSubmitted>()
+            })
+        } else {
         let flex_res = if use_manifest || manifest_flex_active {
             self.try_submit_manifest_flex(&sub, &resolved_imports, imports_all_valid, &mut rep)
         } else {
             None
         };
-        let submit_res = if let Some(res) = flex_res {
+        if let Some(res) = flex_res {
             res
         } else if use_manifest {
             let kernel_has_seed =
@@ -3907,6 +4620,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 self.transport
                     .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
             })
+        }
         };
         if let Err(e) = submit_res {
             let g = self.address_space_generation;
@@ -3950,6 +4664,33 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Ok(fence)
     }
 
+    /// Submits a `gpu_abi.h` v3 job with explicit `GpuPoint` waits and signals (e.g. `GpuEvent`
+    /// timelines) and optional surface uses. Supports empty-IB timeline synchronization jobs.
+    pub fn submit_v3_with_events(
+        &mut self,
+        waits: &[v3::GpuPoint],
+        signals: &[v3::GpuPoint],
+        surfaces: &[v3::GpuSurfaceUse],
+    ) -> Result<NmFenceToken, XnuAdrenoError> {
+        if !self.gpu_abi_v3 {
+            return Err(XnuAdrenoError::UnsupportedMethod(v3::method::SUBMIT));
+        }
+        let val = submit_v3_chunks_with(
+            self.queue_id,
+            &[],
+            surfaces,
+            waits,
+            signals,
+            |wire, out| self.transport.call_v3(v3::method::SUBMIT, wire, out),
+        )?;
+        Ok(NmFenceToken::new(
+            BackendKind::XnuAdreno as u32,
+            self.queue_id as u32,
+            self.address_space_generation,
+            val,
+        ))
+    }
+
     /// Step 1 of unlocked kernel submit: validate segments, upload IB1+IB2 into `pm4_ring` or
     /// pooled IB BOs, resolve manifest handles, and pin `pm4_ring` so the caller can release the
     /// device mutex during the blocking IOKit `SUBMIT`/`SUBMIT_MANIFEST` ioctl.
@@ -3976,8 +4717,40 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let kernel_has_seed =
             !self.direct_abi && (self.params.flags & params_flags::SUBMIT_MANIFEST_SEED) != 0;
         let mut resolved_imports: Vec<(u64, u32, bool, u64)> = Vec::new();
+        let mut v3_surfaces: Vec<v3::GpuSurfaceUse> = Vec::new();
         let mut imports_all_valid = true;
-        if use_manifest || manifest_flex_active || self.scoped_submit_supported {
+        if self.gpu_abi_v3 {
+            for entry in scoped_imports {
+                if let Some(bo) = self.bos.get(&entry.token.id) {
+                    if bo.token != entry.token || bo.as_generation != self.address_space_generation {
+                        imports_all_valid = false;
+                        break;
+                    }
+                    if bo.is_surface {
+                        let acc = v3::surface_access::READ
+                            | if entry.is_write {
+                                v3::surface_access::WRITE
+                            } else {
+                                0
+                            };
+                        if let Some(existing) =
+                            v3_surfaces.iter_mut().find(|s| s.bo == bo.handle)
+                        {
+                            existing.access |= acc;
+                        } else {
+                            v3_surfaces.push(v3::GpuSurfaceUse {
+                                bo: bo.handle,
+                                access: acc,
+                                zero: 0,
+                            });
+                        }
+                    }
+                } else {
+                    imports_all_valid = false;
+                    break;
+                }
+            }
+        } else if use_manifest || manifest_flex_active || self.scoped_submit_supported {
             for entry in scoped_imports {
                 if let Some(bo) = self.bos.get(&entry.token.id) {
                     if bo.token != entry.token || bo.as_generation != self.address_space_generation {
@@ -4368,6 +5141,59 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     } else {
                         self.ib_pool_misses += 1;
                         let alloc_sz = ib_pool_bucket_size(aligned_sz);
+                        if self.gpu_abi_v3 {
+                            let create_req = v3::GpuBoCreate {
+                                object: 0,
+                                bytes: alloc_sz,
+                                source: v3::bo_source::NEW,
+                                flags: v3::bo_flags::GPU_READ_ONLY
+                                    | if coherent { v3::bo_flags::CACHED } else { 0 },
+                            };
+                            let mut created = v3::GpuBoCreated::default();
+                            let create_res = self.transport.call_v3(
+                                v3::method::BO_CREATE,
+                                as_bytes(&create_req),
+                                as_bytes_mut(&mut created),
+                            );
+                            let create_res = if create_res.is_err()
+                                && (!self.retired_ib_bos.is_empty() || !self.quarantined_ibs.is_empty())
+                            {
+                                self.purge_ib_pool();
+                                self.transport.call_v3(
+                                    v3::method::BO_CREATE,
+                                    as_bytes(&create_req),
+                                    as_bytes_mut(&mut created),
+                                )
+                            } else {
+                                create_res
+                            };
+                            if let Err(e) = create_res {
+                                for (h, tok, ptr, va, sz) in uploaded {
+                                    self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
+                                }
+                                return Err(e);
+                            }
+                            let ptr = created.cpu as *mut u8;
+                            if created.handle == 0 || created.iova == 0 || ptr.is_null() || created.bytes < alloc_sz {
+                                if created.handle != 0 {
+                                    self.release_or_quarantine_ib(
+                                        created.handle,
+                                        None,
+                                        None,
+                                        created.iova,
+                                        created.bytes,
+                                        rollback_gen,
+                                    );
+                                }
+                                for (h, tok, p, va, sz) in uploaded {
+                                    self.release_or_quarantine_ib(h, tok, p, va, sz, rollback_gen);
+                                }
+                                return Err(XnuAdrenoError::InvalidArgument(
+                                    "v3 BoCreate returned invalid IB BO mapping",
+                                ));
+                            }
+                            (created.handle, 0u32, ptr, created.iova, created.bytes)
+                        } else {
                         let alloc_req = NativeAdrenoAbiBoAlloc {
                             bytes: alloc_sz,
                             align_log2: 12,
@@ -4479,6 +5305,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             ));
                         }
                         (handle, cmap_rep.token, ptr, map_rep.iova, alloc_sz)
+                        }
                     };
                 if (total_bytes as u64) > bo_sz {
                     self.release_or_quarantine_ib(handle, Some(cpu_token), Some(ptr), iova, bo_sz, rollback_gen);
@@ -4524,6 +5351,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Ok(PreparedKernelSubmit {
             sub,
             resolved_imports,
+            v3_surfaces,
             imports_all_valid,
             use_manifest,
             manifest_flex_active,
@@ -4646,6 +5474,89 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
     selector: u32,
     prep: &PreparedOwnedBoAlloc,
 ) -> PreparedOwnedBoAllocOutcome {
+    if selector == crate::transport::iokit::GPU_ABI_V3_SELECTOR {
+        let mut flags = 0u32;
+        if prep.owned_is_coherent {
+            flags |= v3::bo_flags::CACHED;
+        }
+        if prep.no_cpu_map {
+            flags |= v3::bo_flags::NO_CPU;
+        }
+        if (prep.req.visibility.gpu_access_mask & map_perm::WRITE) == 0 {
+            flags |= v3::bo_flags::GPU_READ_ONLY;
+        }
+        let create_req = v3::GpuBoCreate {
+            object: 0,
+            bytes: prep.aligned_sz,
+            source: v3::bo_source::NEW,
+            flags,
+        };
+        let mut created = v3::GpuBoCreated::default();
+        if let Err(e) = crate::transport::iokit::call_v3_raw(
+            connect,
+            v3::method::BO_CREATE,
+            as_bytes(&create_req),
+            as_bytes_mut(&mut created),
+        ) {
+            return PreparedOwnedBoAllocOutcome {
+                result: Err(e),
+                failed_cleanup: None,
+            };
+        }
+        let cpu_ptr = if prep.no_cpu_map {
+            core::ptr::null_mut()
+        } else {
+            created.cpu as *mut u8
+        };
+        if created.handle == 0
+            || created.iova == 0
+            || (!prep.no_cpu_map && (cpu_ptr.is_null() || created.bytes < prep.aligned_sz))
+        {
+            let failed_cleanup = if created.handle != 0 {
+                let h = v3::GpuHandle {
+                    handle: created.handle,
+                };
+                if crate::transport::iokit::call_v3_raw(
+                    connect,
+                    v3::method::CLOSE,
+                    as_bytes(&h),
+                    &mut [],
+                )
+                .is_err()
+                {
+                    Some((created.handle, 0, core::ptr::null_mut()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            return PreparedOwnedBoAllocOutcome {
+                result: Err(XnuAdrenoError::InvalidArgument(
+                    "v3 BoCreate returned invalid owned BO mapping",
+                )),
+                failed_cleanup,
+            };
+        }
+        if !cpu_ptr.is_null() && prep.ubwc_flag_bytes > 0 {
+            unsafe {
+                core::ptr::write_bytes(
+                    cpu_ptr,
+                    metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+                    prep.ubwc_flag_bytes,
+                );
+            }
+        }
+        return PreparedOwnedBoAllocOutcome {
+            result: Ok(PreparedOwnedBoAllocMapped {
+                handle: created.handle,
+                cpu_ptr,
+                cpu_token: 0,
+                mapped_iova: created.iova,
+            }),
+            failed_cleanup: None,
+        };
+    }
     let cleanup_raw = |handle: u64, cpu_token: u32, cpu_ptr: *mut u8| -> Option<(u64, u32, *mut u8)> {
         let mut rem_tok = cpu_token;
         let mut rem_ptr = cpu_ptr;
@@ -4811,6 +5722,7 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
 pub struct PreparedHostImport {
     pub req: ResourceAllocRequest,
     pub host_addr: u64,
+    pub iosurface_id: u32,
     pub iova: u64,
     pub aligned_sz: u64,
     pub align: u64,
@@ -4832,6 +5744,7 @@ pub struct PreparedHostImportMapped {
     pub mapped_permissions: u32,
     pub effective_rw_coherent_import: bool,
     pub effective_uncached_import: bool,
+    pub is_surface: bool,
 }
 
 unsafe impl Send for PreparedHostImportMapped {}
@@ -4853,6 +5766,67 @@ pub fn execute_prepared_host_import_tunnel_raw(
     selector: u32,
     prep: &PreparedHostImport,
 ) -> PreparedHostImportOutcome {
+    if selector == crate::transport::iokit::GPU_ABI_V3_SELECTOR {
+        let use_surface = prep.iosurface_id != 0
+            && prep.req.kind == native_metal_schema::ResourceKind::ExternalIoSurface as u16;
+        let create_req = if use_surface {
+            v3::GpuBoCreate {
+                object: u64::from(prep.iosurface_id),
+                bytes: 0,
+                source: v3::bo_source::SURFACE,
+                flags: 0,
+            }
+        } else {
+            v3::GpuBoCreate {
+                object: prep.host_addr,
+                bytes: prep.aligned_sz,
+                source: v3::bo_source::PAGES,
+                flags: if prep.want_gpu_ro {
+                    v3::bo_flags::GPU_READ_ONLY
+                } else {
+                    0
+                },
+            }
+        };
+        let mut created = v3::GpuBoCreated::default();
+        if let Err(e) = crate::transport::iokit::call_v3_raw(
+            connect,
+            v3::method::BO_CREATE,
+            as_bytes(&create_req),
+            as_bytes_mut(&mut created),
+        ) {
+            return PreparedHostImportOutcome {
+                result: Err(e),
+                failed_cleanup_handle: None,
+            };
+        }
+        // For GpuBoSurface, kernel returns `s->range.iova + (allocOffset % GpuPageSize)`.
+        // NativeAdrenoMetalV2 computes plane offsets from `pageAlignedBase` (aligned to host page),
+        // so align the root IOVA down to the 16 KiB page base (matching `s->range.iova`) when a
+        // sub-page offset is present; for 16 KiB-aligned surfaces this is a no-op.
+        let mapped_iova = if use_surface {
+            created.iova & !((16384u64) - 1)
+        } else {
+            created.iova
+        };
+        let mapped_permissions = if !use_surface && prep.want_gpu_ro {
+            map_perm::READ
+        } else {
+            map_perm::READ | map_perm::WRITE
+        };
+        return PreparedHostImportOutcome {
+            result: Ok(PreparedHostImportMapped {
+                handle: created.handle,
+                mapped_iova,
+                mapped_permissions,
+                // GpuResidency.cpp maps both GpuSurface (kSharedPages) and GpuBoPages with cached=true.
+                effective_rw_coherent_import: true,
+                effective_uncached_import: false,
+                is_surface: use_surface,
+            }),
+            failed_cleanup_handle: None,
+        };
+    }
     let cleanup_raw = |handle: u64| -> Option<u64> {
         let free_req = NativeAdrenoAbiBoFree { handle };
         if crate::transport::iokit::call_tunnel_raw(
@@ -5087,6 +6061,7 @@ pub fn execute_prepared_host_import_tunnel_raw(
             mapped_permissions,
             effective_rw_coherent_import,
             effective_uncached_import,
+            is_surface: false,
         }),
         failed_cleanup_handle: None,
     }
@@ -5120,6 +6095,23 @@ pub fn execute_prepared_free_bo_tunnel_raw(
     selector: u32,
     prep: &PreparedBoFree,
 ) -> PreparedBoFreeOutcome {
+    if selector == crate::transport::iokit::GPU_ABI_V3_SELECTOR {
+        let req = v3::GpuHandle {
+            handle: prep.handle,
+        };
+        let result = crate::transport::iokit::call_v3_raw(
+            connect,
+            v3::method::CLOSE,
+            as_bytes(&req),
+            &mut [],
+        )
+        .map(|_| ());
+        return PreparedBoFreeOutcome {
+            result,
+            rem_cpu_token: 0,
+            rem_cpu_ptr: core::ptr::null_mut(),
+        };
+    }
     let mut rem_tok = prep.cpu_token.unwrap_or(0);
     let mut rem_ptr = prep.cpu_ptr.unwrap_or(core::ptr::null_mut());
     if rem_tok != 0 {
@@ -5163,6 +6155,7 @@ pub fn execute_prepared_free_bo_tunnel_raw(
 pub struct PreparedKernelSubmit {
     sub: NativeAdrenoAbiSubmit,
     resolved_imports: Vec<(u64, u32, bool, u64)>,
+    v3_surfaces: Vec<v3::GpuSurfaceUse>,
     imports_all_valid: bool,
     use_manifest: bool,
     manifest_flex_active: bool,
@@ -5185,11 +6178,13 @@ pub struct RawSubmitOutcome {
 
 /// Transient kernel ring saturation status (`IOReturn` `kIOReturnBusy`, `-536870187`).
 const K_IORETURN_BUSY: i32 = 0xe000_02d5u32 as i32;
-/// Total retry window for transient `kIOReturnBusy` on multi-process GPU ring contention.
+/// `gpu_abi.h` v3 transient unfinished-job saturation (`kIOReturnNoResources`, `-536870210`).
+const K_IORETURN_NO_RESOURCES: i32 = 0xe000_02beu32 as i32;
+/// Total retry window for transient `kIOReturnBusy` / `kIOReturnNoResources` on multi-process GPU ring contention.
 const SUBMIT_BUSY_RETRY_DEADLINE: Duration = Duration::from_millis(2000);
 
 /// Retries a kernel GPU submit ioctl with bounded exponential backoff when `Sm8750Gpu` /
-/// `NativeAdrenoUserClient` returns `kIOReturnBusy` (`0xe000_02d5`) under concurrent ring pressure.
+/// `NativeAdrenoUserClient` returns `kIOReturnBusy` or `kIOReturnNoResources` under concurrent ring pressure.
 fn retry_submit_on_busy<T, F>(mut f: F) -> Result<T, XnuAdrenoError>
 where
     F: FnMut() -> Result<T, XnuAdrenoError>,
@@ -5199,7 +6194,7 @@ where
     loop {
         match f() {
             Err(XnuAdrenoError::IoKitError {
-                status: K_IORETURN_BUSY,
+                status: K_IORETURN_BUSY | K_IORETURN_NO_RESOURCES,
                 ..
             }) if start.elapsed() < SUBMIT_BUSY_RETRY_DEADLINE => {
                 let backoff_us = match attempt {
@@ -5213,6 +6208,112 @@ where
             other => return other,
         }
     }
+}
+
+/// Encodes and submits a `gpu_abi.h` v3 `GpuSubmit` (+ `GpuIb[]`, `GpuSurfaceUse[]`, `GpuPoint[]`),
+/// automatically splitting large IB lists into FIFO-ordered chunks when `ibs + surfaces + waits + signals`
+/// exceeds the 4096-byte `GpuMaxInput` inline cap (`GPU_SUBMIT_MAX_ENTRIES = 255`).
+fn submit_v3_chunks_with<F>(
+    queue: u64,
+    ibs: &[v3::GpuIb],
+    surfaces: &[v3::GpuSurfaceUse],
+    waits: &[v3::GpuPoint],
+    signals: &[v3::GpuPoint],
+    mut call_fn: F,
+) -> Result<u64, XnuAdrenoError>
+where
+    F: FnMut(&[u8], &mut [u8]) -> Result<usize, XnuAdrenoError>,
+{
+    let fixed_first = surfaces.len().saturating_add(waits.len());
+    let fixed_last = surfaces.len().saturating_add(signals.len());
+    let fixed_all = surfaces
+        .len()
+        .saturating_add(waits.len())
+        .saturating_add(signals.len());
+
+    // Single-chunk fast path (including empty-IB timeline jobs).
+    if ibs.is_empty() || ibs.len().saturating_add(fixed_all) <= v3::GPU_SUBMIT_MAX_ENTRIES {
+        if fixed_all > v3::GPU_SUBMIT_MAX_ENTRIES {
+            return Err(XnuAdrenoError::TooManyIbs(fixed_all));
+        }
+        return submit_v3_single(queue, ibs, surfaces, waits, signals, &mut call_fn);
+    }
+
+    // Multi-chunk FIFO split: waits on first chunk, signals on last chunk, surfaces on every chunk.
+    if fixed_first >= v3::GPU_SUBMIT_MAX_ENTRIES || fixed_last >= v3::GPU_SUBMIT_MAX_ENTRIES {
+        return Err(XnuAdrenoError::TooManyIbs(ibs.len() + fixed_all));
+    }
+    let mut offset = 0usize;
+    let mut last_value = 0u64;
+    while offset < ibs.len() {
+        let is_first = offset == 0;
+        let cur_waits: &[v3::GpuPoint] = if is_first { waits } else { &[] };
+        let remaining = ibs.len() - offset;
+        let avail_with_signals = v3::GPU_SUBMIT_MAX_ENTRIES
+            .saturating_sub(surfaces.len() + cur_waits.len() + signals.len());
+        let (take, cur_signals): (usize, &[v3::GpuPoint]) = if remaining <= avail_with_signals {
+            (remaining, signals)
+        } else {
+            let avail_no_signals =
+                v3::GPU_SUBMIT_MAX_ENTRIES.saturating_sub(surfaces.len() + cur_waits.len());
+            if avail_no_signals == 0 {
+                return Err(XnuAdrenoError::TooManyIbs(ibs.len() + fixed_all));
+            }
+            // Leave at least 1 IB for the final chunk if signals must be attached separately.
+            let max_take = avail_no_signals.min(remaining.saturating_sub(1)).max(1);
+            (max_take, &[])
+        };
+        let chunk = &ibs[offset..offset + take];
+        last_value = submit_v3_single(queue, chunk, surfaces, cur_waits, cur_signals, &mut call_fn)?;
+        offset += take;
+    }
+    Ok(last_value)
+}
+
+fn submit_v3_single<F>(
+    queue: u64,
+    ibs: &[v3::GpuIb],
+    surfaces: &[v3::GpuSurfaceUse],
+    waits: &[v3::GpuPoint],
+    signals: &[v3::GpuPoint],
+    call_fn: &mut F,
+) -> Result<u64, XnuAdrenoError>
+where
+    F: FnMut(&[u8], &mut [u8]) -> Result<usize, XnuAdrenoError>,
+{
+    let total_entries = ibs.len() + surfaces.len() + waits.len() + signals.len();
+    if total_entries > v3::GPU_SUBMIT_MAX_ENTRIES {
+        return Err(XnuAdrenoError::TooManyIbs(total_entries));
+    }
+    let hdr = v3::GpuSubmit {
+        queue,
+        ibs: ibs.len() as u16,
+        surfaces: surfaces.len() as u16,
+        waits: waits.len() as u16,
+        signals: signals.len() as u16,
+    };
+    let mut wire = [0u8; v3::GPU_MAX_INPUT];
+    let mut len = 0usize;
+    let mut put = |bytes: &[u8]| {
+        wire[len..len + bytes.len()].copy_from_slice(bytes);
+        len += bytes.len();
+    };
+    put(as_bytes(&hdr));
+    for ib in ibs {
+        put(as_bytes(ib));
+    }
+    for s in surfaces {
+        put(as_bytes(s));
+    }
+    for w in waits {
+        put(as_bytes(w));
+    }
+    for sg in signals {
+        put(as_bytes(sg));
+    }
+    let mut rep = v3::GpuSubmitted::default();
+    retry_submit_on_busy(|| call_fn(&wire[..len], as_bytes_mut(&mut rep)))?;
+    Ok(rep.value)
 }
 
 /// Step 2 of unlocked kernel submit (macOS Tunnel mode): executes `SUBMIT_MANIFEST_FLEX` /
@@ -5234,6 +6335,42 @@ pub fn execute_prepared_submit_tunnel_raw(
         manifest_flex_used: false,
         manifest_used: false,
     };
+
+    if selector == transport::iokit::GPU_ABI_V3_SELECTOR {
+        let n_ib = prep.sub.buffer_count as usize;
+        let mut ibs = Vec::with_capacity(n_ib);
+        for b in &prep.sub.buffers[..n_ib] {
+            if (b.iova & 3) != 0 || (b.bytes & 3) != 0 || b.bytes == 0 {
+                out.res = Err(XnuAdrenoError::InvalidArgument(
+                    "v3 IB iova/bytes not 4-byte aligned",
+                ));
+                return out;
+            }
+            let Ok(dwords) = u32::try_from(b.bytes / 4) else {
+                out.res = Err(XnuAdrenoError::InvalidArgument("v3 IB dwords overflow"));
+                return out;
+            };
+            if dwords == 0 || dwords > v3::GPU_MAX_IB_DWORDS {
+                out.res = Err(XnuAdrenoError::InvalidArgument("v3 IB dwords out of range"));
+                return out;
+            }
+            ibs.push(v3::GpuIb {
+                iova: b.iova,
+                dwords,
+                zero: 0,
+            });
+        }
+        out.res = submit_v3_chunks_with(
+            prep.sub.queue,
+            &ibs,
+            &prep.v3_surfaces,
+            &[],
+            &[],
+            |wire, reply| transport::iokit::call_v3_raw(connect, v3::method::SUBMIT, wire, reply),
+        )
+        .map(|val| NativeAdrenoAbiSubmitReply { fence: val });
+        return out;
+    }
 
     if prep.manifest_flex_active {
         let n_ib = prep.sub.buffer_count as usize;
@@ -5555,6 +6692,345 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             .is_some_and(|b| b.token == token && b.is_imported)
     }
 
+    /// `allocate_or_import` extended with an optional `IOSurfaceID` for `gpu_abi.h` v3
+    /// `GpuBoSurface` imports (kernel-tracked cross-process surface sync & `GpuFrame` display wait).
+    pub fn allocate_or_import_with_iosurface(
+        &mut self,
+        req: &ResourceAllocRequest,
+        iosurface_id: u32,
+    ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
+        if self.gpu_abi_v3 {
+            return self.allocate_or_import_v3(req, iosurface_id);
+        }
+        self.allocate_or_import(req)
+    }
+
+    fn allocate_or_import_v3(
+        &mut self,
+        req: &ResourceAllocRequest,
+        iosurface_id: u32,
+    ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
+        self.last_failed_rollback_token = None;
+        let page_sz = u64::from(ADRENO740_PAGE_BYTES);
+        let align = u64::from(req.align_bytes.max(ADRENO740_PAGE_BYTES));
+        if !align.is_power_of_two() {
+            return Err(XnuAdrenoError::InvalidArgument("align_bytes not power of two"));
+        }
+        let aligned_sz = ((req.size_bytes.max(1) + page_sz - 1) / page_sz) * page_sz;
+        let is_compressed = metal_plan::is_compressed_format(req.pixel_format);
+
+        if let Some(host_addr) = req.external_handle {
+            let mut import_ubwc_layout: Option<metal_plan::Ubwc4Layout> = None;
+            if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+                let scanout_ubwc_ok = self
+                    .gpu_profile
+                    .has_feature(native_metal_schema::gpu_feature_flags::SCANOUT_UBWC_DIRECT);
+                let is_bgra8 = req.pixel_format == native_metal_schema::PixelFormat::Bgra8Unorm as u16
+                    || req.pixel_format == native_metal_schema::PixelFormat::Bgra8UnormSrgb as u16;
+                let Some(u) = (scanout_ubwc_ok
+                    && is_bgra8
+                    && req.kind == native_metal_schema::ResourceKind::ExternalIoSurface as u16)
+                    .then(|| {
+                        metal_plan::compute_ubwc_layout_for_chip(
+                            self.gpu_profile.chip_id,
+                            req.width,
+                            req.height,
+                            req.pixel_format,
+                            1,
+                            1,
+                            1,
+                        )
+                    })
+                    .flatten()
+                    .filter(|u| u.pixel_pitch == req.stride_bytes && aligned_sz >= u.total_bo_bytes)
+                else {
+                    return Err(XnuAdrenoError::InvalidArgument(
+                        "UBWC external import requires scanout-UBWC-capable chip and validated BGRA8 IOSurface layout",
+                    ));
+                };
+                import_ubwc_layout = Some(u);
+            }
+
+            let is_iosurface_kind =
+                req.kind == native_metal_schema::ResourceKind::ExternalIoSurface as u16;
+            let use_surface = is_iosurface_kind && iosurface_id != 0;
+            let want_gpu_ro = (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
+            let create_req = if use_surface {
+                v3::GpuBoCreate {
+                    object: u64::from(iosurface_id),
+                    bytes: 0,
+                    source: v3::bo_source::SURFACE,
+                    flags: 0,
+                }
+            } else {
+                v3::GpuBoCreate {
+                    object: host_addr,
+                    bytes: aligned_sz,
+                    source: v3::bo_source::PAGES,
+                    flags: if want_gpu_ro {
+                        v3::bo_flags::GPU_READ_ONLY
+                    } else {
+                        0
+                    },
+                }
+            };
+            let mut created = v3::GpuBoCreated::default();
+            self.transport.call_v3(
+                v3::method::BO_CREATE,
+                as_bytes(&create_req),
+                as_bytes_mut(&mut created),
+            )?;
+            let mapped_iova = if use_surface {
+                created.iova & !((16384u64) - 1)
+            } else {
+                created.iova
+            };
+            let mut vis_flags = visibility_flags::EXTERNAL_SHARED;
+            if !is_compressed {
+                vis_flags |= visibility_flags::SCANOUT_COMPATIBLE;
+            }
+            if import_ubwc_layout.is_some() {
+                vis_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND
+                    | visibility_flags::GMEM_APPROVED_BY_BACKEND;
+            }
+            let bpp = metal_plan::bytes_per_pixel_gmem(req.pixel_format);
+            if req.width > 0
+                && req.height > 0
+                && bpp > 0
+                && req.stride_bytes > 0
+                && (req.stride_bytes & 63) == 0
+            {
+                let aligned_w = ((req.width + 15) / 16) * 16;
+                let aligned_h = ((req.height + 3) / 4) * 4;
+                let req_row = u64::from(aligned_w).saturating_mul(u64::from(bpp));
+                let req_bytes = u64::from(req.stride_bytes).saturating_mul(u64::from(aligned_h));
+                if u64::from(req.stride_bytes) >= req_row && aligned_sz >= req_bytes {
+                    vis_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
+                }
+            }
+            let eff_gpu_access_mask = if !use_surface && want_gpu_ro {
+                map_perm::READ
+            } else {
+                map_perm::READ | map_perm::WRITE
+            };
+            let id = self.next_token_id;
+            self.next_token_id += 1;
+            let token = NmResourceToken {
+                id,
+                generation: self.address_space_generation as u32,
+                kind: req.kind,
+                flags: 0,
+            };
+            let descriptor = NmResourceDescriptor {
+                token,
+                gpu_addr: NmGpuAddress {
+                    va: mapped_iova,
+                    address_space_generation: self.address_space_generation,
+                    size_bytes: aligned_sz,
+                    align_bytes: align as u32,
+                    flags: 0,
+                },
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: req.visibility.cpu_access_mask,
+                    gpu_access_mask: eff_gpu_access_mask,
+                    capability_flags: (req.visibility.capability_flags | vis_flags)
+                        & !(visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                            | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU),
+                },
+                layout: req.layout,
+                pixel_format: req.pixel_format,
+                width: req.width,
+                height: req.height,
+                stride_bytes: req.stride_bytes,
+            };
+            self.imported_ids.insert(id);
+            self.refresh_imported_inline();
+            self.bos.insert(
+                id,
+                XnuBo {
+                    token,
+                    handle: created.handle,
+                    iova: mapped_iova,
+                    size_bytes: aligned_sz,
+                    as_generation: self.address_space_generation,
+                    cpu_ptr: Some(host_addr as *mut u8),
+                    cpu_token: None,
+                    is_imported: true,
+                    is_surface: use_surface,
+                    descriptor,
+                },
+            );
+            return Ok(descriptor);
+        }
+
+        // Owned BO via `GpuBoNew`.
+        let ubwc_layout = if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+            let Some(u) = [1u32, 2u32, 4u32].into_iter().find_map(|s| {
+                metal_plan::compute_ubwc_layout_for_chip(
+                    self.gpu_profile.chip_id,
+                    req.width,
+                    req.height,
+                    req.pixel_format,
+                    s,
+                    1,
+                    1,
+                )
+                .filter(|u| u.pixel_pitch == req.stride_bytes && aligned_sz >= u.total_bo_bytes)
+            }) else {
+                return Err(XnuAdrenoError::InvalidArgument(
+                    "UBWC surface dimensions/stride/size do not match chip macrotile layout",
+                ));
+            };
+            Some(u)
+        } else {
+            if req.layout == native_metal_schema::ImageLayout::Tiled6_3 as u16
+                && req.width > 0
+                && req.height > 0
+            {
+                let ok = [1u32, 2u32, 4u32].into_iter().any(|s| {
+                    metal_plan::compute_tiled63_layout(
+                        req.width,
+                        req.height,
+                        req.pixel_format,
+                        s,
+                        1,
+                    )
+                    .is_some_and(|t| {
+                        req.stride_bytes >= t.pixel_pitch
+                            && (req.stride_bytes % t.pitch_align_bytes) == 0
+                            && aligned_sz >= t.total_bo_bytes
+                    })
+                });
+                if !ok {
+                    return Err(XnuAdrenoError::InvalidArgument(
+                        "TILE6_3 surface stride_bytes or size_bytes does not match A740 macrotile layout",
+                    ));
+                }
+            }
+            None
+        };
+
+        let no_cpu_map = (req.visibility.capability_flags & visibility_flags::NO_CPU_MAP) != 0;
+        let coherent = self.owned_is_coherent();
+        let mut bo_flags = 0u32;
+        if coherent {
+            bo_flags |= v3::bo_flags::CACHED;
+        }
+        if no_cpu_map {
+            bo_flags |= v3::bo_flags::NO_CPU;
+        }
+        if (req.visibility.gpu_access_mask & map_perm::WRITE) == 0 {
+            bo_flags |= v3::bo_flags::GPU_READ_ONLY;
+        }
+        let create_req = v3::GpuBoCreate {
+            object: 0,
+            bytes: aligned_sz,
+            source: v3::bo_source::NEW,
+            flags: bo_flags,
+        };
+        let mut created = v3::GpuBoCreated::default();
+        self.transport.call_v3(
+            v3::method::BO_CREATE,
+            as_bytes(&create_req),
+            as_bytes_mut(&mut created),
+        )?;
+        let cpu_ptr = if no_cpu_map {
+            None
+        } else {
+            let p = created.cpu as *mut u8;
+            if p.is_null() || created.bytes < aligned_sz {
+                self.cleanup_or_quarantine_alloc_bo(req.kind, created.handle, None, None, None);
+                return Err(XnuAdrenoError::InvalidArgument(
+                    "v3 BoCreate returned invalid CPU mapping",
+                ));
+            }
+            if let Some(u) = ubwc_layout {
+                let flag_len = (u.flag_total_bytes as usize).min(aligned_sz as usize);
+                if flag_len > 0 {
+                    unsafe {
+                        core::ptr::write_bytes(
+                            p,
+                            metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+                            flag_len,
+                        );
+                    }
+                }
+            }
+            Some(p)
+        };
+        let eff_coherency = if coherent {
+            CoherencyMode::OwnedCoherent
+        } else {
+            CoherencyMode::NonCoherent
+        };
+        let mut vis_flags = if is_compressed {
+            0
+        } else {
+            visibility_flags::GMEM_APPROVED_BY_BACKEND
+        };
+        if ubwc_layout.is_some() {
+            vis_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+        } else if !is_compressed && req.layout == native_metal_schema::ImageLayout::Linear as u16 {
+            vis_flags |= visibility_flags::SCANOUT_COMPATIBLE;
+        }
+        if !coherent {
+            vis_flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
+        }
+        let id = self.next_token_id;
+        self.next_token_id += 1;
+        let token = NmResourceToken {
+            id,
+            generation: self.address_space_generation as u32,
+            kind: req.kind,
+            flags: 0,
+        };
+        let descriptor = NmResourceDescriptor {
+            token,
+            gpu_addr: NmGpuAddress {
+                va: created.iova,
+                address_space_generation: self.address_space_generation,
+                size_bytes: aligned_sz,
+                align_bytes: align as u32,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: eff_coherency as u32,
+                cpu_access_mask: req.visibility.cpu_access_mask,
+                gpu_access_mask: req.visibility.gpu_access_mask,
+                capability_flags: if eff_coherency == CoherencyMode::OwnedCoherent {
+                    (req.visibility.capability_flags | vis_flags)
+                        & !(visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                            | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU)
+                } else {
+                    req.visibility.capability_flags | vis_flags
+                },
+            },
+            layout: req.layout,
+            pixel_format: req.pixel_format,
+            width: req.width,
+            height: req.height,
+            stride_bytes: req.stride_bytes,
+        };
+        self.bos.insert(
+            id,
+            XnuBo {
+                token,
+                handle: created.handle,
+                iova: created.iova,
+                size_bytes: aligned_sz,
+                as_generation: self.address_space_generation,
+                cpu_ptr,
+                cpu_token: None,
+                is_imported: false,
+                is_surface: false,
+                descriptor,
+            },
+        );
+        Ok(descriptor)
+    }
+
     pub fn pending_ib_count(&self) -> usize {
         self.pending_ibs.len()
             + self
@@ -5566,6 +7042,27 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
 impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
     fn drop(&mut self) {
+        if self.gpu_abi_v3 {
+            // In gpu_abi.h v3, GpuMethodClose defers freeing BO memory until submitted jobs finish;
+            // close queue and BOs cleanly. Do NOT unmap GpuPage (owned by kernel AGXDeviceUserClient).
+            if self.queue_id != 0 {
+                let q = v3::GpuHandle { handle: self.queue_id };
+                let _ = self.transport.call_v3(v3::method::CLOSE, as_bytes(&q), &mut []);
+                self.queue_id = 0;
+            }
+            let tokens: Vec<NmResourceToken> = self.bos.values().map(|b| b.token).collect();
+            for t in tokens {
+                let _ = self.free_bo(t);
+            }
+            while let Some(ib) = self.pending_ibs.pop_front() {
+                self.cleanup_raw_bo(ib.handle, None, None, None);
+            }
+            self.purge_pm4_ring(true);
+            self.purge_ib_pool();
+            self.retry_quarantined_raw_bos();
+            self.gpu_page = None;
+            return;
+        }
         // Close the kernel queue BEFORE releasing BOs / pending IBs so any active GPU context
         // is torn down before its backing mappings are freed. If CLOSE_QUEUE fails while
         // fences/IBs remain unretired, skip freeing BOs/IBs rather than triggering DMA UAF.
@@ -5627,6 +7124,9 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         &mut self,
         req: &ResourceAllocRequest,
     ) -> Result<NmResourceDescriptor, Self::Error> {
+        if self.gpu_abi_v3 {
+            return self.allocate_or_import_v3(req, 0);
+        }
         self.last_failed_rollback_token = None;
         let page_sz = u64::from(ADRENO740_PAGE_BYTES);
         let align = u64::from(req.align_bytes.max(ADRENO740_PAGE_BYTES));
@@ -6180,6 +7680,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 cpu_ptr,
                 cpu_token,
                 is_imported,
+                is_surface: false,
                 descriptor,
             },
         );
@@ -6234,9 +7735,75 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
 
     fn wait(&mut self, fence: NmFenceToken, timeout_ns: u64) -> Result<bool, Self::Error> {
         self.validate_wait_fence(fence)?;
-        // M4.9 R2-1 / Sm8750Gpu `'FN'`: 0-trap userspace fast path via RO shared status/fence page.
+        // M4.9 R2-1 / Sm8750Gpu `'FN'` / `gpu_abi.h` v3 `GpuPage`: 0-trap userspace fast path.
         if let Some(done) = self.try_fast_wait_fence(fence.value, timeout_ns == 0) {
             return Ok(done);
+        }
+        if self.gpu_abi_v3 {
+            let deadline = if timeout_ns == u64::MAX {
+                u64::MAX
+            } else {
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                {
+                    crate::transport::iokit::mach_now_abs()
+                        .saturating_add(crate::transport::iokit::ns_to_abs(timeout_ns))
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                {
+                    timeout_ns
+                }
+            };
+            let mut req_buf =
+                [0u8; core::mem::size_of::<v3::GpuWait>() + core::mem::size_of::<v3::GpuPoint>()];
+            let hdr = v3::GpuWait {
+                deadline,
+                count: 1,
+                flags: 0,
+            };
+            let pt = v3::GpuPoint {
+                handle: self.queue_id,
+                value: fence.value,
+            };
+            req_buf[..16].copy_from_slice(as_bytes(&hdr));
+            req_buf[16..32].copy_from_slice(as_bytes(&pt));
+            const K_IORETURN_TIMEOUT: i32 = 0xe000_02d6u32 as i32;
+            loop {
+                match self.transport.call_v3(v3::method::WAIT, &req_buf, &mut []) {
+                    Ok(_) => {
+                        self.poll_status()?;
+                        return Ok(true);
+                    }
+                    Err(XnuAdrenoError::IoKitError {
+                        status: K_IORETURN_TIMEOUT,
+                        ..
+                    }) => {
+                        if let Some((lost, done_val, _)) = self.v3_read_lost_and_slots() {
+                            if done_val >= fence.value {
+                                self.poll_status()?;
+                                return Ok(true);
+                            }
+                            if lost {
+                                self.poll_status()?;
+                                return Err(XnuAdrenoError::GpuFault {
+                                    faults_before: self.last_faults,
+                                    faults_after: self.last_faults + 1,
+                                });
+                            }
+                        }
+                        #[cfg(any(target_os = "macos", target_os = "ios"))]
+                        if deadline == u64::MAX
+                            || crate::transport::iokit::mach_now_abs() < deadline
+                        {
+                            continue;
+                        }
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        let _ = self.poll_status();
+                        return Err(e);
+                    }
+                }
+            }
         }
         let fp_pre = self.fence_page.map(|fp| unsafe {
             let ep = &*(&(*fp.0).epoch as *const u32 as *const AtomicU32);
@@ -8289,6 +9856,272 @@ mod tests {
         b_new.transport_mut().params_flags &= !params_flags::DIRECT_MEMORY_PRESSURE_ACTIVE;
         assert!(!b_new.has_memory_pressure().unwrap());
         b_new.free_bo(imp.token).unwrap();
+    }
+
+    #[test]
+    fn sm8750_gpu_abi_v3_full_lifecycle_surfaces_events_and_chunking() {
+        use crate::abi::v3;
+        use native_metal_schema::{GpuGen, ADRENO830_CHIP_ID};
+
+        // 1. Open v3 transport and verify GpuInfo -> DeviceInfo/Profile/DPU UBWC 5.0 mapping.
+        let mut tr = MockXnuTransport::new_sm8750_gpu_abi_v3();
+        tr.v3_auto_retire = false;
+        tr.register_mock_v3_surface(42, 33_128_448, 0);
+        tr.register_mock_v3_surface(77, 65_536, 4096); // non-zero sub-page offset
+        let mut b = XnuAdrenoBackend::new(tr, 1).unwrap();
+        assert!(b.is_gpu_abi_v3());
+        assert!(!b.is_direct_abi());
+        assert_eq!(b.gpu_profile().chip_id, ADRENO830_CHIP_ID);
+        assert_eq!(b.gpu_profile().gpu_gen, GpuGen::A8xx as u32);
+        assert!(b.owned_is_coherent());
+        assert!(b.gpu_private_supported());
+        assert!(b.status_page_active());
+        assert!(b.fence_page_active());
+        assert_eq!(b.v3_budget_bytes(), 8u64 << 30);
+        assert_eq!(b.query_dpu_ubwc_scanout_mode().unwrap(), 2);
+        assert!(!b.has_memory_pressure().unwrap());
+        assert_eq!(
+            b.display_hold(crate::abi::display_hold_op::TAKE_OR_END, 0),
+            Err(XnuAdrenoError::UnsupportedMethod(method::DISPLAY_HOLD))
+        );
+        assert_eq!(
+            b.set_priority(1, 0),
+            Err(XnuAdrenoError::UnsupportedMethod(method::SET_PRIORITY))
+        );
+
+        // 2. Owned BO (GpuBoNew): Cached + CPU-mapped, plus Private (GpuBoNoCpu) + GpuBoState.
+        let owned = b
+            .allocate_or_import(&ResourceAllocRequest {
+                kind: ResourceKind::Buffer as u16,
+                size_bytes: 8192,
+                align_bytes: 4096,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: PixelFormat::None as u16,
+                width: 8192,
+                height: 1,
+                stride_bytes: 8192,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: 3,
+                    gpu_access_mask: 3,
+                    capability_flags: 0,
+                },
+                external_handle: None,
+            })
+            .unwrap();
+        assert_eq!(owned.visibility.coherency_mode, CoherencyMode::OwnedCoherent as u32);
+        assert!(b.bo_cpu_ptr(owned.token).is_some());
+        assert_eq!(b.set_bo_state(owned.token, v3::bo_state::VOLATILE).unwrap(), v3::bo_state::KEEP);
+        assert_eq!(b.set_bo_state(owned.token, v3::bo_state::EMPTY).unwrap(), v3::bo_state::VOLATILE);
+        assert_eq!(b.set_bo_state(owned.token, v3::bo_state::KEEP).unwrap(), v3::bo_state::EMPTY);
+
+        let priv_bo = b
+            .allocate_or_import(&ResourceAllocRequest {
+                kind: ResourceKind::Buffer as u16,
+                size_bytes: 4096,
+                align_bytes: 4096,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: PixelFormat::None as u16,
+                width: 4096,
+                height: 1,
+                stride_bytes: 4096,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: 0,
+                    gpu_access_mask: 3,
+                    capability_flags: visibility_flags::NO_CPU_MAP,
+                },
+                external_handle: None,
+            })
+            .unwrap();
+        assert!(b.bo_cpu_ptr(priv_bo.token).is_none());
+
+        // 3. GpuBoSurface import (global IOSurfaceID 42 for 3392x2400 '&BGA' UBWC 5.0 + RO surface 77)
+        //    AND GpuBoPages import (anonymous NoCopy buffer with iosurface_id = 0).
+        let ws_surf = b
+            .allocate_or_import_with_iosurface(
+                &ResourceAllocRequest {
+                    kind: ResourceKind::ExternalIoSurface as u16,
+                    size_bytes: 33_128_448,
+                    align_bytes: 4096,
+                    pixel_format: PixelFormat::Bgra8Unorm as u16,
+                    layout: ImageLayout::Ubwc4 as u16,
+                    width: 3392,
+                    height: 2400,
+                    stride_bytes: 13568,
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: map_perm::READ | map_perm::WRITE,
+                        capability_flags: 0,
+                    },
+                    external_handle: Some(0x1_8000_0000),
+                },
+                42,
+            )
+            .unwrap();
+        assert_eq!(ws_surf.visibility.coherency_mode, CoherencyMode::OwnedCoherent as u32);
+        assert_eq!(ws_surf.layout, ImageLayout::Ubwc4 as u16);
+
+        let ro_surf = b
+            .allocate_or_import_with_iosurface(
+                &ResourceAllocRequest {
+                    kind: ResourceKind::ExternalIoSurface as u16,
+                    size_bytes: 65_536,
+                    align_bytes: 4096,
+                    pixel_format: PixelFormat::Bgra8Unorm as u16,
+                    layout: ImageLayout::Linear as u16,
+                    width: 64,
+                    height: 64,
+                    stride_bytes: 256,
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                        cpu_access_mask: 1,
+                        gpu_access_mask: map_perm::READ,
+                        capability_flags: 0,
+                    },
+                    external_handle: Some(0x1_9000_0000),
+                },
+                77,
+            )
+            .unwrap();
+        // Sub-page offset 4096 aligned down to 16 KiB root base so plane offsets match pageAlignedBase.
+        assert_eq!(ro_surf.gpu_addr.va & 16383, 0);
+
+        let pages_bo = b
+            .allocate_or_import_with_iosurface(
+                &ResourceAllocRequest {
+                    kind: ResourceKind::Buffer as u16,
+                    size_bytes: 16_384,
+                    align_bytes: 4096,
+                    pixel_format: PixelFormat::None as u16,
+                    layout: ImageLayout::Linear as u16,
+                    width: 16_384,
+                    height: 1,
+                    stride_bytes: 16_384,
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: map_perm::READ,
+                        capability_flags: 0,
+                    },
+                    external_handle: Some(0x1_A000_0000),
+                },
+                0,
+            )
+            .unwrap();
+
+        // 4. Submit with deduplicated GpuSurfaceUse (RO surface + RW surface; non-surface GpuBoPages excluded)
+        //    and transient kIOReturnNoResources retry backoff.
+        b.transport_mut().v3_fail_submit_no_resources_count = 2;
+        let ib = [0x7010_0001u32, 0u32];
+        let seg = IbSubmitSegment {
+            ib1_words: &ib,
+            ib2_words: &[],
+            ib2_patches: &[],
+        };
+        let acc = [
+            ScopedImportAccess { token: ro_surf.token, is_write: false, cpu_tag: 0 },
+            ScopedImportAccess { token: ws_surf.token, is_write: false, cpu_tag: 0 },
+            ScopedImportAccess { token: ws_surf.token, is_write: true, cpu_tag: 0 },
+            ScopedImportAccess { token: pages_bo.token, is_write: false, cpu_tag: 0 },
+        ];
+        let f1 = b
+            .submit_ib_segments_with_manifest(&[seg], &acc, None, 1_000_000)
+            .unwrap();
+        assert_eq!(f1.value, 1);
+        assert_eq!(b.transport().submit_busy_rejections, 2);
+        assert_eq!(b.transport().v3_submit_calls, 1);
+        // Exactly 2 deduplicated surfaces: ro_surf (READ only!) + ws_surf (READ|WRITE).
+        assert_eq!(b.transport().v3_last_surface_uses.len(), 2);
+        assert_eq!(b.transport().v3_last_surface_uses[0].access, v3::surface_access::READ);
+        assert_eq!(
+            b.transport().v3_last_surface_uses[1].access,
+            v3::surface_access::READ | v3::surface_access::WRITE
+        );
+
+        // 5. 0-trap GpuPage polling & wait + clock_zero timestamp.
+        assert!(!b.wait(f1, 0).unwrap());
+        assert_eq!(b.transport().v3_wait_calls, 0);
+        let qh = b.queue_id();
+        b.transport_mut().advance_mock_v3_queue(qh, 1, None);
+        assert!(b.wait(f1, 1_000_000).unwrap());
+        assert_eq!(b.transport().v3_wait_calls, 0);
+        assert!(b.fence_page_wait_hits >= 2);
+        assert!(b.poll_status().is_ok());
+        let _ts = b.query_timestamp().unwrap();
+
+        // 6. Events: create, export, import from port, signal, submit_v3_with_events, wait, close.
+        let ev1 = b.create_v3_event(5, 0).unwrap();
+        assert_eq!(b.read_v3_event_value(ev1), Some(5));
+        let port = b.export_v3_event(ev1).unwrap();
+        assert_ne!(port, 0);
+        let ev2 = b.create_v3_event(0, port).unwrap();
+        assert_eq!(b.read_v3_event_value(ev2), Some(5));
+        b.signal_v3_event(ev1, 9).unwrap();
+        assert_eq!(b.read_v3_event_value(ev2), Some(9));
+        assert!(b.wait_v3_event(ev2, 9, u64::MAX).unwrap());
+        b.transport_mut().v3_auto_retire = true;
+        let f_ev = b
+            .submit_v3_with_events(
+                &[v3::GpuPoint { handle: ev1.handle, value: 9 }],
+                &[v3::GpuPoint { handle: ev2.handle, value: 12 }],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(f_ev.value, 2);
+        assert_eq!(b.read_v3_event_value(ev1), Some(12));
+        b.close_v3_event(ev2).unwrap();
+        b.close_v3_event(ev1).unwrap();
+
+        // 7. Chunking helper splits > 255 combined entries cleanly across sequential FIFO submits.
+        let mut chunk_ib_counts = Vec::new();
+        let mut chunk_wait_counts = Vec::new();
+        let mut chunk_sig_counts = Vec::new();
+        let fake_ibs = vec![v3::GpuIb { iova: 0x1000, dwords: 4, zero: 0 }; 300];
+        let fake_surfs = [v3::GpuSurfaceUse { bo: 1, access: 1, zero: 0 }; 10];
+        let fake_waits = [v3::GpuPoint { handle: 2, value: 1 }];
+        let fake_sigs = [v3::GpuPoint { handle: 3, value: 2 }];
+        let mut seq = 0u64;
+        let final_val = submit_v3_chunks_with(
+            qh,
+            &fake_ibs,
+            &fake_surfs,
+            &fake_waits,
+            &fake_sigs,
+            |wire, out| {
+                assert!(wire.len() <= v3::GPU_MAX_INPUT);
+                let mut hdr = v3::GpuSubmit::default();
+                as_bytes_mut(&mut hdr).copy_from_slice(&wire[..16]);
+                chunk_ib_counts.push(hdr.ibs);
+                chunk_wait_counts.push(hdr.waits);
+                chunk_sig_counts.push(hdr.signals);
+                assert_eq!(hdr.surfaces, 10);
+                seq += 1;
+                let rep = v3::GpuSubmitted { value: seq };
+                out.copy_from_slice(as_bytes(&rep));
+                Ok(8)
+            },
+        )
+        .unwrap();
+        assert_eq!(final_val, 2);
+        assert_eq!(chunk_ib_counts.iter().map(|&c| usize::from(c)).sum::<usize>(), 300);
+        assert_eq!(chunk_wait_counts, vec![1, 0]);
+        assert_eq!(chunk_sig_counts, vec![0, 1]);
+
+        // 8. Fault slot & lost flag detection via poll_status.
+        b.transport_mut().advance_mock_v3_queue(qh, 3, Some(3));
+        assert!(matches!(b.poll_status(), Err(XnuAdrenoError::GpuFault { .. })));
+        b.transport_mut().set_mock_v3_lost(true);
+        assert!(matches!(b.poll_status(), Err(XnuAdrenoError::GpuFault { .. })));
+
+        // Clean teardown via GpuMethodClose.
+        b.free_bo(owned.token).unwrap();
+        b.free_bo(priv_bo.token).unwrap();
+        b.free_bo(ws_surf.token).unwrap();
+        b.free_bo(ro_surf.token).unwrap();
+        b.free_bo(pages_bo.token).unwrap();
+        assert!(b.transport().v3_close_calls >= 7);
     }
 }
 

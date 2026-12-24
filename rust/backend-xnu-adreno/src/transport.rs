@@ -78,6 +78,22 @@ pub trait XnuAdrenoTransport: Send {
         false
     }
 
+    /// Returns whether this transport speaks `Sm8750Gpu` `gpu_abi.h` v3 (`GpuOpenType = 0x4133`,
+    /// 10-method ABI with 16 KiB `GpuPage` and kernel-managed IOVA/surfaces).
+    fn is_gpu_abi_v3(&self) -> bool {
+        false
+    }
+
+    /// Executes a `Sm8750Gpu` `gpu_abi.h` v3 method (`0..10`) directly via `IOConnectCallStructMethod`.
+    fn call_v3(
+        &mut self,
+        abi_method: u32,
+        _input: &[u8],
+        _output: &mut [u8],
+    ) -> Result<usize, XnuAdrenoError> {
+        Err(XnuAdrenoError::UnsupportedMethod(abi_method))
+    }
+
     /// Maps the read-only shared fence/status page (`NativeAdrenoStatusPageType = 'STAT'`) when
     /// advertised via `params_flags::STATUS_PAGE` (`M4.9 R2-1`).
     fn map_status_page(&mut self) -> Option<*const NativeAdrenoSharedStatus> {
@@ -126,6 +142,235 @@ pub mod iokit {
     /// Sentinel selector returned by `wait_fence_handle()` when speaking `Sm8750Gpu` Direct ABI
     /// (selectors `1..=17` dispatched directly without the 8-byte `'NTNL'` tunnel wrapper).
     pub const DIRECT_ABI_SELECTOR: u32 = u32::MAX;
+    /// Sentinel selector returned by `wait_fence_handle()` when speaking `Sm8750Gpu` `gpu_abi.h`
+    /// v3 (`GpuOpenType = 0x4133`, selectors `0..=9` with 16 KiB read-only `GpuPage`).
+    pub const GPU_ABI_V3_SELECTOR: u32 = u32::MAX - 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+
+    unsafe extern "C" {
+        fn mach_absolute_time() -> u64;
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> KernReturn;
+    }
+
+    #[inline]
+    pub fn mach_now_abs() -> u64 {
+        unsafe { mach_absolute_time() }
+    }
+
+    #[inline]
+    fn mach_timebase() -> (u64, u64) {
+        static TB: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+        *TB.get_or_init(|| {
+            let mut info = MachTimebaseInfo { numer: 1, denom: 1 };
+            let rc = unsafe { mach_timebase_info(&mut info) };
+            if rc == KERN_SUCCESS && info.numer != 0 && info.denom != 0 {
+                (u64::from(info.numer), u64::from(info.denom))
+            } else {
+                (125, 3) // 24 MHz Apple/SM8750 default
+            }
+        })
+    }
+
+    #[inline]
+    pub fn abs_to_ns(ticks: u64) -> u64 {
+        let (numer, denom) = mach_timebase();
+        ((u128::from(ticks).saturating_mul(u128::from(numer))) / u128::from(denom)) as u64
+    }
+
+    #[inline]
+    pub fn ns_to_abs(ns: u64) -> u64 {
+        let (numer, denom) = mach_timebase();
+        let prod = u128::from(ns).saturating_mul(u128::from(denom));
+        let q = prod / u128::from(numer);
+        u64::try_from(q).unwrap_or(u64::MAX)
+    }
+
+    #[inline]
+    pub fn v3_timestamp_from_clock_zero(clock_zero: u64) -> u64 {
+        let now = mach_now_abs();
+        let elapsed_abs = now.saturating_sub(clock_zero);
+        crate::abi::v3::ns_to_gpu_ticks(abs_to_ns(elapsed_abs))
+    }
+
+    /// Executes a `Sm8750Gpu` `gpu_abi.h` v3 method (`0..10`) directly on `connect` without
+    /// requiring `&mut IoKitAdrenoTransport`.
+    pub fn call_v3_raw(
+        connect: IoConnect,
+        abi_method: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, XnuAdrenoError> {
+        let expected_out = output.len();
+        let mut out_len = expected_out;
+        let in_ptr = if input.is_empty() {
+            core::ptr::null()
+        } else {
+            input.as_ptr()
+        };
+        let (out_ptr, out_len_ptr) = if expected_out == 0 {
+            (core::ptr::null_mut(), core::ptr::null_mut())
+        } else {
+            (output.as_mut_ptr(), &mut out_len as *mut usize)
+        };
+        let kr: IoReturn = unsafe {
+            IOConnectCallStructMethod(
+                connect,
+                abi_method,
+                in_ptr,
+                input.len(),
+                out_ptr,
+                out_len_ptr,
+            )
+        };
+        if kr != KERN_SUCCESS {
+            return Err(XnuAdrenoError::IoKitError {
+                method: abi_method,
+                status: kr,
+            });
+        }
+        if expected_out != 0 && out_len != expected_out {
+            return Err(XnuAdrenoError::AbiMismatch("v3 ioctl output length mismatch"));
+        }
+        Ok(out_len)
+    }
+
+    /// Lock-free wait for a `gpu_abi.h` v3 Queue or Event timeline point using 0-trap `GpuPage`
+    /// polling + short bounded spin (~20 us) + `GpuMethodWait` with `mach_absolute_time` deadline.
+    pub fn wait_point_v3_raw(
+        connect: IoConnect,
+        handle: u64,
+        page_ptr: usize,
+        value_slot: u32,
+        target_value: u64,
+        timeout_ns: u64,
+    ) -> Result<u64, XnuAdrenoError> {
+        use core::sync::atomic::{AtomicU32, AtomicU64};
+        use crate::abi::v3;
+
+        const K_IORETURN_TIMEOUT: IoReturn = 0xe000_02d6u32 as IoReturn;
+        const K_IORETURN_ABORTED: IoReturn = 0xe000_02ebu32 as IoReturn;
+        const K_IORETURN_NOT_RESPONDING: IoReturn = 0xe000_02edu32 as IoReturn;
+
+        let read_page = || -> Option<(bool, u64)> {
+            if page_ptr == 0 || (value_slot as usize) >= v3::GPU_PAGE_SLOTS {
+                return None;
+            }
+            let page = page_ptr as *const v3::GpuPage;
+            unsafe {
+                let lost = (&*(&(*page).lost as *const u32 as *const AtomicU32))
+                    .load(Ordering::Acquire);
+                let val = (&*(&(*page).slots[value_slot as usize] as *const u64 as *const AtomicU64))
+                    .load(Ordering::Acquire);
+                Some((lost != 0, val))
+            }
+        };
+
+        if let Some((lost, val)) = read_page() {
+            if val >= target_value {
+                return Ok(val);
+            }
+            if lost {
+                return Err(XnuAdrenoError::IoKitError {
+                    method: v3::method::WAIT,
+                    status: K_IORETURN_ABORTED,
+                });
+            }
+            if timeout_ns == 0 {
+                return Err(XnuAdrenoError::IoKitError {
+                    method: v3::method::WAIT,
+                    status: K_IORETURN_TIMEOUT,
+                });
+            }
+        }
+
+        let now = mach_now_abs();
+        let deadline = if timeout_ns == u64::MAX {
+            u64::MAX
+        } else {
+            now.saturating_add(ns_to_abs(timeout_ns))
+        };
+
+        // ~20 us spin before blocking in kernel (matches `userland/metal/backend/queue.cc`).
+        if page_ptr != 0 && timeout_ns > 0 {
+            let spin_until = deadline.min(now.saturating_add(ns_to_abs(20_000)));
+            while mach_now_abs() < spin_until {
+                if let Some((lost, val)) = read_page() {
+                    if val >= target_value {
+                        return Ok(val);
+                    }
+                    if lost {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: v3::method::WAIT,
+                            status: K_IORETURN_ABORTED,
+                        });
+                    }
+                }
+                core::hint::spin_loop();
+            }
+        }
+
+        let mut req_buf = [0u8; size_of::<v3::GpuWait>() + size_of::<v3::GpuPoint>()];
+        let hdr = v3::GpuWait {
+            deadline,
+            count: 1,
+            flags: 0,
+        };
+        let pt = v3::GpuPoint {
+            handle,
+            value: target_value,
+        };
+        req_buf[..16].copy_from_slice(as_bytes(&hdr));
+        req_buf[16..32].copy_from_slice(as_bytes(&pt));
+
+        loop {
+            match call_v3_raw(connect, v3::method::WAIT, &req_buf, &mut []) {
+                Ok(_) => {
+                    let reached = read_page().map(|(_, v)| v).unwrap_or(target_value);
+                    return Ok(reached.max(target_value));
+                }
+                Err(XnuAdrenoError::IoKitError {
+                    status: K_IORETURN_TIMEOUT,
+                    ..
+                }) => {
+                    if let Some((lost, val)) = read_page() {
+                        if val >= target_value {
+                            return Ok(val);
+                        }
+                        if lost {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: v3::method::WAIT,
+                                status: K_IORETURN_ABORTED,
+                            });
+                        }
+                    }
+                    // Signal interruption returns Timeout early; loop until real deadline passes.
+                    if deadline == u64::MAX || mach_now_abs() < deadline {
+                        continue;
+                    }
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: v3::method::WAIT,
+                        status: K_IORETURN_TIMEOUT,
+                    });
+                }
+                Err(XnuAdrenoError::IoKitError {
+                    status: K_IORETURN_ABORTED | K_IORETURN_NOT_RESPONDING,
+                    ..
+                }) => {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: v3::method::WAIT,
+                        status: K_IORETURN_ABORTED,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
 
     #[link(name = "IOKit", kind = "framework")]
     unsafe extern "C" {
@@ -162,6 +407,7 @@ pub mod iokit {
     }
 
     enum TransportChannel {
+        GpuAbiV3,
         Tunnel { selector: u32 },
         Direct,
         Mailbox { base: *mut u32, seq: u32, poisoned: bool },
@@ -398,13 +644,54 @@ pub mod iokit {
     }
 
     impl IoKitAdrenoTransport {
-        /// Opens an `AGXAccelerator` user client with open type `0x4147` (`'AG'`),
-        /// probes sandbox-admitted selectors `0..256` with `{0x4e544e4c, 0xffffffff}`,
-        /// and falls back to the `0xC0DE` shared mailbox page if no selector is admitted (#179.3).
+        /// Opens an `AGXAccelerator` user client:
+        /// 1. First probes `Sm8750Gpu` `gpu_abi.h` v3 (`GpuOpenType = 0x4133`, `GpuMethodInfo`).
+        /// 2. Falls back to `0x4147` (`'AG'`) Direct ABI v2 -> `'NTNL'` Tunnel -> `0xC0DE` Mailbox
+        ///    for full backwards compatibility with `0.14.1` `Sm8750Gpu` and `UniXNU/Adreno740`.
         pub fn open(accelerator_service: IoService) -> Result<Self, XnuAdrenoError> {
             if accelerator_service == 0 {
                 return Err(XnuAdrenoError::InvalidArgument("null accelerator io_service_t"));
             }
+
+            // 1. Try 0.15.0+ `Sm8750Gpu` `gpu_abi.h` v3 (`GpuOpenType = 0x4133`).
+            let mut v3_connect: IoConnect = 0;
+            let v3_open_kr = unsafe {
+                IOServiceOpen(
+                    accelerator_service,
+                    mach_task_self(),
+                    crate::abi::v3::GPU_OPEN_TYPE,
+                    &mut v3_connect,
+                )
+            };
+            if v3_open_kr == KERN_SUCCESS && v3_connect != 0 {
+                let mut info = crate::abi::v3::GpuInfo::default();
+                let mut info_len = size_of::<crate::abi::v3::GpuInfo>();
+                let ikr = unsafe {
+                    IOConnectCallStructMethod(
+                        v3_connect,
+                        crate::abi::v3::method::INFO,
+                        core::ptr::null(),
+                        0,
+                        (&mut info as *mut crate::abi::v3::GpuInfo).cast::<u8>(),
+                        &mut info_len,
+                    )
+                };
+                if ikr == KERN_SUCCESS
+                    && info_len == size_of::<crate::abi::v3::GpuInfo>()
+                    && info.page != 0
+                    && info.chip_id != 0
+                {
+                    return Ok(Self {
+                        connect: v3_connect,
+                        channel: TransportChannel::GpuAbiV3,
+                    });
+                }
+                unsafe {
+                    let _ = IOServiceClose(v3_connect);
+                }
+            }
+
+            // 2. Fall back to ABI v2 (`0x4147` `'AG'`).
             let mut connect: IoConnect = 0;
             let kr = unsafe {
                 IOServiceOpen(
@@ -519,15 +806,20 @@ pub mod iokit {
             self.connect
         }
 
-        /// Returns `(connect, selector)` if running over sandbox-admitted tunnel or Sm8750Gpu
-        /// Direct ABI (`DIRECT_ABI_SELECTOR`) allowing lock-free `WAIT_FENCE`, or `None` for
-        /// the single-page `0xC0DE` mailbox.
+        /// Returns `(connect, selector)` if running over `gpu_abi.h` v3 (`GPU_ABI_V3_SELECTOR`),
+        /// sandbox-admitted tunnel, or Sm8750Gpu Direct ABI (`DIRECT_ABI_SELECTOR`) allowing
+        /// lock-free waits/submits, or `None` for the single-page `0xC0DE` mailbox.
         pub const fn wait_fence_handle(&self) -> Option<(IoConnect, u32)> {
             match self.channel {
+                TransportChannel::GpuAbiV3 => Some((self.connect, GPU_ABI_V3_SELECTOR)),
                 TransportChannel::Tunnel { selector } => Some((self.connect, selector)),
                 TransportChannel::Direct => Some((self.connect, DIRECT_ABI_SELECTOR)),
                 TransportChannel::Mailbox { .. } => None,
             }
+        }
+
+        pub const fn is_gpu_abi_v3(&self) -> bool {
+            matches!(self.channel, TransportChannel::GpuAbiV3)
         }
 
         pub const fn is_direct(&self) -> bool {
@@ -641,6 +933,22 @@ pub mod iokit {
             self.is_direct()
         }
 
+        fn is_gpu_abi_v3(&self) -> bool {
+            self.is_gpu_abi_v3()
+        }
+
+        fn call_v3(
+            &mut self,
+            abi_method: u32,
+            input: &[u8],
+            output: &mut [u8],
+        ) -> Result<usize, XnuAdrenoError> {
+            match self.channel {
+                TransportChannel::GpuAbiV3 => call_v3_raw(self.connect, abi_method, input, output),
+                _ => Err(XnuAdrenoError::UnsupportedMethod(abi_method)),
+            }
+        }
+
         fn call_tunnel(
             &mut self,
             abi_method: u32,
@@ -648,6 +956,7 @@ pub mod iokit {
             output: &mut [u8],
         ) -> Result<usize, XnuAdrenoError> {
             match &mut self.channel {
+                TransportChannel::GpuAbiV3 => Err(XnuAdrenoError::UnsupportedMethod(abi_method)),
                 TransportChannel::Mailbox { base, seq, poisoned } => {
                     Self::call_mailbox(*base, seq, poisoned, abi_method, input, output)
                 }
@@ -837,6 +1146,7 @@ unsafe impl Send for MockKernelBo {}
 pub struct MockXnuTransport {
     pub params_flags: u32,
     pub direct_abi: bool,
+    pub gpu_abi_v3: bool,
     pub device_flags_override: Option<u32>,
     pub chip_id_override: Option<u32>,
     pub va_size_override: Option<u64>,
@@ -888,6 +1198,34 @@ pub struct MockXnuTransport {
     pub auto_retire_fence_page: bool,
     pub display_hold_calls: Vec<(u64, u32)>,
     next_display_hold_ticket: u64,
+    // ---- Sm8750Gpu `gpu_abi.h` v3 (`0x4133`) mock state ----
+    pub v3_page_box: Box<crate::abi::v3::GpuPage>,
+    pub v3_auto_retire: bool,
+    pub v3_fail_method: Option<u32>,
+    pub v3_fail_submit_no_resources_count: u32,
+    pub v3_submit_calls: u64,
+    pub v3_wait_calls: u64,
+    pub v3_close_calls: u64,
+    pub v3_budget_bytes: u64,
+    pub v3_last_ibs: Vec<crate::abi::v3::GpuIb>,
+    pub v3_last_surface_uses: Vec<crate::abi::v3::GpuSurfaceUse>,
+    pub v3_last_waits: Vec<crate::abi::v3::GpuPoint>,
+    pub v3_last_signals: Vec<crate::abi::v3::GpuPoint>,
+    v3_next_iova: u64,
+    v3_next_slot: u32,
+    v3_next_port: u32,
+    /// queue_handle -> (value_slot, fault_slot, submitted_count)
+    v3_queues: BTreeMap<u64, (u32, u32, u64)>,
+    /// event_handle -> (value_slot, current_value)
+    v3_events: BTreeMap<u64, (u32, u64)>,
+    /// exported mach port name -> event_handle
+    v3_exported_ports: BTreeMap<u32, u64>,
+    /// bo_handle -> current GpuBoStateValue (Keep/Volatile/Empty)
+    v3_bo_states: BTreeMap<u64, u32>,
+    /// bo_handle -> iosurface_id (only for GpuBoSurface handles)
+    v3_surface_bos: BTreeMap<u64, u32>,
+    /// iosurface_id -> (alloc_size, sub_page_offset)
+    v3_registered_surfaces: BTreeMap<u32, (u64, u64)>,
 }
 
 impl Default for MockXnuTransport {
@@ -913,9 +1251,17 @@ impl Default for MockXnuTransport {
             epoch: 1,
             reserved: 0,
         });
+        let v3_page = Box::new(crate::abi::v3::GpuPage {
+            lost: 0,
+            zero: 0,
+            clock_zero: 1_000_000,
+            reserved: [0; 6],
+            slots: [0; crate::abi::v3::GPU_PAGE_SLOTS],
+        });
         Self {
             params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
             direct_abi: false,
+            gpu_abi_v3: false,
             device_flags_override: None,
             chip_id_override: None,
             va_size_override: None,
@@ -958,6 +1304,27 @@ impl Default for MockXnuTransport {
             auto_retire_fence_page: true,
             display_hold_calls: Vec::new(),
             next_display_hold_ticket: 1,
+            v3_page_box: v3_page,
+            v3_auto_retire: true,
+            v3_fail_method: None,
+            v3_fail_submit_no_resources_count: 0,
+            v3_submit_calls: 0,
+            v3_wait_calls: 0,
+            v3_close_calls: 0,
+            v3_budget_bytes: 8u64 << 30,
+            v3_last_ibs: Vec::new(),
+            v3_last_surface_uses: Vec::new(),
+            v3_last_waits: Vec::new(),
+            v3_last_signals: Vec::new(),
+            v3_next_iova: 0x0001_0000_0000,
+            v3_next_slot: 0,
+            v3_next_port: 0x7001,
+            v3_queues: BTreeMap::new(),
+            v3_events: BTreeMap::new(),
+            v3_exported_ports: BTreeMap::new(),
+            v3_bo_states: BTreeMap::new(),
+            v3_surface_bos: BTreeMap::new(),
+            v3_registered_surfaces: BTreeMap::new(),
         }
     }
 }
@@ -973,6 +1340,33 @@ impl MockXnuTransport {
         tr.params_flags = params_flags::HOST_IMPORT | params_flags::GPU_PRIVATE;
         tr.device_flags_override = Some(device_flags::CLIENT_IOVA);
         tr
+    }
+
+    /// Constructs a mock transport mirroring real `Sm8750Gpu` 0.15.0+ `gpu_abi.h` v3
+    /// (`GpuOpenType = 0x4133`, 10 methods, 16 KiB `GpuPage`, kernel-managed IOVA & `GpuBoSurface`).
+    pub fn new_sm8750_gpu_abi_v3() -> Self {
+        let mut tr = Self::default();
+        tr.gpu_abi_v3 = true;
+        tr.chip_id_override = Some(ADRENO830_CHIP_ID);
+        tr
+    }
+
+    pub fn register_mock_v3_surface(&mut self, surface_id: u32, alloc_bytes: u64, sub_page_offset: u64) {
+        self.v3_registered_surfaces
+            .insert(surface_id, (alloc_bytes, sub_page_offset));
+    }
+
+    pub fn set_mock_v3_lost(&mut self, lost: bool) {
+        self.v3_page_box.lost = u32::from(lost);
+    }
+
+    pub fn advance_mock_v3_queue(&mut self, queue_handle: u64, value: u64, fault: Option<u64>) {
+        if let Some(&(val_slot, fault_slot, _)) = self.v3_queues.get(&queue_handle) {
+            if let Some(f) = fault {
+                self.v3_page_box.slots[fault_slot as usize] = f;
+            }
+            self.v3_page_box.slots[val_slot as usize] = value;
+        }
     }
 
     pub fn publish_mock_fence_page(&mut self, retired: u32, flags: u32, epoch: u32) {
@@ -1707,6 +2101,567 @@ impl XnuAdrenoTransport for MockXnuTransport {
 
     fn is_direct_abi(&self) -> bool {
         self.direct_abi
+    }
+
+    fn is_gpu_abi_v3(&self) -> bool {
+        self.gpu_abi_v3
+    }
+
+    fn call_v3(
+        &mut self,
+        abi_method: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, XnuAdrenoError> {
+        use crate::abi::v3;
+        if !self.gpu_abi_v3 {
+            return Err(XnuAdrenoError::UnsupportedMethod(abi_method));
+        }
+        if self.v3_fail_method == Some(abi_method) {
+            return Err(XnuAdrenoError::IoKitError {
+                method: abi_method,
+                status: -536_870_212,
+            });
+        }
+        const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+        const K_IORETURN_NO_RESOURCES: i32 = 0xe000_02beu32 as i32;
+        const K_IORETURN_NOT_FOUND: i32 = 0xe000_02f0u32 as i32;
+        const K_IORETURN_TIMEOUT: i32 = 0xe000_02d6u32 as i32;
+        const K_IORETURN_ABORTED: i32 = 0xe000_02ebu32 as i32;
+        match abi_method {
+            v3::method::INFO => {
+                if !input.is_empty() || output.len() != size_of::<v3::GpuInfo>() {
+                    return Err(XnuAdrenoError::AbiMismatch("bad v3 GpuInfo size"));
+                }
+                let chip_id = self.chip_id_override.unwrap_or(ADRENO830_CHIP_ID);
+                let prof = gpu_profile_for_chip_or_default(chip_id);
+                let info = v3::GpuInfo {
+                    chip_id,
+                    flags: v3::GPU_INFO_CACHED,
+                    page: (&*self.v3_page_box as *const v3::GpuPage) as u64,
+                    gmem_base: prof.gmem_base,
+                    uche_trap_base: prof.uche_trap_base,
+                    gmem_bytes: prof.gmem_total_bytes,
+                    highest_bank_bit: prof.highest_bank_bit,
+                    ubwc_swizzle: prof.ubwc_swizzle,
+                    ubwc_version: prof.ubwc_version,
+                    macrotile_mode: prof.macrotile_mode,
+                    zero: 0,
+                    max_bo_bytes: 512 * 1024 * 1024,
+                    budget_bytes: self.v3_budget_bytes,
+                };
+                let b = as_bytes(&info);
+                output.copy_from_slice(b);
+                Ok(b.len())
+            }
+            v3::method::BO_CREATE => {
+                if input.len() != size_of::<v3::GpuBoCreate>()
+                    || output.len() != size_of::<v3::GpuBoCreated>()
+                {
+                    return Err(XnuAdrenoError::AbiMismatch("bad v3 BoCreate size"));
+                }
+                let mut req = v3::GpuBoCreate::default();
+                crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                if self.v3_page_box.lost != 0 {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: -536_870_163, // kIOReturnNotResponding
+                    });
+                }
+                let h = self.next_handle;
+                self.next_handle += 1;
+                let (iova, cpu, bytes) = match req.source {
+                    v3::bo_source::NEW => {
+                        let allowed = v3::bo_flags::CACHED
+                            | v3::bo_flags::NO_CPU
+                            | v3::bo_flags::GPU_READ_ONLY
+                            | v3::bo_flags::UNBACKED;
+                        if req.object != 0 || req.bytes == 0 || (req.flags & !allowed) != 0 {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: abi_method,
+                                status: K_IORETURN_BAD_ARGUMENT,
+                            });
+                        }
+                        let rounded = (req.bytes.saturating_add(4095)) & !4095;
+                        let mut backing = vec![0u8; rounded as usize];
+                        let cpu = if (req.flags & v3::bo_flags::NO_CPU) != 0 {
+                            0u64
+                        } else {
+                            backing.as_mut_ptr() as u64
+                        };
+                        let iova = self.v3_next_iova;
+                        self.v3_next_iova = self
+                            .v3_next_iova
+                            .saturating_add((rounded.saturating_add(0xFFFF)) & !0xFFFF);
+                        let init_state = if (req.flags & v3::bo_flags::UNBACKED) != 0 {
+                            v3::bo_state::EMPTY
+                        } else {
+                            v3::bo_state::KEEP
+                        };
+                        self.v3_bo_states.insert(h, init_state);
+                        self.bos.insert(
+                            h,
+                            MockKernelBo {
+                                bytes: rounded as usize,
+                                iova: Some(iova),
+                                imported_ptr: None,
+                                mapped_permissions: if (req.flags & v3::bo_flags::GPU_READ_ONLY) != 0 {
+                                    crate::abi::map_perm::READ
+                                } else {
+                                    crate::abi::map_perm::READ | crate::abi::map_perm::WRITE
+                                },
+                                backing,
+                                cpu_token: None,
+                            },
+                        );
+                        (iova, cpu, rounded)
+                    }
+                    v3::bo_source::SURFACE => {
+                        if req.bytes != 0 || req.flags != 0 || req.object == 0 || req.object > u64::from(u32::MAX) {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: abi_method,
+                                status: K_IORETURN_BAD_ARGUMENT,
+                            });
+                        }
+                        let sid = req.object as u32;
+                        let (surf_bytes, sub_off) = self
+                            .v3_registered_surfaces
+                            .get(&sid)
+                            .copied()
+                            .unwrap_or((65536, 0));
+                        if surf_bytes == 0 {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: abi_method,
+                                status: K_IORETURN_NOT_FOUND,
+                            });
+                        }
+                        let base_iova = self.v3_next_iova;
+                        let aligned = (surf_bytes.saturating_add(sub_off).saturating_add(0xFFFF)) & !0xFFFF;
+                        self.v3_next_iova = self.v3_next_iova.saturating_add(aligned.max(0x10000));
+                        let iova = base_iova.saturating_add(sub_off);
+                        self.v3_surface_bos.insert(h, sid);
+                        self.bos.insert(
+                            h,
+                            MockKernelBo {
+                                bytes: surf_bytes as usize,
+                                iova: Some(iova),
+                                imported_ptr: Some(0x1000 as *mut u8),
+                                mapped_permissions: crate::abi::map_perm::READ | crate::abi::map_perm::WRITE,
+                                backing: Vec::new(),
+                                cpu_token: None,
+                            },
+                        );
+                        (iova, 0, surf_bytes)
+                    }
+                    v3::bo_source::PAGES => {
+                        if req.object == 0
+                            || (req.object & 4095) != 0
+                            || req.bytes == 0
+                            || (req.bytes & 4095) != 0
+                            || (req.flags & !v3::bo_flags::GPU_READ_ONLY) != 0
+                        {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: abi_method,
+                                status: K_IORETURN_BAD_ARGUMENT,
+                            });
+                        }
+                        let iova = self.v3_next_iova;
+                        let aligned = (req.bytes.saturating_add(0xFFFF)) & !0xFFFF;
+                        self.v3_next_iova = self.v3_next_iova.saturating_add(aligned.max(0x10000));
+                        self.bos.insert(
+                            h,
+                            MockKernelBo {
+                                bytes: req.bytes as usize,
+                                iova: Some(iova),
+                                imported_ptr: Some(req.object as *mut u8),
+                                mapped_permissions: if (req.flags & v3::bo_flags::GPU_READ_ONLY) != 0 {
+                                    crate::abi::map_perm::READ
+                                } else {
+                                    crate::abi::map_perm::READ | crate::abi::map_perm::WRITE
+                                },
+                                backing: Vec::new(),
+                                cpu_token: None,
+                            },
+                        );
+                        (iova, 0, req.bytes)
+                    }
+                    _ => {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
+                };
+                let rep = v3::GpuBoCreated {
+                    handle: h,
+                    iova,
+                    cpu,
+                    bytes,
+                };
+                output.copy_from_slice(as_bytes(&rep));
+                Ok(size_of::<v3::GpuBoCreated>())
+            }
+            v3::method::BO_STATE => {
+                if input.len() != size_of::<v3::GpuBoState>()
+                    || output.len() != size_of::<v3::GpuBoState>()
+                {
+                    return Err(XnuAdrenoError::AbiMismatch("bad v3 BoState size"));
+                }
+                let mut req = v3::GpuBoState::default();
+                crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                if req.zero != 0 || req.state > v3::bo_state::EMPTY {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_BAD_ARGUMENT,
+                    });
+                }
+                let Some(entry) = self.v3_bo_states.get_mut(&req.handle) else {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_BAD_ARGUMENT,
+                    });
+                };
+                let before = *entry;
+                *entry = req.state;
+                let rep = v3::GpuBoState {
+                    handle: req.handle,
+                    state: before,
+                    zero: 0,
+                };
+                output.copy_from_slice(as_bytes(&rep));
+                Ok(size_of::<v3::GpuBoState>())
+            }
+            v3::method::QUEUE_CREATE => {
+                if !input.is_empty() || output.len() != size_of::<v3::GpuQueueCreated>() {
+                    return Err(XnuAdrenoError::AbiMismatch("bad v3 QueueCreate size"));
+                }
+                let h = self.next_handle;
+                self.next_handle += 1;
+                let value_slot = self.v3_next_slot;
+                let fault_slot = self.v3_next_slot + 1;
+                self.v3_next_slot += 2;
+                self.v3_page_box.slots[value_slot as usize] = 0;
+                self.v3_page_box.slots[fault_slot as usize] = 0;
+                self.v3_queues.insert(h, (value_slot, fault_slot, 0));
+                let rep = v3::GpuQueueCreated {
+                    handle: h,
+                    value_slot,
+                    fault_slot,
+                };
+                output.copy_from_slice(as_bytes(&rep));
+                Ok(size_of::<v3::GpuQueueCreated>())
+            }
+            v3::method::EVENT_CREATE => {
+                if input.len() != size_of::<v3::GpuEventCreate>()
+                    || output.len() != size_of::<v3::GpuEventCreated>()
+                {
+                    return Err(XnuAdrenoError::AbiMismatch("bad v3 EventCreate size"));
+                }
+                let mut req = v3::GpuEventCreate::default();
+                crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                if req.zero != 0 || (req.port != 0 && req.initial != 0) {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_BAD_ARGUMENT,
+                    });
+                }
+                let (slot, initial) = if req.port != 0 {
+                    let Some(&orig_handle) = self.v3_exported_ports.get(&req.port) else {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    };
+                    let Some(&(orig_slot, orig_val)) = self.v3_events.get(&orig_handle) else {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    };
+                    (orig_slot, orig_val)
+                } else {
+                    let slot = self.v3_next_slot;
+                    self.v3_next_slot += 1;
+                    self.v3_page_box.slots[slot as usize] = req.initial;
+                    (slot, req.initial)
+                };
+                let h = self.next_handle;
+                self.next_handle += 1;
+                self.v3_events.insert(h, (slot, initial));
+                let rep = v3::GpuEventCreated {
+                    handle: h,
+                    value_slot: slot,
+                    zero: 0,
+                };
+                output.copy_from_slice(as_bytes(&rep));
+                Ok(size_of::<v3::GpuEventCreated>())
+            }
+            v3::method::EVENT_EXPORT => {
+                if input.len() != size_of::<v3::GpuHandle>()
+                    || output.len() != size_of::<v3::GpuPort>()
+                {
+                    return Err(XnuAdrenoError::AbiMismatch("bad v3 EventExport size"));
+                }
+                let mut req = v3::GpuHandle::default();
+                crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                if !self.v3_events.contains_key(&req.handle) {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_BAD_ARGUMENT,
+                    });
+                }
+                let port = self.v3_next_port;
+                self.v3_next_port += 1;
+                self.v3_exported_ports.insert(port, req.handle);
+                let rep = v3::GpuPort { name: port, zero: 0 };
+                output.copy_from_slice(as_bytes(&rep));
+                Ok(size_of::<v3::GpuPort>())
+            }
+            v3::method::EVENT_SIGNAL => {
+                if input.len() != size_of::<v3::GpuPoint>() || !output.is_empty() {
+                    return Err(XnuAdrenoError::AbiMismatch("bad v3 EventSignal size"));
+                }
+                let mut req = v3::GpuPoint::default();
+                crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                let Some((slot, val)) = self.v3_events.get_mut(&req.handle) else {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_BAD_ARGUMENT,
+                    });
+                };
+                if req.value > *val {
+                    *val = req.value;
+                    self.v3_page_box.slots[*slot as usize] = req.value;
+                }
+                Ok(0)
+            }
+            v3::method::SUBMIT => {
+                if input.len() < size_of::<v3::GpuSubmit>()
+                    || input.len() > v3::GPU_MAX_INPUT
+                    || output.len() != size_of::<v3::GpuSubmitted>()
+                {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_BAD_ARGUMENT,
+                    });
+                }
+                if self.v3_fail_submit_no_resources_count > 0 {
+                    self.v3_fail_submit_no_resources_count -= 1;
+                    self.submit_busy_rejections += 1;
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_NO_RESOURCES,
+                    });
+                }
+                if self.fail_submit_busy_count > 0 {
+                    self.fail_submit_busy_count -= 1;
+                    self.submit_busy_rejections += 1;
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: 0xe000_02d5u32 as i32,
+                    });
+                }
+                let mut hdr = v3::GpuSubmit::default();
+                crate::abi::as_bytes_mut(&mut hdr).copy_from_slice(&input[..16]);
+                let expected_len = 16
+                    + usize::from(hdr.ibs) * 16
+                    + usize::from(hdr.surfaces) * 16
+                    + (usize::from(hdr.waits) + usize::from(hdr.signals)) * 16;
+                if input.len() != expected_len {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_BAD_ARGUMENT,
+                    });
+                }
+                if !self.v3_queues.contains_key(&hdr.queue) {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_BAD_ARGUMENT,
+                    });
+                }
+                let mut off = 16usize;
+                let mut ibs = Vec::with_capacity(usize::from(hdr.ibs));
+                for _ in 0..hdr.ibs {
+                    let mut ib = v3::GpuIb::default();
+                    crate::abi::as_bytes_mut(&mut ib).copy_from_slice(&input[off..off + 16]);
+                    off += 16;
+                    if ib.zero != 0
+                        || ib.dwords == 0
+                        || ib.dwords > v3::GPU_MAX_IB_DWORDS
+                        || (ib.iova & 3) != 0
+                    {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
+                    let bytes = u64::from(ib.dwords) * 4;
+                    let readable = self.bos.values().any(|b| {
+                        b.iova.is_some_and(|va| {
+                            ib.iova >= va && ib.iova.saturating_add(bytes) <= va.saturating_add(b.bytes as u64)
+                        })
+                    });
+                    if !readable {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
+                    ibs.push(ib);
+                }
+                let mut surfaces = Vec::with_capacity(usize::from(hdr.surfaces));
+                for _ in 0..hdr.surfaces {
+                    let mut su = v3::GpuSurfaceUse::default();
+                    crate::abi::as_bytes_mut(&mut su).copy_from_slice(&input[off..off + 16]);
+                    off += 16;
+                    if su.zero != 0
+                        || su.access == 0
+                        || (su.access & !(v3::surface_access::READ | v3::surface_access::WRITE)) != 0
+                        || !self.v3_surface_bos.contains_key(&su.bo)
+                    {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
+                    surfaces.push(su);
+                }
+                let mut waits = Vec::with_capacity(usize::from(hdr.waits));
+                for _ in 0..hdr.waits {
+                    let mut pt = v3::GpuPoint::default();
+                    crate::abi::as_bytes_mut(&mut pt).copy_from_slice(&input[off..off + 16]);
+                    off += 16;
+                    if !self.v3_queues.contains_key(&pt.handle) && !self.v3_events.contains_key(&pt.handle) {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
+                    waits.push(pt);
+                }
+                let mut signals = Vec::with_capacity(usize::from(hdr.signals));
+                for _ in 0..hdr.signals {
+                    let mut pt = v3::GpuPoint::default();
+                    crate::abi::as_bytes_mut(&mut pt).copy_from_slice(&input[off..off + 16]);
+                    off += 16;
+                    if !self.v3_events.contains_key(&pt.handle) {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
+                    signals.push(pt);
+                }
+                self.v3_submit_calls += 1;
+                self.submitted_ib_count += ibs.len();
+                self.submitted_words_total += ibs.iter().map(|i| i.dwords as usize).sum::<usize>();
+                self.v3_last_ibs = ibs;
+                self.v3_last_surface_uses = surfaces;
+                self.v3_last_waits = waits;
+                self.v3_last_signals = signals.clone();
+
+                let (val_slot, next_val) = {
+                    let q = self.v3_queues.get_mut(&hdr.queue).unwrap();
+                    q.2 += 1;
+                    (q.0, q.2)
+                };
+                if self.v3_auto_retire {
+                    self.v3_page_box.slots[val_slot as usize] = next_val;
+                    for pt in signals {
+                        if let Some((eslot, eval)) = self.v3_events.get_mut(&pt.handle) {
+                            if pt.value > *eval {
+                                *eval = pt.value;
+                                self.v3_page_box.slots[*eslot as usize] = pt.value;
+                            }
+                        }
+                    }
+                }
+                let rep = v3::GpuSubmitted { value: next_val };
+                output.copy_from_slice(as_bytes(&rep));
+                Ok(size_of::<v3::GpuSubmitted>())
+            }
+            v3::method::WAIT => {
+                if input.len() < size_of::<v3::GpuWait>() || !output.is_empty() {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_BAD_ARGUMENT,
+                    });
+                }
+                let mut hdr = v3::GpuWait::default();
+                crate::abi::as_bytes_mut(&mut hdr).copy_from_slice(&input[..16]);
+                if hdr.count == 0
+                    || (hdr.flags & !v3::wait_flags::ANY) != 0
+                    || input.len() != 16 + (hdr.count as usize) * 16
+                {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_BAD_ARGUMENT,
+                    });
+                }
+                self.v3_wait_calls += 1;
+                if self.v3_page_box.lost != 0 {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_ABORTED,
+                    });
+                }
+                let mut reached = 0u32;
+                for i in 0..(hdr.count as usize) {
+                    let mut pt = v3::GpuPoint::default();
+                    crate::abi::as_bytes_mut(&mut pt)
+                        .copy_from_slice(&input[16 + i * 16..16 + (i + 1) * 16]);
+                    let slot = if let Some(&(vs, _, _)) = self.v3_queues.get(&pt.handle) {
+                        vs
+                    } else if let Some(&(es, _)) = self.v3_events.get(&pt.handle) {
+                        es
+                    } else {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    };
+                    if self.v3_page_box.slots[slot as usize] >= pt.value {
+                        reached += 1;
+                    }
+                }
+                let ok = if (hdr.flags & v3::wait_flags::ANY) != 0 {
+                    reached != 0
+                } else {
+                    reached == hdr.count
+                };
+                if ok {
+                    Ok(0)
+                } else {
+                    Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_TIMEOUT,
+                    })
+                }
+            }
+            v3::method::CLOSE => {
+                if input.len() != size_of::<v3::GpuHandle>() || !output.is_empty() {
+                    return Err(XnuAdrenoError::AbiMismatch("bad v3 Close size"));
+                }
+                let mut req = v3::GpuHandle::default();
+                crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                self.v3_close_calls += 1;
+                if self.bos.remove(&req.handle).is_some() {
+                    self.v3_bo_states.remove(&req.handle);
+                    self.v3_surface_bos.remove(&req.handle);
+                    Ok(0)
+                } else if self.v3_queues.remove(&req.handle).is_some() {
+                    Ok(0)
+                } else if self.v3_events.remove(&req.handle).is_some() {
+                    Ok(0)
+                } else {
+                    Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_BAD_ARGUMENT,
+                    })
+                }
+            }
+            _ => Err(XnuAdrenoError::UnsupportedMethod(abi_method)),
+        }
     }
 
     fn map_status_page(&mut self) -> Option<*const NativeAdrenoSharedStatus> {

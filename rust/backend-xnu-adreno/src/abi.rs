@@ -664,3 +664,275 @@ pub fn as_bytes<T: AbiWirePod>(val: &T) -> &[u8] {
 pub fn as_bytes_mut<T: AbiWirePod>(val: &mut T) -> &mut [u8] {
     unsafe { core::slice::from_raw_parts_mut((val as *mut T).cast::<u8>(), size_of::<T>()) }
 }
+
+// ============================================================================
+// Sm8750Gpu `gpu_abi.h` v3 (`GpuOpenType = 0x4133`, 10-method ABI)
+// Exact `#[repr(C)]` bindings verified at compile time against `gpu_abi.h`.
+// ============================================================================
+pub mod v3 {
+    use core::mem::{offset_of, size_of};
+
+    use super::AbiWirePod;
+
+    pub const GPU_OPEN_TYPE: u32 = 0x4133;
+    pub const GPU_MAX_INPUT: usize = 4096;
+    pub const GPU_PAGE_BYTES: usize = 16384;
+    pub const GPU_PAGE_SLOTS: usize = (GPU_PAGE_BYTES - 64) / 8;
+    pub const GPU_INFO_CACHED: u32 = 1;
+    /// Maximum 16-byte entries (`ibs + surfaces + waits + signals`) fitting after `GpuSubmit` (16 B) in 4096 B.
+    pub const GPU_SUBMIT_MAX_ENTRIES: usize = (GPU_MAX_INPUT - size_of::<GpuSubmit>()) / 16;
+    /// Maximum `GpuPoint` entries fitting after `GpuWait` (16 B) in 4096 B.
+    pub const GPU_WAIT_MAX_POINTS: usize = (GPU_MAX_INPUT - size_of::<GpuWait>()) / size_of::<GpuPoint>();
+    /// Maximum dwords per IB (`CP_INDIRECT_BUFFER` 20-bit IB_SIZE field).
+    pub const GPU_MAX_IB_DWORDS: u32 = 0x000F_FFFF;
+
+    pub mod method {
+        pub const INFO: u32 = 0;
+        pub const BO_CREATE: u32 = 1;
+        pub const BO_STATE: u32 = 2;
+        pub const QUEUE_CREATE: u32 = 3;
+        pub const EVENT_CREATE: u32 = 4;
+        pub const EVENT_EXPORT: u32 = 5;
+        pub const EVENT_SIGNAL: u32 = 6;
+        pub const SUBMIT: u32 = 7;
+        pub const WAIT: u32 = 8;
+        pub const CLOSE: u32 = 9;
+        pub const COUNT: u32 = 10;
+    }
+
+    pub mod bo_source {
+        pub const NEW: u32 = 0;
+        pub const SURFACE: u32 = 1;
+        pub const PAGES: u32 = 2;
+    }
+
+    pub mod bo_flags {
+        pub const CACHED: u32 = 1;
+        pub const NO_CPU: u32 = 2;
+        pub const GPU_READ_ONLY: u32 = 4;
+        pub const UNBACKED: u32 = 8;
+    }
+
+    pub mod bo_state {
+        pub const KEEP: u32 = 0;
+        pub const VOLATILE: u32 = 1;
+        pub const EMPTY: u32 = 2;
+    }
+
+    pub mod surface_access {
+        pub const READ: u32 = 1;
+        pub const WRITE: u32 = 2;
+    }
+
+    pub mod wait_flags {
+        pub const ANY: u32 = 1;
+    }
+
+    #[inline]
+    pub const fn gpu_ticks_to_ns(ticks: u64) -> u64 {
+        ((ticks as u128).saturating_mul(625) / 12) as u64
+    }
+
+    #[inline]
+    pub const fn ns_to_gpu_ticks(ns: u64) -> u64 {
+        ((ns as u128).saturating_mul(12) / 625) as u64
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuHandle {
+        pub handle: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuPort {
+        pub name: u32,
+        pub zero: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuPoint {
+        pub handle: u64,
+        pub value: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct GpuPage {
+        pub lost: u32,
+        pub zero: u32,
+        pub clock_zero: u64,
+        pub reserved: [u64; 6],
+        pub slots: [u64; GPU_PAGE_SLOTS],
+    }
+
+    impl Default for GpuPage {
+        fn default() -> Self {
+            Self {
+                lost: 0,
+                zero: 0,
+                clock_zero: 0,
+                reserved: [0; 6],
+                slots: [0; GPU_PAGE_SLOTS],
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuInfo {
+        pub chip_id: u32,
+        pub flags: u32,
+        pub page: u64,
+        pub gmem_base: u64,
+        pub uche_trap_base: u64,
+        pub gmem_bytes: u32,
+        pub highest_bank_bit: u32,
+        pub ubwc_swizzle: u32,
+        pub ubwc_version: u32,
+        pub macrotile_mode: u32,
+        pub zero: u32,
+        pub max_bo_bytes: u64,
+        pub budget_bytes: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuBoCreate {
+        pub object: u64,
+        pub bytes: u64,
+        pub source: u32,
+        pub flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuBoCreated {
+        pub handle: u64,
+        pub iova: u64,
+        pub cpu: u64,
+        pub bytes: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuBoState {
+        pub handle: u64,
+        pub state: u32,
+        pub zero: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuQueueCreated {
+        pub handle: u64,
+        pub value_slot: u32,
+        pub fault_slot: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuEventCreate {
+        pub initial: u64,
+        pub port: u32,
+        pub zero: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuEventCreated {
+        pub handle: u64,
+        pub value_slot: u32,
+        pub zero: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuSubmit {
+        pub queue: u64,
+        pub ibs: u16,
+        pub surfaces: u16,
+        pub waits: u16,
+        pub signals: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuIb {
+        pub iova: u64,
+        pub dwords: u32,
+        pub zero: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuSurfaceUse {
+        pub bo: u64,
+        pub access: u32,
+        pub zero: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuSubmitted {
+        pub value: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuWait {
+        pub deadline: u64,
+        pub count: u32,
+        pub flags: u32,
+    }
+
+    // Compile-time layout proofs matching `drivers/soc/gpu/Sm8750Gpu/gpu_abi.h` static_asserts.
+    const _: () = {
+        assert!(size_of::<GpuHandle>() == 8);
+        assert!(size_of::<GpuPort>() == 8);
+        assert!(size_of::<GpuPoint>() == 16);
+        assert!(size_of::<GpuPage>() == GPU_PAGE_BYTES);
+        assert!(offset_of!(GpuPage, lost) == 0);
+        assert!(offset_of!(GpuPage, clock_zero) == 8);
+        assert!(offset_of!(GpuPage, slots) == 64);
+        assert!(size_of::<GpuInfo>() == 72);
+        assert!(offset_of!(GpuInfo, page) == 8);
+        assert!(offset_of!(GpuInfo, gmem_base) == 16);
+        assert!(offset_of!(GpuInfo, uche_trap_base) == 24);
+        assert!(offset_of!(GpuInfo, gmem_bytes) == 32);
+        assert!(offset_of!(GpuInfo, ubwc_swizzle) == 40);
+        assert!(offset_of!(GpuInfo, max_bo_bytes) == 56);
+        assert!(offset_of!(GpuInfo, budget_bytes) == 64);
+        assert!(size_of::<GpuBoCreate>() == 24);
+        assert!(size_of::<GpuBoCreated>() == 32);
+        assert!(size_of::<GpuBoState>() == 16);
+        assert!(size_of::<GpuQueueCreated>() == 16);
+        assert!(size_of::<GpuEventCreate>() == 16);
+        assert!(size_of::<GpuEventCreated>() == 16);
+        assert!(size_of::<GpuSubmit>() == 16);
+        assert!(size_of::<GpuIb>() == 16);
+        assert!(size_of::<GpuSurfaceUse>() == 16);
+        assert!(size_of::<GpuSubmitted>() == 8);
+        assert!(size_of::<GpuWait>() == 16);
+        assert!(GPU_SUBMIT_MAX_ENTRIES == 255);
+        assert!(GPU_WAIT_MAX_POINTS == 255);
+    };
+
+    unsafe impl AbiWirePod for GpuHandle {}
+    unsafe impl AbiWirePod for GpuPort {}
+    unsafe impl AbiWirePod for GpuPoint {}
+    unsafe impl AbiWirePod for GpuInfo {}
+    unsafe impl AbiWirePod for GpuBoCreate {}
+    unsafe impl AbiWirePod for GpuBoCreated {}
+    unsafe impl AbiWirePod for GpuBoState {}
+    unsafe impl AbiWirePod for GpuQueueCreated {}
+    unsafe impl AbiWirePod for GpuEventCreate {}
+    unsafe impl AbiWirePod for GpuEventCreated {}
+    unsafe impl AbiWirePod for GpuSubmit {}
+    unsafe impl AbiWirePod for GpuIb {}
+    unsafe impl AbiWirePod for GpuSurfaceUse {}
+    unsafe impl AbiWirePod for GpuSubmitted {}
+    unsafe impl AbiWirePod for GpuWait {}
+}

@@ -7703,9 +7703,9 @@ nmv2_ios_root_unlocked:
     const uint16_t rootLayout = wantUbwc4 ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
     NmV2ResourceInfo rootInfo{};
     uint32_t effGpuAccess = effWantRo ? 1u : 3u;
-    int32_t rc = nm_v2_resource_alloc_ex(
+    int32_t rc = nm_v2_resource_alloc_iosurface_ex(
         _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, rootLayout,
-        width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
+        width, height, bpr, pageAlignedBase, iosurfaceId, effGpuAccess, &effGpuAccess, &rootInfo);
     if (rc != NM_V2_OK && rootInfo.token_id == 0 &&
         (rc == NM_V2_ERR_BACKEND || rc == NM_V2_ERR_PLAN)) {
         // Recover ONCE from hidden physical-page aliases (different VA/ID) or BO/IOVA/resident
@@ -7718,9 +7718,9 @@ nmv2_ios_root_unlocked:
             [_ioSurfaceRootCond unlock];
             effGpuAccess = effWantRo ? 1u : 3u;
             rootInfo = NmV2ResourceInfo{};
-            rc = nm_v2_resource_alloc_ex(
+            rc = nm_v2_resource_alloc_iosurface_ex(
                 _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, rootLayout,
-                width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
+                width, height, bpr, pageAlignedBase, iosurfaceId, effGpuAccess, &effGpuAccess, &rootInfo);
         }
     }
     if (rc != NM_V2_OK) {
