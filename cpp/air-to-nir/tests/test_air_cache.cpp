@@ -656,9 +656,9 @@ int main(int argc, char **argv) {
     //     sharing the single NmAirCompiler* (Mesa Turnip immutable ir3_compiler contract).
     {
         NmAirCompileRequest creq{};
-        creq.metallib_bytes = mtlb.data();
-        creq.metallib_size = mtlb.size();
-        creq.function_name = fn_name;
+        creq.metallib_bytes = bnd.data();
+        creq.metallib_size = bnd.size();
+        creq.function_name = "solid_fs";
         creq.flags = 0u;
 
         NmAirCompiledShader ref_sh{};

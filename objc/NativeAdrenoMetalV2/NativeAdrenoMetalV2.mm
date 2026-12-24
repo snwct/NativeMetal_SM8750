@@ -42128,12 +42128,8 @@ static inline Class nm_v2_device_superclass(void) {
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
-- (BOOL)areBarycentricCoordsSupported {
-    return nm_v2_gpu_profile(nm_v2_state_chip_id(nm_v2_state(self)))->gpu_gen < NM_GPU_GEN_A8XX;
-}
-- (BOOL)supportsShaderBarycentricCoordinates {
-    return nm_v2_gpu_profile(nm_v2_state_chip_id(nm_v2_state(self)))->gpu_gen < NM_GPU_GEN_A8XX;
-}
+- (BOOL)areBarycentricCoordsSupported { return NO; }
+- (BOOL)supportsShaderBarycentricCoordinates { return NO; }
 - (BOOL)supportsPullModelInterpolation { return NO; }
 - (BOOL)supportsDynamicLibraries { return NO; }
 - (BOOL)supportsRenderDynamicLibraries { return NO; }

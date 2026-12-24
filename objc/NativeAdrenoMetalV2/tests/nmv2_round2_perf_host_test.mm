@@ -530,16 +530,17 @@ static void test_r7_lazy_cb_collections_and_selective_desc_zeroing(id<MTLDevice>
 
 static void test_a830_hardening_isolation_cb_seq_and_barycentric(id<MTLDevice> dev) {
     @autoreleasepool {
-        // 1. P1-3: supportsShaderBarycentricCoordinates / areBarycentricCoordsSupported
-        //    must stay YES on A740/A750 and return NO only on A830.
+        // 1. Contract 7 honesty: air.barycentric_coord lowering is not implemented yet, so
+        //    supportsShaderBarycentricCoordinates / areBarycentricCoordsSupported return NO
+        //    across A740, A750, and A830.
         SEL barySel = sel_registerName("areBarycentricCoordsSupported");
         nm_v2_host_test_set_device_chip_id(dev, NM_ADRENO740_CHIP_ID);
-        assert([dev supportsShaderBarycentricCoordinates] == YES);
-        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, barySel) == YES);
+        assert([dev supportsShaderBarycentricCoordinates] == NO);
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, barySel) == NO);
 
         nm_v2_host_test_set_device_chip_id(dev, NM_ADRENO750_CHIP_ID);
-        assert([dev supportsShaderBarycentricCoordinates] == YES);
-        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, barySel) == YES);
+        assert([dev supportsShaderBarycentricCoordinates] == NO);
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, barySel) == NO);
 
         nm_v2_host_test_set_device_chip_id(dev, NM_ADRENO830_CHIP_ID);
         assert([dev supportsShaderBarycentricCoordinates] == NO);
