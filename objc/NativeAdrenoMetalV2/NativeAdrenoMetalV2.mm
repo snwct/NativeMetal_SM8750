@@ -20067,6 +20067,12 @@ static NSArray *nm_v2_effective_preloaded_libraries(NSArray *descriptorLibraries
     return [descriptorLibraries arrayByAddingObjectsFromArray:deps];
 }
 
+static inline bool nm_v2_mip_table_range_valid(uint32_t descSlot, uint32_t slotCount) {
+    return descSlot < NM_A740_BINDLESS_SLOT_COUNT &&
+           slotCount > 0u &&
+           slotCount <= (NM_A740_BINDLESS_SLOT_COUNT - descSlot);
+}
+
 #if NM_V2_HAS_AIR_COMPILER
 static uint32_t nm_v2_map_air_inline_addr(uint32_t a) {
     switch (a) {
@@ -21352,8 +21358,7 @@ static void nm_v2_populate_function_from_air_compiled(NMV2Function *fn,
                 }
             } else if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE &&
                        b.metal_index < kNMV2MaxTextureSlots &&
-                       b.buffer_size > 0u &&
-                       b.desc_slot + b.buffer_size <= NM_A740_BINDLESS_SLOT_COUNT) {
+                       nm_v2_mip_table_range_valid(b.desc_slot, b.buffer_size)) {
                 fn->_mipWriteTexIndex = (uint16_t)b.metal_index;
                 fn->_mipWriteBaseSlot = (uint16_t)b.desc_slot;
                 fn->_mipWriteSlotCount = (uint16_t)b.buffer_size;
@@ -51747,6 +51752,39 @@ extern "C" uint64_t nm_v2_host_test_archive_hit_count(id<MTLBinaryArchive> arcOb
     if (![(id)arcObj isKindOfClass:[NMV2BinaryArchive class]]) return 0u;
     return ((NMV2BinaryArchive *)arcObj)->_hostTestHitCount.load(std::memory_order_relaxed);
 }
+
+extern "C" BOOL nm_v2_host_test_mip_table_range_valid(uint32_t descSlot, uint32_t slotCount) {
+    return nm_v2_mip_table_range_valid(descSlot, slotCount) ? YES : NO;
+}
+
+#if NM_V2_HAS_AIR_COMPILER
+extern "C" BOOL nm_v2_host_test_populate_wrapped_mip_table_rejected(id<MTLDevice> device) {
+    NMV2Function *fn = [[NMV2Function alloc] init];
+    fn->_device = device;
+    fn->_name = @"wrapped_mip_probe";
+    fn->_functionType = MTLFunctionTypeKernel;
+    NmAirCompiledShader compiled{};
+    uint8_t *ir3 = static_cast<uint8_t *>(std::calloc(1, 16u));
+    NmAirBinding *bind = static_cast<NmAirBinding *>(std::calloc(1, sizeof(NmAirBinding)));
+    if (!ir3 || !bind) {
+        std::free(ir3);
+        std::free(bind);
+        return NO;
+    }
+    bind->kind = NM_AIR_BIND_TEX_MIP_TABLE;
+    bind->metal_index = 0u;
+    bind->desc_slot = 1u;
+    bind->buffer_size = UINT32_MAX;
+    compiled.ir3_bytes = ir3;
+    compiled.ir3_byte_count = 16u;
+    compiled.reflection.binary_bytes = 16u;
+    compiled.reflection.bindings = bind;
+    compiled.reflection.binding_count = 1u;
+    uint8_t fcHash[32]{};
+    nm_v2_populate_function_from_air_compiled(fn, compiled, fcHash, nil, 0u, 0u, nullptr, nullptr, nullptr);
+    return (fn->_hasAirCompiled && fn->_mipWriteSlotCount == 0u) ? YES : NO;
+}
+#endif
 #endif
 
 #pragma clang diagnostic pop

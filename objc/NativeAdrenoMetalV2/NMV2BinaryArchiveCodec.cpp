@@ -9,6 +9,7 @@
 
 #if defined(__APPLE__)
 #include <CommonCrypto/CommonDigest.h>
+#include <TargetConditionals.h>
 #else
 #if __has_include("air_to_nir/mtlb_parser.hpp")
 #include "air_to_nir/mtlb_parser.hpp"
@@ -44,7 +45,7 @@ bool nmba_write_all_fd(int fd, const uint8_t *buf, size_t len) {
 }
 
 bool nmba_fsync_seatbelt_safe(int fd) {
-#ifdef F_FULLFSYNC
+#if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
 #endif
     if (::fsync(fd) == 0) return true;
@@ -506,7 +507,7 @@ bool nmba_read_archive_file_bounded(const std::string &path,
                                     std::vector<uint8_t> &outBytes,
                                     std::string *outErrMsg) {
     outBytes.clear();
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         const int savedErr = errno;
         if (outErrMsg) {

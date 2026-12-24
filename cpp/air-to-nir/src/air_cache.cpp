@@ -31,6 +31,7 @@ namespace {
 
 constexpr uint32_t kCacheMagic = 0x43414D4Eu; // "NMAC" LE
 constexpr size_t kMaxCacheFileBytes = 64u * 1024u * 1024u;
+constexpr uint32_t kMaxBindlessSlotCount = 248u; // Matches NM_A740_BINDLESS_SLOT_COUNT
 constexpr uint32_t kSemanticCompileFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
@@ -1045,6 +1046,12 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
               rd.get_u32(x.buffer_size) && rd.get_fixed_str(x.name, sizeof(x.name)))) {
             return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
         }
+        if (x.kind == NM_AIR_BIND_TEX_MIP_TABLE &&
+            (x.desc_slot >= kMaxBindlessSlotCount ||
+             x.buffer_size == 0u ||
+             x.buffer_size > kMaxBindlessSlotCount - x.desc_slot)) {
+            return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+        }
     }
 
     if ((ast = alloc_arr(r.inputs, n_in, 1024u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
@@ -1141,7 +1148,7 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
     std::memset(out_shader, 0, sizeof(*out_shader));
 
     const std::string final_path = cache_entry_path(cache_dir, *key);
-    const int fd = ::open(final_path.c_str(), O_RDONLY);
+    const int fd = ::open(final_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         return (errno == ENOENT) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_IO;
     }

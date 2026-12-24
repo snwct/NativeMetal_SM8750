@@ -294,6 +294,12 @@ int main() {
         // Directory is not a regular file -> rejected cleanly.
         assert(!nmba_read_archive_file_bounded(tmpDir.string(), readBack, &err));
 
+        // Symlinked archive file -> rejected cleanly by O_NOFOLLOW.
+        const fs::path symTarget = tmpDir / "symlink.nmba";
+        fs::create_symlink(target, symTarget);
+        assert(!nmba_read_archive_file_bounded(symTarget.string(), readBack, &err));
+        fs::remove(symTarget);
+
         // Verify zero leftover .tmp files.
         for (const auto &entry : fs::directory_iterator(tmpDir)) {
             const std::string name = entry.path().filename().string();

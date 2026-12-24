@@ -10,6 +10,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -804,8 +805,79 @@ int main(int argc, char **argv) {
             return 1;
         }
         nm_air_cache_free_blob(blob);
+
+        // Wrapped or out-of-bounds NM_AIR_BIND_TEX_MIP_TABLE ranges MUST be rejected as CORRUPT.
+        struct MipRangeCase { uint32_t slot; uint32_t count; bool expect_ok; };
+        const MipRangeCase mip_cases[] = {
+            {1u,   0xFFFFFFFFu, false}, // 32-bit wrap: 1 + UINT32_MAX == 0
+            {248u, 1u,          false}, // desc_slot at upper bound
+            {240u, 9u,          false}, // extends past 248
+            {240u, 0u,          false}, // zero slot count
+            {232u, 16u,         true},  // valid [232..247]
+        };
+        for (const auto &mc : mip_cases) {
+            std::vector<NmAirBinding> binds;
+            if (orig.reflection.bindings && orig.reflection.binding_count > 0u) {
+                binds.assign(orig.reflection.bindings, orig.reflection.bindings + orig.reflection.binding_count);
+            }
+            NmAirBinding mb{};
+            mb.kind = NM_AIR_BIND_TEX_MIP_TABLE;
+            mb.metal_index = 0u;
+            mb.desc_slot = mc.slot;
+            mb.buffer_size = mc.count;
+            binds.push_back(mb);
+            NmAirCompiledShader mod = orig;
+            mod.reflection.bindings = binds.data();
+            mod.reflection.binding_count = static_cast<uint32_t>(binds.size());
+            uint8_t *mblob = nullptr;
+            size_t mblob_sz = 0;
+            if (nm_air_cache_encode_blob(&bkey, &mod, &mblob, &mblob_sz) != NM_AIR_CACHE_STORED || !mblob) {
+                std::fprintf(stderr, "FAIL: encode_blob failed for mip range case (%u, %u)\n", mc.slot, mc.count);
+                nm_air_shader_free(&orig);
+                return 1;
+            }
+            NmAirCompiledShader mdec{};
+            const NmAirCacheStatus mst = nm_air_cache_decode_blob(mblob, mblob_sz, NM_AIR_CHIP_ADRENO_740, &bkey, &mdec);
+            nm_air_cache_free_blob(mblob);
+            nm_air_shader_free(&mdec);
+            const NmAirCacheStatus expected = mc.expect_ok ? NM_AIR_CACHE_HIT : NM_AIR_CACHE_ERR_CORRUPT;
+            if (mst != expected) {
+                std::fprintf(stderr, "FAIL: mip range (%u, %u) returned %d expected %d\n",
+                             mc.slot, mc.count, static_cast<int>(mst), static_cast<int>(expected));
+                nm_air_shader_free(&orig);
+                return 1;
+            }
+        }
+
+        // O_NOFOLLOW: nm_air_cache_load MUST reject symlinked cache entries.
+        {
+            const std::string sym_dir = cache_dir + "/symlink_test";
+            if (nm_air_cache_store(sym_dir.c_str(), &bkey, &orig) != NM_AIR_CACHE_STORED) {
+                std::fprintf(stderr, "FAIL: store before symlink test failed\n");
+                nm_air_shader_free(&orig);
+                return 1;
+            }
+            const std::string entry_path = sym_dir + "/" + std::string(bkey.hex, 2) + "/" +
+                                           std::string(bkey.hex + 2, 2) + "/" + std::string(bkey.hex, 64) + ".nmir3";
+            const std::string real_path = entry_path + ".real";
+            if (std::rename(entry_path.c_str(), real_path.c_str()) != 0 ||
+                ::symlink(real_path.c_str(), entry_path.c_str()) != 0) {
+                std::fprintf(stderr, "FAIL: could not create symlink cache test entry\n");
+                nm_air_shader_free(&orig);
+                return 1;
+            }
+            NmAirCompiledShader sdec{};
+            const NmAirCacheStatus sst = nm_air_cache_load(sym_dir.c_str(), NM_AIR_CHIP_ADRENO_740, &bkey, &sdec);
+            nm_air_shader_free(&sdec);
+            if (sst == NM_AIR_CACHE_HIT) {
+                std::fprintf(stderr, "FAIL: nm_air_cache_load followed symlink!\n");
+                nm_air_shader_free(&orig);
+                return 1;
+            }
+        }
+
         nm_air_shader_free(&orig);
-        std::printf("[PASS] nm_air_cache_encode_blob / nm_air_cache_decode_blob roundtrip & tamper/cross-chip checks\n");
+        std::printf("[PASS] nm_air_cache_encode_blob / nm_air_cache_decode_blob roundtrip, mip-table bounds, O_NOFOLLOW & tamper checks\n");
     }
 
     nm_air_compiler_destroy(comp);

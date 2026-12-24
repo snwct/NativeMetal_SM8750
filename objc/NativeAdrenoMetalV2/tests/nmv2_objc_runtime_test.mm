@@ -154,6 +154,10 @@ extern "C" void nm_v2_host_test_set_archive_target(id<MTLBinaryArchive> arcObj,
                                                    uint32_t abiVer,
                                                    const char *rev);
 extern "C" uint64_t nm_v2_host_test_archive_hit_count(id<MTLBinaryArchive> arcObj);
+extern "C" BOOL nm_v2_host_test_mip_table_range_valid(uint32_t descSlot, uint32_t slotCount);
+#if !defined(NM_V2_NO_AIR_COMPILER)
+extern "C" BOOL nm_v2_host_test_populate_wrapped_mip_table_rejected(id<MTLDevice> device);
+#endif
 
 static bool nmv2_test_selected(const char *name) {
     const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
@@ -6728,8 +6732,19 @@ static void test_binary_archives_arc01_to_arc06(id<MTLDevice> dev) {
         err = nil;
         id<MTLFunction> fsSpecB = [lib2 newFunctionWithName:@"nmba_fs" constantValues:makeFc(42u) error:&err];
         assert(fsSpecB != nil && fsSpecB != fsSpecA && err == nil);
+
+        // Regression: wrapped NM_AIR_BIND_TEX_MIP_TABLE range (desc_slot=1, buffer_size=UINT32_MAX)
+        // must be rejected without entering a 2^32 loop.
+        assert(nm_v2_host_test_populate_wrapped_mip_table_rejected(dev));
     }
 #endif
+
+    // Cross-mode regression: non-wrapping NM_AIR_BIND_TEX_MIP_TABLE bounds check.
+    assert(!nm_v2_host_test_mip_table_range_valid(1u, UINT32_MAX));
+    assert(!nm_v2_host_test_mip_table_range_valid(248u, 1u));
+    assert(!nm_v2_host_test_mip_table_range_valid(240u, 9u));
+    assert(!nm_v2_host_test_mip_table_range_valid(240u, 0u));
+    assert(nm_v2_host_test_mip_table_range_valid(232u, 16u));
 
     [fm removeItemAtPath:tmpRoot error:nil];
     printf("PASS: MTLBinaryArchive ARC-01..ARC-06 + Audit F-01/F-03/F-04 (roundtrip, 0-compile hit, FailOnBinaryArchiveMiss, cross-chip/multi-chip, VSC BinningVS gate, FC type check)\n");
