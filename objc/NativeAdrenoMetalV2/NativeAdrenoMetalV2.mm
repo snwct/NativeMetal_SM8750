@@ -11750,6 +11750,18 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     BOOL _hasBindingReflection;
     uint8_t _bitCodeHash[32];
     uint8_t _fcHash[32];
+    // Cached unlinked, non-stitched, non-FC BinaryArchive stage keys (typically 1-2 per function:
+    // main VS/FS/CS + optional BinningVS), guarded by _lock.
+    struct {
+        uint32_t chipId;
+        uint32_t flags;
+        const void *metallibPtr;
+        NSUInteger metallibLen;
+        uint8_t stageKey[32];
+        uint8_t fcHash[32];
+        BOOL valid;
+    } _stageKeyCache[2];
+    uint8_t _stageKeyCacheNext;
 #if NM_V2_HAS_AIR_COMPILER
     NmAirCompiledShader _airCompiled;
     BOOL _hasAirCompiled;
@@ -12934,6 +12946,20 @@ struct NMV2RenderSlotTable {
     uint32_t useMemoEpoch;
     NmV2DrawIndexedItem pendingIndexedDraws[64];
     uint64_t pendingIndexedOffsets[64];
+    // L1-cached shadows for <= 64 B setVertexBytes/setFragmentBytes dedup without reading
+    // uncached Write-Combined (WC) dataArena memory back on CPU.
+    static constexpr size_t kInlineShadowBytes = 64u;
+    uint8_t vertexInlineShadow[kNMV2MaxComputeBufferSlots][kInlineShadowBytes];
+    uint8_t vertexInlineShadowLen[kNMV2MaxComputeBufferSlots];
+    uint8_t fragmentInlineShadow[kNMV2MaxComputeBufferSlots][kInlineShadowBytes];
+    uint8_t fragmentInlineShadowLen[kNMV2MaxComputeBufferSlots];
+    // L1-cached last emitted graphics bindless descriptor slice (desc_set 0 & 1) for encode-time
+    // WC-read-free dedup and single-burst sequential memcpy writes into WC descPool.
+    static constexpr size_t kBindlessShadowBytes = 2048u;
+    alignas(16) uint8_t lastBindlessSlice[2][kBindlessShadowBytes];
+    uint16_t lastBindlessSliceLen[2];
+    NmV2ResourceInfo lastBindlessPoolRes[2];
+    uint64_t lastBindlessPoolOff[2];
 
     void resetBindSlots() {
         memset(viewports, 0, sizeof(viewports));
@@ -12952,6 +12978,14 @@ struct NMV2RenderSlotTable {
         memset(fragmentSizes, 0, sizeof(fragmentSizes));
         memset(fragmentTextures, 0, sizeof(fragmentTextures));
         memset(fragmentSamplers, 0, sizeof(fragmentSamplers));
+        memset(vertexInlineShadowLen, 0, sizeof(vertexInlineShadowLen));
+        memset(fragmentInlineShadowLen, 0, sizeof(fragmentInlineShadowLen));
+        lastBindlessSliceLen[0] = 0u;
+        lastBindlessSliceLen[1] = 0u;
+        lastBindlessPoolRes[0] = NmV2ResourceInfo{};
+        lastBindlessPoolRes[1] = NmV2ResourceInfo{};
+        lastBindlessPoolOff[0] = 0ULL;
+        lastBindlessPoolOff[1] = 0ULL;
         memset(fragmentVFTs, 0, sizeof(fragmentVFTs));
         scratchPhysAcc.clear();
         if (++useMemoEpoch == 0u) {
@@ -23170,6 +23204,8 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         fn->_stitchReturnType = src->_stitchReturnType;
         fn->_airReflectionArguments = src->_airReflectionArguments;
         fn->_hasAirReflectionArguments = src->_hasAirReflectionArguments;
+        memcpy(fn->_stageKeyCache, src->_stageKeyCache, sizeof(fn->_stageKeyCache));
+        fn->_stageKeyCacheNext = src->_stageKeyCacheNext;
     }
     fn->_ir3Bytecode = src->_ir3Bytecode;
     fn->_immWordsData = src->_immWordsData;
@@ -24792,6 +24828,8 @@ static BOOL nmba_compute_stage_key(NMV2DeviceState *st,
     }
     const uint32_t chipId = nm_v2_state_chip_id(st);
     const BOOL isFrag = (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1);
+    const char *ir3DbgEnv = getenv("IR3_SHADER_DEBUG");
+    const BOOL ir3DbgActive = (ir3DbgEnv && ir3DbgEnv[0] != '\0');
 #if NM_V2_HAS_AIR_COMPILER
     if (![fn _ensureGlirCompiled:error]) {
         return NO;
@@ -24802,10 +24840,28 @@ static BOOL nmba_compute_stage_key(NMV2DeviceState *st,
     BOOL hasBitcode = NO;
     BOOL hasStitch = NO;
     MTLFunctionConstantValues *effectiveCV = nil;
+    NSData *cachedMtlb = nil;
+    const BOOL canUseStageKeyCache =
+        (!linkedFunctions && (!preloadedLibraries || preloadedLibraries.count == 0u) &&
+         !fn->_dependentLibraries && !ir3DbgActive);
     NMV2_LOCK(fn) {
         hasBitcode = (fn->_metallibData && fn->_metallibData.length > 0u);
         hasStitch = (fn->_isStitched && fn->_stitchData != nil && !fn->_stitchData->_nodes.empty());
         effectiveCV = fn->_constantValuesSnapshot;
+        cachedMtlb = fn->_metallibData;
+        if (canUseStageKeyCache && !hasStitch && !effectiveCV) {
+            const void *mptr = cachedMtlb ? cachedMtlb.bytes : nullptr;
+            const NSUInteger mlen = cachedMtlb ? cachedMtlb.length : 0u;
+            for (uint32_t ci = 0u; ci < 2u; ++ci) {
+                const auto &e = fn->_stageKeyCache[ci];
+                if (e.valid && e.chipId == chipId && e.flags == flags &&
+                    e.metallibPtr == mptr && e.metallibLen == mlen) {
+                    memcpy(outStageKey, e.stageKey, 32u);
+                    if (outFcHash) memcpy(outFcHash, e.fcHash, 32u);
+                    return YES;
+                }
+            }
+        }
     }
 #if NM_V2_HAS_AIR_CACHE
     if (hasBitcode || hasStitch) {
@@ -24848,6 +24904,21 @@ static BOOL nmba_compute_stage_key(NMV2DeviceState *st,
             return NO;
         }
         memcpy(outStageKey, ck.bytes, 32u);
+        if (canUseStageKeyCache && !hasStitch && !effectiveCV && req.flags == flags) {
+            NMV2_LOCK(fn) {
+                const uint32_t slot = fn->_stageKeyCacheNext & 1u;
+                fn->_stageKeyCacheNext ^= 1u;
+                auto &e = fn->_stageKeyCache[slot];
+                e.chipId = chipId;
+                e.flags = req.flags;
+                e.metallibPtr = cachedMtlb ? cachedMtlb.bytes : nullptr;
+                e.metallibLen = cachedMtlb ? cachedMtlb.length : 0u;
+                memcpy(e.stageKey, ck.bytes, 32u);
+                if (outFcHash) memcpy(e.fcHash, outFcHash, 32u);
+                else memset(e.fcHash, 0, 32u);
+                e.valid = YES;
+            }
+        }
         return YES;
     }
 #endif
@@ -24857,6 +24928,27 @@ static BOOL nmba_compute_stage_key(NMV2DeviceState *st,
                            ((isFrag && rasterSampleCount == 4u) ? (1u << 7) : 0u) |
                            (binningPass ? (1u << 10) : 0u);
     if (outCompileFlags) *outCompileFlags = flags;
+    const BOOL canUseStageKeyCache =
+        (!linkedFunctions && (!preloadedLibraries || preloadedLibraries.count == 0u) &&
+         !fn->_dependentLibraries && !ir3DbgActive);
+    if (canUseStageKeyCache) {
+        NMV2_LOCK(fn) {
+            if (!fn->_constantValuesSnapshot && !fn->_isStitched) {
+                NSData *m = fn->_metallibData;
+                const void *mptr = m ? m.bytes : nullptr;
+                const NSUInteger mlen = m ? m.length : 0u;
+                for (uint32_t ci = 0u; ci < 2u; ++ci) {
+                    const auto &e = fn->_stageKeyCache[ci];
+                    if (e.valid && e.chipId == chipId && e.flags == flags &&
+                        e.metallibPtr == mptr && e.metallibLen == mlen) {
+                        memcpy(outStageKey, e.stageKey, 32u);
+                        if (outFcHash) memcpy(outFcHash, e.fcHash, 32u);
+                        return YES;
+                    }
+                }
+            }
+        }
+    }
 #endif
     // Synthetic / precompiled IR3 fallback (host tests without AIR compiler or precompiled stubs).
     std::vector<uint8_t> linkedHashes;
@@ -24908,6 +25000,21 @@ static BOOL nmba_compute_stage_key(NMV2DeviceState *st,
     nm::le::put_u32(buf, (uint32_t)linkedHashes.size());
     if (!linkedHashes.empty()) nm::le::put_bytes(buf, linkedHashes.data(), linkedHashes.size());
     nmba_sha256_bytes(buf.data(), buf.size(), outStageKey);
+    if (canUseStageKeyCache && !cvSnap && !fn->_isStitched) {
+        NMV2_LOCK(fn) {
+            const uint32_t slot = fn->_stageKeyCacheNext & 1u;
+            fn->_stageKeyCacheNext ^= 1u;
+            auto &e = fn->_stageKeyCache[slot];
+            e.chipId = chipId;
+            e.flags = flags;
+            e.metallibPtr = srcData ? srcData.bytes : nullptr;
+            e.metallibLen = srcData ? srcData.length : 0u;
+            memcpy(e.stageKey, outStageKey, 32u);
+            if (outFcHash) memcpy(e.fcHash, outFcHash, 32u);
+            else memset(e.fcHash, 0, 32u);
+            e.valid = YES;
+        }
+    }
     return YES;
 }
 
@@ -25138,7 +25245,7 @@ static BOOL nmba_find_usable_entry_in_archives(NSArray<id<MTLBinaryArchive>> *ar
                                                TryDecodeFn &&tryDecode) {
     if (!archives || archives.count == 0u) return NO;
     const uint32_t curAbi = nmba_compiler_abi_version();
-    const std::string curRev(nm_v2_compiler_rev_str());
+    const std::string_view curRev(nm_v2_compiler_rev_str());
     for (id obj in archives) {
         if (![obj isKindOfClass:[NMV2BinaryArchive class]]) continue;
         NMV2BinaryArchive *arc = (NMV2BinaryArchive *)obj;
@@ -38345,6 +38452,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          memcmp(_lastVsBindlessPso->_vsArgbufTpPtrs, pso->_vsArgbufTpPtrs,
                 (size_t)pso->_vsArgbufTpPtrCount * sizeof(NMV2ArgbufTpPtrSlot)) != 0)) {
         _vsBindlessDirty = YES;
+        if (_slots) _slots->lastBindlessSliceLen[0] = 0u;
     }
     if (!_hasEmittedFsBindless || !_lastFsBindlessPso ||
         _lastFsBindlessPso->_fsUsesDescSet1 != pso->_fsUsesDescSet1 ||
@@ -38377,6 +38485,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          memcmp(_lastFsBindlessPso->_fsArgbufTpPtrs, pso->_fsArgbufTpPtrs,
                 (size_t)pso->_fsArgbufTpPtrCount * sizeof(NMV2ArgbufTpPtrSlot)) != 0)) {
         _fsBindlessDirty = YES;
+        if (_slots) _slots->lastBindlessSliceLen[1] = 0u;
     }
     if (!pso->_fsUsesDescSet1) {
         _vsBindlessDirty = YES;
@@ -38594,6 +38703,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _slots->vertexBuffers[index] = nil;
         _slots->vertexOffsets[index] = 0;
         _slots->vertexSizes[index] = 0;
+        _slots->vertexInlineShadowLen[index] = 0u;
         _vsBufMask &= ~bit;
         _vsDirtyVbSlotMask |= bit;
         _vsDirtyBufMask |= bit;
@@ -38612,6 +38722,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _slots->vertexBuffers[index] = b;
     _slots->vertexOffsets[index] = (uint64_t)offset;
     _slots->vertexSizes[index] = newSize;
+    _slots->vertexInlineShadowLen[index] = 0u;
     _vsBufMask |= bit;
     nm_v2_cb_retain_fast(_cmdBuf, b);
     _vsDirtyVbSlotMask |= bit;
@@ -38644,38 +38755,58 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
 }
 
-- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+- (void)_setStageBytes:(const void *)bytes
+                length:(NSUInteger)length
+               atIndex:(NSUInteger)index
+              isVertex:(BOOL)isVertex {
     NM_CPUPROF_SCOPE(kNmProfSetBytes);
     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || index >= kNMV2MaxComputeBufferSlots) return;
     const uint32_t bit = 1u << (uint32_t)index;
-    if (bytes && length > 0 && length <= 4096 &&
-        !_slots->vertexBuffers[index] && _slots->vertexTransientBuffers[index] &&
-        _slots->vertexSizes[index] == (uint64_t)length) {
-        const uint8_t *oldCpu = (const uint8_t *)_slots->vertexTransientBuffers[index]->_res.cpu_ptr;
-        const uint64_t oldOff = _slots->vertexOffsets[index];
-        const uint64_t oldCap = _slots->vertexTransientBuffers[index]->_res.size_bytes;
-        if (oldCpu && oldOff + (uint64_t)length <= oldCap &&
-            memcmp(oldCpu + oldOff, bytes, (size_t)length) == 0) {
-            return;
-        }
+    __unsafe_unretained NMV2Buffer **bufs = isVertex ? _slots->vertexBuffers : _slots->fragmentBuffers;
+    __unsafe_unretained NMV2TransientBO **tbufs = isVertex ? _slots->vertexTransientBuffers : _slots->fragmentTransientBuffers;
+    uint64_t *offs = isVertex ? _slots->vertexOffsets : _slots->fragmentOffsets;
+    uint64_t *szs = isVertex ? _slots->vertexSizes : _slots->fragmentSizes;
+    uint8_t (*shadow)[NMV2RenderSlotTable::kInlineShadowBytes] =
+        isVertex ? _slots->vertexInlineShadow : _slots->fragmentInlineShadow;
+    uint8_t *shadowLen = isVertex ? _slots->vertexInlineShadowLen : _slots->fragmentInlineShadowLen;
+
+    // L1-cached dedup for <= 64 B uniform payloads (avoids reading uncached Write-Combined
+    // dataArena GPU memory back on CPU, which stalls ARM64 on high-draw workloads).
+    if (bytes && length > 0 && length <= NMV2RenderSlotTable::kInlineShadowBytes &&
+        !bufs[index] && tbufs[index] &&
+        shadowLen[index] == (uint8_t)length &&
+        memcmp(shadow[index], bytes, (size_t)length) == 0) {
+        return;
     }
-    _slots->vertexBuffers[index] = nil;
-    _slots->vertexTransientBuffers[index] = nil;
-    _slots->vertexOffsets[index] = 0;
-    _slots->vertexSizes[index] = 0;
+    bufs[index] = nil;
+    tbufs[index] = nil;
+    offs[index] = 0;
+    szs[index] = 0;
+    shadowLen[index] = 0u;
     if (!bytes || length == 0) {
-        _vsBufMask &= ~bit;
-        _vsDirtyVbSlotMask |= bit;
-        _vsDirtyBufMask |= bit;
-        _vsDirectUboDirtyBufMask |= bit;
+        if (isVertex) {
+            _vsBufMask &= ~bit;
+            _vsDirtyVbSlotMask |= bit;
+            _vsDirtyBufMask |= bit;
+            _vsDirectUboDirtyBufMask |= bit;
+        } else {
+            _fsBufMask &= ~bit;
+            _fsDirtyBufMask |= bit;
+            _fsDirectUboDirtyBufMask |= bit;
+        }
         return;
     }
     if (length > 4096) {
-        _vsBufMask &= ~bit;
-        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setVertexBytes exceeds 4096-byte Metal limit"];
+        if (isVertex) {
+            _vsBufMask &= ~bit;
+            [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setVertexBytes exceeds 4096-byte Metal limit"];
+        } else {
+            _fsBufMask &= ~bit;
+            [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setFragmentBytes exceeds 4096-byte Metal limit"];
+        }
         return;
     }
-    // Sub-allocate into CB linear data arena so multiple setVertexBytes indices NEVER clobber
+    // Sub-allocate into CB linear data arena so multiple set*Bytes indices NEVER clobber
     // and desktop frames avoid per-draw BO_ALLOC/BO_MAP/BO_FREE churn (#199.4 + Phase 5).
     const size_t allocLen = ((size_t)length + 63u) & ~63u;
     uint64_t sliceOff = 0ULL;
@@ -38683,19 +38814,36 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     (void)nm_v2_cb_data_arena_slice_fast(
         _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff);
     if (!tbo) {
-        _vsBufMask &= ~bit;
-        [self _recordError:NM_V2_ERR_BACKEND message:@"setVertexBytes transient arena alloc failed"];
+        if (isVertex) {
+            _vsBufMask &= ~bit;
+            [self _recordError:NM_V2_ERR_BACKEND message:@"setVertexBytes transient arena alloc failed"];
+        } else {
+            _fsBufMask &= ~bit;
+            [self _recordError:NM_V2_ERR_BACKEND message:@"setFragmentBytes transient arena alloc failed"];
+        }
         return;
     }
-    if (_slots->vertexTransientBuffers[index] != tbo) {
-        _slots->vertexTransientBuffers[index] = tbo;
+    tbufs[index] = tbo;
+    offs[index] = sliceOff;
+    szs[index] = (uint64_t)length;
+    if (length <= NMV2RenderSlotTable::kInlineShadowBytes) {
+        memcpy(shadow[index], bytes, (size_t)length);
+        shadowLen[index] = (uint8_t)length;
     }
-    _slots->vertexOffsets[index] = sliceOff;
-    _slots->vertexSizes[index] = (uint64_t)length;
-    _vsBufMask |= bit;
-    _vsDirtyVbSlotMask |= bit;
-    _vsDirtyBufMask |= bit;
-    _vsDirectUboDirtyBufMask |= bit;
+    if (isVertex) {
+        _vsBufMask |= bit;
+        _vsDirtyVbSlotMask |= bit;
+        _vsDirtyBufMask |= bit;
+        _vsDirectUboDirtyBufMask |= bit;
+    } else {
+        _fsBufMask |= bit;
+        _fsDirtyBufMask |= bit;
+        _fsDirectUboDirtyBufMask |= bit;
+    }
+}
+
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    [self _setStageBytes:bytes length:length atIndex:index isVertex:YES];
 }
 
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
@@ -38785,6 +38933,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _slots->fragmentBuffers[index] = nil;
         _slots->fragmentOffsets[index] = 0;
         _slots->fragmentSizes[index] = 0;
+        _slots->fragmentInlineShadowLen[index] = 0u;
         _fsBufMask &= ~bit;
         _fsDirtyBufMask |= bit;
         _fsDirectUboDirtyBufMask |= bit;
@@ -38802,6 +38951,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _slots->fragmentBuffers[index] = b;
     _slots->fragmentOffsets[index] = (uint64_t)offset;
     _slots->fragmentSizes[index] = newSize;
+    _slots->fragmentInlineShadowLen[index] = 0u;
     _fsBufMask |= bit;
     nm_v2_cb_retain_fast(_cmdBuf, b);
     _fsDirtyBufMask |= bit;
@@ -38833,55 +38983,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
-    NM_CPUPROF_SCOPE(kNmProfSetBytes);
-    if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || index >= kNMV2MaxComputeBufferSlots) return;
-    const uint32_t bit = 1u << (uint32_t)index;
-    if (bytes && length > 0 && length <= 4096 &&
-        !_slots->fragmentBuffers[index] && _slots->fragmentTransientBuffers[index] &&
-        _slots->fragmentSizes[index] == (uint64_t)length) {
-        const uint8_t *oldCpu = (const uint8_t *)_slots->fragmentTransientBuffers[index]->_res.cpu_ptr;
-        const uint64_t oldOff = _slots->fragmentOffsets[index];
-        const uint64_t oldCap = _slots->fragmentTransientBuffers[index]->_res.size_bytes;
-        if (oldCpu && oldOff + (uint64_t)length <= oldCap &&
-            memcmp(oldCpu + oldOff, bytes, (size_t)length) == 0) {
-            return;
-        }
-    }
-    _slots->fragmentBuffers[index] = nil;
-    _slots->fragmentTransientBuffers[index] = nil;
-    _slots->fragmentOffsets[index] = 0;
-    _slots->fragmentSizes[index] = 0;
-    if (!bytes || length == 0) {
-        _fsBufMask &= ~bit;
-        _fsDirtyBufMask |= bit;
-        _fsDirectUboDirtyBufMask |= bit;
-        return;
-    }
-    if (length > 4096) {
-        _fsBufMask &= ~bit;
-        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setFragmentBytes exceeds 4096-byte Metal limit"];
-        return;
-    }
-    // Sub-allocate into CB linear data arena so multiple setFragmentBytes indices NEVER clobber
-    // and desktop frames avoid per-draw BO_ALLOC/BO_MAP/BO_FREE churn (#199.4 + Phase 5).
-    const size_t allocLen = ((size_t)length + 63u) & ~63u;
-    uint64_t sliceOff = 0ULL;
-    __unsafe_unretained NMV2TransientBO *tbo = nil;
-    (void)nm_v2_cb_data_arena_slice_fast(
-        _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff);
-    if (!tbo) {
-        _fsBufMask &= ~bit;
-        [self _recordError:NM_V2_ERR_BACKEND message:@"setFragmentBytes transient arena alloc failed"];
-        return;
-    }
-    if (_slots->fragmentTransientBuffers[index] != tbo) {
-        _slots->fragmentTransientBuffers[index] = tbo;
-    }
-    _slots->fragmentOffsets[index] = sliceOff;
-    _slots->fragmentSizes[index] = (uint64_t)length;
-    _fsBufMask |= bit;
-    _fsDirtyBufMask |= bit;
-    _fsDirectUboDirtyBufMask |= bit;
+    [self _setStageBytes:bytes length:length atIndex:index isVertex:NO];
 }
 
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
@@ -39354,14 +39456,28 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 (!hasRefl || !hasReflSlotMask || !reflSlotMask || usesArgbuf ||
                  poolBytes <= 256u ||
                  nm_v2_disable_bindless_skip() || nm_v2_zero_full_desc_slice());
+            // For normal (<= 2 KiB) non-argbuf slices without commit-time TP pointer patches,
+            // stage descriptors in an L1-cached local buffer so we can:
+            //   1) dedup identically-packed slices in L1 cache with zero WC reads or descPool allocs;
+            //   2) stream misses into WC descPool with a single sequential memcpy burst (zeroInit=NO).
+            const BOOL useLocalStage =
+                (!usesArgbuf && poolBytes <= NMV2RenderSlotTable::kBindlessShadowBytes &&
+                 (!argbufTpPtrs || argbufTpPtrCount == 0u));
+            alignas(16) uint8_t localPool[NMV2RenderSlotTable::kBindlessShadowBytes];
             uint64_t descPoolOff = 0ULL;
             __unsafe_unretained NMV2TransientBO *descPool = nil;
-            (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, zeroInitFull, &descPool, &descPoolOff);
-            if (!descPool || !descPool->_res.cpu_ptr) {
-                [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate graphics bindless pool"];
-                return NO;
+            uint8_t *poolBase = nullptr;
+            if (useLocalStage) {
+                memset(localPool, 0, poolBytes);
+                poolBase = localPool;
+            } else {
+                (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, zeroInitFull, &descPool, &descPoolOff);
+                if (!descPool || !descPool->_res.cpu_ptr) {
+                    [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate graphics bindless pool"];
+                    return NO;
+                }
+                poolBase = (uint8_t *)descPool->_res.cpu_ptr + descPoolOff;
             }
-            uint8_t *poolBase = (uint8_t *)descPool->_res.cpu_ptr + descPoolOff;
             auto slotPtr = [&](uint32_t slot) -> uint32_t * {
                 return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A740_BINDLESS_DESC_BYTES);
             };
@@ -39718,7 +39834,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     }
                 }
             }
-            if (!zeroInitFull) {
+            if (!useLocalStage && !zeroInitFull) {
                 const size_t totalSliceSlots = poolBytes / (size_t)NM_A740_BINDLESS_DESC_BYTES;
                 for (uint32_t w = 0u; w < 4u; ++w) {
                     uint64_t uninit = reflSlotMask[w] & ~writtenSlotMask[w];
@@ -39739,15 +39855,49 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 }
             }
 
+            NmV2ResourceInfo finalPoolRes{};
+            uint64_t finalPoolOff = descPoolOff;
+            if (useLocalStage) {
+                const BOOL canDedup =
+                    (bindlessSlot < 2u &&
+                     _slots->lastBindlessSliceLen[bindlessSlot] == (uint16_t)poolBytes &&
+                     _slots->lastBindlessPoolRes[bindlessSlot].token_id != 0 &&
+                     memcmp(_slots->lastBindlessSlice[bindlessSlot], localPool, poolBytes) == 0);
+                if (canDedup) {
+                    finalPoolRes = _slots->lastBindlessPoolRes[bindlessSlot];
+                    finalPoolOff = _slots->lastBindlessPoolOff[bindlessSlot];
+                } else {
+                    (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, NO, &descPool, &descPoolOff);
+                    if (!descPool || !descPool->_res.cpu_ptr) {
+                        [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate graphics bindless pool"];
+                        return NO;
+                    }
+                    memcpy((uint8_t *)descPool->_res.cpu_ptr + descPoolOff, localPool, poolBytes);
+                    finalPoolRes = descPool->_res;
+                    finalPoolOff = descPoolOff;
+                    if (bindlessSlot < 2u) {
+                        memcpy(_slots->lastBindlessSlice[bindlessSlot], localPool, poolBytes);
+                        _slots->lastBindlessSliceLen[bindlessSlot] = (uint16_t)poolBytes;
+                        _slots->lastBindlessPoolRes[bindlessSlot] = finalPoolRes;
+                        _slots->lastBindlessPoolOff[bindlessSlot] = finalPoolOff;
+                    }
+                }
+            } else {
+                finalPoolRes = descPool->_res;
+                if (bindlessSlot < 2u) {
+                    _slots->lastBindlessSliceLen[bindlessSlot] = 0u;
+                }
+            }
+
             const uint32_t finalRefCount = rs.heapIds.empty() ? rs.stackCount : (uint32_t)rs.heapIds.size();
             NmV2BindlessBundleSlot &bs = bnd.bindless[blCount];
             bs.slot = bindlessSlot;
             bs.ref_count = finalRefCount;
-            bs.pool_id = descPool->_res.token_id;
-            bs.pool_gen = descPool->_res.token_generation;
-            bs.pool_kind = descPool->_res.token_kind;
-            bs.pool_flags = descPool->_res.token_flags;
-            bs.pool_offset = descPoolOff;
+            bs.pool_id = finalPoolRes.token_id;
+            bs.pool_gen = finalPoolRes.token_generation;
+            bs.pool_kind = finalPoolRes.token_kind;
+            bs.pool_flags = finalPoolRes.token_flags;
+            bs.pool_offset = finalPoolOff;
             bs.pool_slice_bytes = (uint64_t)poolBytes;
             bs.ref_ids = finalRefCount ? (rs.heapIds.empty() ? rs.stackIds : rs.heapIds.data()) : nullptr;
             bs.ref_gens = finalRefCount ? (rs.heapIds.empty() ? rs.stackGens : rs.heapGens.data()) : nullptr;
@@ -48691,12 +48841,19 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     uint32_t vsMissingLinked = 0, fsMissingLinked = 0;
     NSArray *vsPreloaded = descriptor.vertexPreloadedLibraries;
     NSArray *fsPreloaded = descriptor.fragmentPreloadedLibraries;
-    NSArray<NMV2Function *> *vsResolvedLinked =
-        nm_v2_collect_linked_functions(descriptor.vertexLinkedFunctions, &linkedHashes, &vsMissingLinked,
-                                       nm_v2_effective_preloaded_libraries(vsPreloaded, vsFn));
-    NSArray<NMV2Function *> *fsResolvedLinked =
-        nm_v2_collect_linked_functions(descriptor.fragmentLinkedFunctions, &linkedHashes, &fsMissingLinked,
-                                       nm_v2_effective_preloaded_libraries(fsPreloaded, fsFn));
+    const BOOL skipLinkedCollect =
+        (renderArchiveHit &&
+         !descriptor.vertexLinkedFunctions && !descriptor.fragmentLinkedFunctions &&
+         (!vsPreloaded || vsPreloaded.count == 0u) && (!fsPreloaded || fsPreloaded.count == 0u) &&
+         !vsFn->_dependentLibraries && !fsFn->_dependentLibraries);
+    NSArray<NMV2Function *> *vsResolvedLinked = skipLinkedCollect
+        ? nil
+        : nm_v2_collect_linked_functions(descriptor.vertexLinkedFunctions, &linkedHashes, &vsMissingLinked,
+                                         nm_v2_effective_preloaded_libraries(vsPreloaded, vsFn));
+    NSArray<NMV2Function *> *fsResolvedLinked = skipLinkedCollect
+        ? nil
+        : nm_v2_collect_linked_functions(descriptor.fragmentLinkedFunctions, &linkedHashes, &fsMissingLinked,
+                                         nm_v2_effective_preloaded_libraries(fsPreloaded, fsFn));
     uint32_t missingLinked = vsMissingLinked + fsMissingLinked;
 
 #if NM_V2_HAS_AIR_COMPILER

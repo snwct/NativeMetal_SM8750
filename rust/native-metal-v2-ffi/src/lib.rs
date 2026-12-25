@@ -10135,6 +10135,93 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 Err(_) => NM_V2_ERR_PLAN,
             };
         }
+        // Fast-path for per-draw bindless + draw (common high-draw uniform/descriptor update):
+        // validate bindless slots and draw parameters upfront so no transactional undo log is needed
+        // (once set_graphics_bindless_at_iter succeeds, active_pass_id != 0 and draw_* is infallible).
+        const BL_DRAW_DIRECT_0: u32 = NM_V2_DRAW_BUNDLE_BINDLESS_0 | NM_V2_DRAW_BUNDLE_DRAW_DIRECT;
+        const BL_DRAW_INDEXED_0: u32 = NM_V2_DRAW_BUNDLE_BINDLESS_0 | NM_V2_DRAW_BUNDLE_DRAW_INDEXED;
+        const BL_DRAW_DIRECT_01: u32 =
+            NM_V2_DRAW_BUNDLE_BINDLESS_0 | NM_V2_DRAW_BUNDLE_BINDLESS_1 | NM_V2_DRAW_BUNDLE_DRAW_DIRECT;
+        const BL_DRAW_INDEXED_01: u32 =
+            NM_V2_DRAW_BUNDLE_BINDLESS_0 | NM_V2_DRAW_BUNDLE_BINDLESS_1 | NM_V2_DRAW_BUNDLE_DRAW_INDEXED;
+        if bnd.extra_ubo_count == 0
+            && matches!(f, BL_DRAW_DIRECT_0 | BL_DRAW_INDEXED_0 | BL_DRAW_DIRECT_01 | BL_DRAW_INDEXED_01)
+        {
+            let Some(pt) = map_prim_type(bnd.draw_prim_type) else {
+                return NM_V2_ERR_UNSUPPORTED;
+            };
+            let is_indexed = (f & NM_V2_DRAW_BUNDLE_DRAW_INDEXED) != 0;
+            let idx_type = if is_indexed {
+                if bnd.draw_idx_id == 0 {
+                    return NM_V2_ERR_INVALID_ARG;
+                }
+                let Some(it) = map_index_type(bnd.draw_index_type) else {
+                    return NM_V2_ERR_INVALID_ARG;
+                };
+                Some(it)
+            } else {
+                None
+            };
+            let (slot0, tok0, off0, sz0, refs0) = match parse_bindless_slot(&bnd.bindless[0]) {
+                Ok(v) => v,
+                Err(rc) => return rc,
+            };
+            let bl1_opt = if (f & NM_V2_DRAW_BUNDLE_BINDLESS_1) != 0 {
+                match parse_bindless_slot(&bnd.bindless[1]) {
+                    Ok(v) => Some(v),
+                    Err(rc) => return rc,
+                }
+            } else {
+                None
+            };
+            // Pre-validate bindless slice constraints before mutating `p` so 2-slot failure is atomic.
+            if slot0 >= 8 || sz0 == 0 || (off0 & 63) != 0 {
+                return NM_V2_ERR_PLAN;
+            }
+            if let Some((slot1, _, off1, sz1, _)) = bl1_opt {
+                if slot1 >= 8 || sz1 == 0 || (off1 & 63) != 0 {
+                    return NM_V2_ERR_PLAN;
+                }
+            }
+            let b = unsafe { &*batch };
+            let Ok(mut p) = b.plan.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            if p.set_graphics_bindless_at_iter(slot0, tok0, off0, sz0, refs0.iter()).is_err() {
+                return NM_V2_ERR_PLAN;
+            }
+            if let Some((slot1, tok1, off1, sz1, refs1)) = bl1_opt {
+                if p.set_graphics_bindless_at_iter(slot1, tok1, off1, sz1, refs1.iter()).is_err() {
+                    return NM_V2_ERR_PLAN;
+                }
+            }
+            let draw_res = if let Some(it) = idx_type {
+                p.draw_indexed_primitives_ex(
+                    pt,
+                    token_from_raw(bnd.draw_idx_id, bnd.draw_idx_gen, bnd.draw_idx_kind, bnd.draw_idx_flags),
+                    bnd.draw_idx_offset,
+                    it,
+                    bnd.draw_count,
+                    bnd.draw_instance_count,
+                    bnd.draw_vertex_offset,
+                    bnd.draw_base_instance,
+                    bnd.draw_prim_restart_flags,
+                    bnd.draw_prim_restart_index,
+                )
+            } else {
+                p.draw_primitives(
+                    pt,
+                    bnd.draw_vertex_start,
+                    bnd.draw_count,
+                    bnd.draw_instance_count,
+                    bnd.draw_base_instance,
+                )
+            };
+            return match draw_res {
+                Ok(()) => NM_V2_OK,
+                Err(_) => NM_V2_ERR_PLAN,
+            };
+        }
 
         // Pre-validate & unpack all optional sections BEFORE acquiring `b.plan` lock.
         let cached_pso_ref = if (f & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) != 0 && !bnd.cached_pso.is_null() {
@@ -11061,9 +11148,21 @@ fn batch_commit_impl(
         let disable_empty_batch_elide = *EMPTY_BATCH_ELIDE_DISABLED.get_or_init(|| {
             matches!(std::env::var("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE").as_deref(), Ok(v) if !v.is_empty() && v != "0")
         });
-        static BL_DEDUP_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let dedup_off = *BL_DEDUP_DISABLED.get_or_init(|| {
-            matches!(std::env::var("NM_DISABLE_BINDLESS_CONTENT_DEDUP").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+        // Commit-time `dedup_graphics_bindless_by_content` reads descriptor pool slices via CPU
+        // `memcmp` on Write-Combined (WC) GPU memory, causing multi-millisecond CPU stalls on
+        // high-draw frames (e.g. 3000 draws). Encode-time L1-cached dedup now runs in ObjC before
+        // writing WC memory, so commit-time WC dedup is opt-in via NM_ENABLE_COMMIT_BINDLESS_CONTENT_DEDUP=1.
+        static BL_DEDUP_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let dedup_off = !*BL_DEDUP_ENABLED.get_or_init(|| {
+            let force_off = matches!(
+                std::env::var("NM_DISABLE_BINDLESS_CONTENT_DEDUP").as_deref(),
+                Ok(v) if !v.is_empty() && v != "0"
+            );
+            let opt_in = matches!(
+                std::env::var("NM_ENABLE_COMMIT_BINDLESS_CONTENT_DEDUP").as_deref(),
+                Ok(v) if !v.is_empty() && v != "0"
+            );
+            opt_in && !force_off
         });
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let empty_pre_status = if !disable_empty_batch_elide

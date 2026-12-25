@@ -6401,10 +6401,14 @@ where
         waits: waits.len() as u16,
         signals: signals.len() as u16,
     };
-    let mut wire = [0u8; v3::GPU_MAX_INPUT];
+    let mut wire = core::mem::MaybeUninit::<[u8; v3::GPU_MAX_INPUT]>::uninit();
+    let wire_ptr = wire.as_mut_ptr() as *mut u8;
     let mut len = 0usize;
     let mut put = |bytes: &[u8]| {
-        wire[len..len + bytes.len()].copy_from_slice(bytes);
+        debug_assert!(len + bytes.len() <= v3::GPU_MAX_INPUT);
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), wire_ptr.add(len), bytes.len());
+        }
         len += bytes.len();
     };
     put(as_bytes(&hdr));
@@ -6420,8 +6424,9 @@ where
     for sg in signals {
         put(as_bytes(sg));
     }
+    let wire_slice = unsafe { core::slice::from_raw_parts(wire_ptr as *const u8, len) };
     let mut rep = v3::GpuSubmitted::default();
-    retry_submit_on_busy(|| call_fn(&wire[..len], as_bytes_mut(&mut rep)))?;
+    retry_submit_on_busy(|| call_fn(wire_slice, as_bytes_mut(&mut rep)))?;
     Ok(rep.value)
 }
 
