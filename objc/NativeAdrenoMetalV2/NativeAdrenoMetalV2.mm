@@ -154,6 +154,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include <vector>
 
 #include "NativeMetalV2FFI.h"
+#include "NativeMetalColorHelpers.h"
 #include "NativeMetalXR10.h"
 #include "NMV2BinaryArchiveCodec.h"
 #include "NMV2BinaryArchiveKey.h"
@@ -4053,6 +4054,10 @@ struct NMV2AirInFlightCompile {
     std::atomic<int> _dpuUbwcModeCached;
     std::atomic<uint64_t> _dpuUbwcModeVersion;
     id<MTLCommandQueue> _internalUploadQueue; // cached internal upload queue for tiled replaceRegion:
+    NMV2Lock _colorHelperLock;
+    id<MTLLibrary> _srgbResolveLib;
+    BOOL _srgbResolveLibFailed;
+    NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *_srgbResolvePsos;
     // Tier 2 Argument Buffer global bindless heaps:
     //   SP_BINDLESS_BASE[2] = 65,536 x 64B texture descriptors (4 MiB)
     //   SP_BINDLESS_BASE[3] =  4,096 x 64B sampler descriptors (256 KiB)
@@ -4187,6 +4192,9 @@ struct NMV2AirInFlightCompile {
 - (uint64_t)_purgeVolatileResourcesForce:(BOOL)force atNs:(uint64_t)nowNs;
 - (void)_scheduleDebouncedMallocRelief;
 - (id<MTLCommandQueue>)_internalUploadQueueForDevice:(id<MTLDevice>)device;
+- (id<MTLRenderPipelineState>)_linearSrgbResolvePsoForDevice:(id<MTLDevice>)device
+                                                 sampleCount:(uint32_t)samples
+                                                 pixelFormat:(MTLPixelFormat)fmt;
 - (NMV2IoSurfaceRoot *)_acquireExistingActiveIoSurfaceRootForPageBase:(uint64_t)pageAlignedBase
                                                         totalPinBytes:(uint64_t)totalPinBytes
                                                           iosurfaceId:(uint32_t)iosurfaceId
@@ -7039,6 +7047,61 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
         }
         return _internalUploadQueue;
     }
+}
+
+- (id<MTLRenderPipelineState>)_linearSrgbResolvePsoForDevice:(id<MTLDevice>)device
+                                                 sampleCount:(uint32_t)samples
+                                                 pixelFormat:(MTLPixelFormat)fmt {
+    if (!device || (samples != 2u && samples != 4u)) return nil;
+    NSNumber *key = @(((uint64_t)samples << 32u) | (uint64_t)fmt);
+    id<MTLLibrary> lib = nil;
+    BOOL libFailed = NO;
+    NMV2_LOCK_RAW(_colorHelperLock) {
+        if (_srgbResolvePsos) {
+            id<MTLRenderPipelineState> hit = _srgbResolvePsos[key];
+            if (hit) return hit;
+        }
+        lib = _srgbResolveLib;
+        libFailed = _srgbResolveLibFailed;
+    }
+    if (libFailed) return nil;
+    if (!lib) {
+        NSError *libErr = nil;
+        NSString *src = [NSString stringWithUTF8String:nm_v2_color::kLinearSrgbMsaaResolveMsl];
+        lib = [device newLibraryWithSource:src options:nil error:&libErr];
+        NMV2_LOCK_RAW(_colorHelperLock) {
+            if (!_srgbResolveLib && lib) {
+                _srgbResolveLib = lib;
+            } else if (_srgbResolveLib) {
+                lib = _srgbResolveLib;
+            } else {
+                _srgbResolveLibFailed = YES;
+            }
+        }
+        if (!lib) return nil;
+    }
+    id<MTLFunction> vs = [lib newFunctionWithName:@"nm_color_full_vs"];
+    id<MTLFunction> fs = [lib newFunctionWithName:(samples == 2u)
+                                                      ? @"nm_srgb_msaa_resolve_2x_fs"
+                                                      : @"nm_srgb_msaa_resolve_4x_fs"];
+    if (!vs || !fs) return nil;
+    MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+    rpd.vertexFunction = vs;
+    rpd.fragmentFunction = fs;
+    rpd.rasterSampleCount = 1;
+    rpd.colorAttachments[0].pixelFormat = fmt;
+    NSError *psoErr = nil;
+    id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:rpd error:&psoErr];
+    if (!pso) return nil;
+    NMV2_LOCK_RAW(_colorHelperLock) {
+        if (!_srgbResolvePsos) {
+            _srgbResolvePsos = [[NSMutableDictionary alloc] init];
+        }
+        id<MTLRenderPipelineState> existing = _srgbResolvePsos[key];
+        if (existing) return existing;
+        _srgbResolvePsos[key] = pso;
+    }
+    return pso;
 }
 
 - (void)_armMallocReliefTimerWithDelayNs:(uint64_t)delayNs {
@@ -13396,6 +13459,14 @@ struct NMV2SingleSampleResolveCopy {
     BOOL active;
 };
 
+struct NMV2LinearSrgbMsaaResolve {
+    __unsafe_unretained NMV2Texture *src;
+    __unsafe_unretained NMV2Texture *dst;
+    __unsafe_unretained id<MTLRenderPipelineState> pso;
+    uint32_t width;
+    uint32_t height;
+};
+
 @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
 @public
     NMV2CommandBuffer *_cmdBuf;
@@ -13410,6 +13481,8 @@ struct NMV2SingleSampleResolveCopy {
     __unsafe_unretained NMV2Texture *_stencilAttachment;
     NMV2SingleSampleResolveCopy _singleSampleResolveCopies[10];
     uint32_t _singleSampleResolveCount;
+    NMV2LinearSrgbMsaaResolve _linearSrgbResolves[8];
+    uint32_t _linearSrgbResolveCount;
     NMV2RenderSlotTable *_slots;
     BOOL _ownsSlots;
     uint32_t _viewportCount;
@@ -31674,6 +31747,8 @@ static BOOL nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
     const uint32_t resolveCopyLayers = renderArrayLen ? renderArrayLen : 1u;
     NMV2SingleSampleResolveCopy ssResolveCopies[10]{};
     uint32_t ssResolveCount = 0u;
+    NMV2LinearSrgbMsaaResolve linearSrgbResolves[8]{};
+    uint32_t linearSrgbResolveCount = 0u;
     BOOL depthDirectSwapped = NO;
 
     const NSUInteger rtW = desc.renderTargetWidth;
@@ -32017,14 +32092,40 @@ static BOOL nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
                         };
                     }
                 } else if (wantsResolve) {
-                    resolveColors[i].token_id = rtex->_res.token_id;
-                    resolveColors[i].token_generation = rtex->_res.token_generation;
-                    resolveColors[i].token_kind = rtex->_res.token_kind;
-                    resolveColors[i].token_flags = rtex->_res.token_flags;
-                    resolveColors[i].load_action = NM_LOAD_ACTION_DONT_CARE;
-                    resolveColors[i].store_action = NM_STORE_ACTION_STORE;
-                    resolveMask |= (1u << (uint32_t)i);
-                    resolveTextures[i] = rtex;
+                    id<MTLRenderPipelineState> linResolvePso = nil;
+                    if (nm_v2_color::isSrgbColorFormat(tex->_nmPixelFormat) &&
+                        nm_v2_color::linearSrgbMsaaResolveEnabled() &&
+                        (cSamples == 2u || cSamples == 4u) &&
+                        tex->_res.token_id != 0 &&
+                        resolveCopyLayers == 1u &&
+                        tex->_desc && tex->_desc.textureType == MTLTextureType2DMultisample &&
+                        rtex->_desc && rtex->_desc.textureType == MTLTextureType2D &&
+                        linearSrgbResolveCount < 8u &&
+                        _deviceState && _device) {
+                        linResolvePso = [_deviceState _linearSrgbResolvePsoForDevice:_device
+                                                                         sampleCount:cSamples
+                                                                         pixelFormat:rtex->_desc.pixelFormat];
+                    }
+                    if (linResolvePso) {
+                        // Adreno hardware BLIT_EVENT_STORE / TPL1 A2D average MSAA samples in
+                        // encoded sRGB space (61 LSB darker on midtones). Store MSAA samples and
+                        // run a 1-draw linear-space resolve pass at endEncoding instead.
+                        cStore = NM_STORE_ACTION_STORE;
+                        [_retainedObjects addObject:linResolvePso];
+                        linearSrgbResolves[linearSrgbResolveCount++] = NMV2LinearSrgbMsaaResolve{
+                            tex, rtex, linResolvePso,
+                            (uint32_t)tex->_desc.width, (uint32_t)tex->_desc.height
+                        };
+                    } else {
+                        resolveColors[i].token_id = rtex->_res.token_id;
+                        resolveColors[i].token_generation = rtex->_res.token_generation;
+                        resolveColors[i].token_kind = rtex->_res.token_kind;
+                        resolveColors[i].token_flags = rtex->_res.token_flags;
+                        resolveColors[i].load_action = NM_LOAD_ACTION_DONT_CARE;
+                        resolveColors[i].store_action = NM_STORE_ACTION_STORE;
+                        resolveMask |= (1u << (uint32_t)i);
+                        resolveTextures[i] = rtex;
+                    }
                 }
             }
         }
@@ -32841,6 +32942,10 @@ static BOOL nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
     enc->_singleSampleResolveCount = ssResolveCount;
     for (uint32_t ri = 0u; ri < ssResolveCount; ++ri) {
         enc->_singleSampleResolveCopies[ri] = ssResolveCopies[ri];
+    }
+    enc->_linearSrgbResolveCount = linearSrgbResolveCount;
+    for (uint32_t ri = 0u; ri < linearSrgbResolveCount; ++ri) {
+        enc->_linearSrgbResolves[ri] = linearSrgbResolves[ri];
     }
     enc->_renderWidth = derivedWidth;
     enc->_renderHeight = derivedHeight;
@@ -41189,6 +41294,26 @@ regularIndexed:
         _a830PendingRedrawRoot0 = nil;
         _cmdBuf->_inRenderPass = NO;
         [_cmdBuf _endActiveRenderEncoder];
+    }
+    const uint32_t pendingLinearSrgbCount = _linearSrgbResolveCount;
+    _linearSrgbResolveCount = 0u;
+    if (pendingLinearSrgbCount > 0u && _cmdBuf && _cmdBuf->_batch && !_cmdBuf->_error) {
+        for (uint32_t i = 0u; i < pendingLinearSrgbCount && i < 8u; ++i) {
+            const NMV2LinearSrgbMsaaResolve &r = _linearSrgbResolves[i];
+            if (!r.src || !r.dst || !r.pso || r.width == 0u || r.height == 0u) continue;
+            MTLRenderPassDescriptor *rrp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rrp.colorAttachments[0].texture = r.dst;
+            rrp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            rrp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> re = [_cmdBuf renderCommandEncoderWithDescriptor:rrp];
+            if (!re) break;
+            [re setRenderPipelineState:r.pso];
+            [re setViewport:MTLViewport{0.0, 0.0, (double)r.width, (double)r.height, 0.0, 1.0}];
+            [re setScissorRect:MTLScissorRect{0, 0, (NSUInteger)r.width, (NSUInteger)r.height}];
+            [re setFragmentTexture:r.src atIndex:0];
+            [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [re endEncoding];
+        }
     }
     const uint32_t pendingCopyCount = _singleSampleResolveCount;
     _singleSampleResolveCount = 0u;
