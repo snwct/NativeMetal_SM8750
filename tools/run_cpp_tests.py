@@ -1032,6 +1032,25 @@ def run_bitcode_bounds_tests(repo_root: Path) -> None:
         subprocess.run(cmd, check=True)
         subprocess.run([str(bin_path)], check=True)
 
+        key_bin = Path(td) / "test_air_cache_key"
+        key_cmd = [
+            "g++",
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            f"-I{air_dir / 'include'}",
+            str(air_dir / "src/mtlb_parser.cpp"),
+            str(air_dir / "src/air_cache.cpp"),
+            str(air_dir / "tests/test_air_cache_key.cpp"),
+            "-o",
+            str(key_bin),
+        ]
+        subprocess.run(key_cmd, check=True)
+        subprocess.run([str(key_bin)], check=True)
+
 
 def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]

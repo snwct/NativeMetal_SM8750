@@ -16,6 +16,7 @@
 #include <string>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <sys/mman.h>
 #ifdef __APPLE__
 #include <sys/param.h>
@@ -100,11 +101,318 @@ void mtlb_entry_fast_hash(const nm::air::MtlbFunctionEntry &fe, uint8_t out_hash
     }
 }
 
+// Bounded, exact-content-verified MTLB parse & per-function digest cache.
+// Eliminates redundant full-MTLB parses, sibling SHA-256 rehashing, and std::map heap churn
+// when nm_air_cache_compute_key() is queried across multiple entry points of the same metallib
+// (e.g. BinaryArchive load / hot shader cache across VS, FS, BinningVS, and Compute stages).
+// Every cache hit is verified bit-for-bit via memcmp over the full metallib buffer (outside the
+// cache mutex), guaranteeing zero stale-pointer aliasing and zero hash-collision risk.
+struct CachedMtlbIndex {
+    struct FnEntry {
+        std::string name;
+        std::string stripped_name;
+        size_t bitcode_off = 0;
+        size_t bitcode_size = 0;
+        size_t wrapper_off = 0;
+        size_t wrapper_size = 0;
+        uint8_t hdr_sha256[32]{};
+        bool has_bitcode = false;
+        bool has_hdr_hash = false;
+        // Lazily populated under parent->hash_mu:
+        bool bitcode_sha_ready = false;
+        uint8_t bitcode_sha[32]{};
+        bool fast_hash_ready = false;
+        uint8_t fast_hash[32]{};
+        uint8_t wrapper_sha_state = 0u; // 0 = unchecked, 1 = verified ok, 2 = mismatch
+    };
+
+    std::vector<uint8_t> raw_bytes;
+    uint64_t quick_sig = 0;
+    std::vector<FnEntry> functions;
+    std::vector<uint32_t> name_order;          // sorted by (name, orig_idx)
+    std::vector<uint32_t> valid_sibling_order; // has_bitcode && bitcode_size > 0, sorted by (stripped_name, orig_idx)
+    mutable std::mutex hash_mu;
+
+    int32_t find_function_index(std::string_view target) const {
+        auto it = std::lower_bound(name_order.begin(), name_order.end(), target,
+                                   [this](uint32_t idx, std::string_view key) {
+                                       return functions[idx].name < key;
+                                   });
+        if (it != name_order.end() && functions[*it].name == target) {
+            return static_cast<int32_t>(*it);
+        }
+        return -1;
+    }
+
+    bool verify_wrapper_sha(uint32_t idx) const {
+        const FnEntry &fe = functions[idx];
+        if (fe.wrapper_size == 0) return true;
+        {
+            std::lock_guard<std::mutex> lk(hash_mu);
+            if (fe.wrapper_sha_state != 0u) return fe.wrapper_sha_state == 1u;
+        }
+        uint8_t digest[32]{};
+        nm::air::sha256_bytes(raw_bytes.data() + fe.wrapper_off, fe.wrapper_size, digest);
+        const bool ok = (std::memcmp(digest, fe.hdr_sha256, 32u) == 0);
+        std::lock_guard<std::mutex> lk(hash_mu);
+        const_cast<FnEntry &>(fe).wrapper_sha_state = ok ? 1u : 2u;
+        return ok;
+    }
+
+    void get_bitcode_sha(uint32_t idx, uint8_t out[32]) const {
+        const FnEntry &fe = functions[idx];
+        {
+            std::lock_guard<std::mutex> lk(hash_mu);
+            if (fe.bitcode_sha_ready) {
+                std::memcpy(out, fe.bitcode_sha, 32u);
+                return;
+            }
+        }
+        uint8_t digest[32]{};
+        nm::air::sha256_bytes(raw_bytes.data() + fe.bitcode_off, fe.bitcode_size, digest);
+        {
+            std::lock_guard<std::mutex> lk(hash_mu);
+            auto &mfe = const_cast<FnEntry &>(fe);
+            std::memcpy(mfe.bitcode_sha, digest, 32u);
+            mfe.bitcode_sha_ready = true;
+            if (!mfe.fast_hash_ready && !mfe.has_hdr_hash) {
+                std::memcpy(mfe.fast_hash, digest, 32u);
+                mfe.fast_hash_ready = true;
+            }
+        }
+        std::memcpy(out, digest, 32u);
+    }
+
+    void get_fast_hash(uint32_t idx, uint8_t out[32]) const {
+        const FnEntry &fe = functions[idx];
+        if (fe.has_hdr_hash) {
+            std::memcpy(out, fe.hdr_sha256, 32u);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(hash_mu);
+            if (fe.fast_hash_ready) {
+                std::memcpy(out, fe.fast_hash, 32u);
+                return;
+            }
+        }
+        get_bitcode_sha(idx, out);
+    }
+};
+
+uint64_t mtlb_quick_sig(const uint8_t *data, size_t size) {
+    uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(size);
+    auto mix = [&](const uint8_t *p, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+    };
+    if (size <= 48u) {
+        mix(data, size);
+    } else {
+        mix(data, 16u);
+        mix(data + (size / 2u) - 8u, 16u);
+        mix(data + size - 16u, 16u);
+    }
+    return h;
+}
+
+std::shared_ptr<const CachedMtlbIndex> get_or_parse_mtlb_index(const uint8_t *bytes, size_t size) {
+    static constexpr size_t kMaxSingleCachedBytes = 4u * 1024u * 1024u;
+    static constexpr size_t kMaxTotalCachedBytes = 8u * 1024u * 1024u;
+    static constexpr size_t kMaxCachedEntries = 8u;
+
+    if (!bytes || size < 8u || size > kMaxSingleCachedBytes) {
+        return nullptr;
+    }
+
+    struct Slot {
+        uint64_t lru_tick = 0;
+        std::shared_ptr<const CachedMtlbIndex> idx;
+    };
+    static std::mutex g_mu;
+    static std::vector<Slot> g_slots;
+    static uint64_t g_tick = 1;
+
+    const uint64_t sig = mtlb_quick_sig(bytes, size);
+    std::shared_ptr<const CachedMtlbIndex> cands[kMaxCachedEntries];
+    size_t cand_count = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (const auto &s : g_slots) {
+            if (s.idx && s.idx->raw_bytes.size() == size && s.idx->quick_sig == sig &&
+                cand_count < kMaxCachedEntries) {
+                cands[cand_count++] = s.idx;
+            }
+        }
+    }
+    for (size_t ci = 0; ci < cand_count; ++ci) {
+        const auto &c = cands[ci];
+        if (std::memcmp(c->raw_bytes.data(), bytes, size) == 0) {
+            std::lock_guard<std::mutex> lk(g_mu);
+            const uint64_t t = ++g_tick;
+            for (auto &s : g_slots) {
+                if (s.idx.get() == c.get()) {
+                    s.lru_tick = t;
+                    break;
+                }
+            }
+            return c;
+        }
+    }
+
+    nm::air::MtlbArchive arc;
+    std::string err;
+    if (!nm::air::parse_mtlb(bytes, size, false, arc, err)) {
+        return nullptr;
+    }
+
+    auto idx = std::make_shared<CachedMtlbIndex>();
+    idx->raw_bytes.assign(bytes, bytes + size);
+    idx->quick_sig = sig;
+    idx->functions.reserve(arc.functions.size());
+    idx->name_order.reserve(arc.functions.size());
+    idx->valid_sibling_order.reserve(arc.functions.size());
+
+    for (uint32_t i = 0; i < static_cast<uint32_t>(arc.functions.size()); ++i) {
+        const auto &src = arc.functions[i];
+        CachedMtlbIndex::FnEntry fe;
+        fe.name = src.name;
+        fe.stripped_name = strip_vis_suffix(src.name);
+        fe.has_bitcode = src.has_bitcode && src.bitcode_ptr && src.bitcode_size > 0;
+        if (fe.has_bitcode) {
+            fe.bitcode_off = static_cast<size_t>(src.bitcode_ptr - bytes);
+            fe.bitcode_size = src.bitcode_size;
+        }
+        if (src.wrapper_ptr && src.wrapper_size > 0) {
+            fe.wrapper_off = static_cast<size_t>(src.wrapper_ptr - bytes);
+            fe.wrapper_size = src.wrapper_size;
+        }
+        std::memcpy(fe.hdr_sha256, src.sha256, 32u);
+        for (size_t k = 0; k < 32u; ++k) {
+            if (src.sha256[k] != 0u) {
+                fe.has_hdr_hash = true;
+                std::memcpy(fe.fast_hash, src.sha256, 32u);
+                fe.fast_hash_ready = true;
+                break;
+            }
+        }
+        idx->functions.push_back(std::move(fe));
+        idx->name_order.push_back(i);
+        if (idx->functions.back().has_bitcode) {
+            idx->valid_sibling_order.push_back(i);
+        }
+    }
+
+    std::sort(idx->name_order.begin(), idx->name_order.end(),
+              [&idx](uint32_t a, uint32_t b) {
+                  if (idx->functions[a].name != idx->functions[b].name) {
+                      return idx->functions[a].name < idx->functions[b].name;
+                  }
+                  return a < b;
+              });
+    std::sort(idx->valid_sibling_order.begin(), idx->valid_sibling_order.end(),
+              [&idx](uint32_t a, uint32_t b) {
+                  if (idx->functions[a].stripped_name != idx->functions[b].stripped_name) {
+                      return idx->functions[a].stripped_name < idx->functions[b].stripped_name;
+                  }
+                  return a < b;
+              });
+
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        // Avoid duplicate insertion if another thread raced on the exact same metallib.
+        for (auto &s : g_slots) {
+            if (s.idx && s.idx->raw_bytes.size() == size && s.idx->quick_sig == sig &&
+                std::memcmp(s.idx->raw_bytes.data(), idx->raw_bytes.data(), size) == 0) {
+                s.lru_tick = ++g_tick;
+                return s.idx;
+            }
+        }
+        auto total_bytes = [&]() {
+            size_t tot = 0;
+            for (const auto &s : g_slots) {
+                if (s.idx) tot += s.idx->raw_bytes.size();
+            }
+            return tot;
+        };
+        while (!g_slots.empty() &&
+               (g_slots.size() >= kMaxCachedEntries || total_bytes() + size > kMaxTotalCachedBytes)) {
+            auto oldest = std::min_element(g_slots.begin(), g_slots.end(),
+                                           [](const Slot &a, const Slot &b) { return a.lru_tick < b.lru_tick; });
+            g_slots.erase(oldest);
+        }
+        g_slots.push_back(Slot{++g_tick, idx});
+    }
+    return idx;
+}
+
+template <typename ExcludePred>
+void append_cached_siblings(std::vector<uint8_t> &buf,
+                            const CachedMtlbIndex &idx,
+                            uint32_t primary_idx,
+                            ExcludePred &&is_excluded) {
+    const size_t count_off = buf.size();
+    put_u32(buf, 0u);
+    uint32_t written = 0u;
+    const auto &order = idx.valid_sibling_order;
+    const size_t n = order.size();
+    uint32_t pending = UINT32_MAX;
+    auto flush_pending = [&]() {
+        if (pending == UINT32_MAX) return;
+        uint8_t sh[32]{};
+        idx.get_fast_hash(pending, sh);
+        put_lstr(buf, idx.functions[pending].stripped_name);
+        put_bytes(buf, sh, 32u);
+        ++written;
+        pending = UINT32_MAX;
+    };
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t fi = order[i];
+        if (fi == primary_idx) continue;
+        const std::string &sym = idx.functions[fi].stripped_name;
+        if (is_excluded(sym)) continue;
+        if (pending != UINT32_MAX && idx.functions[pending].stripped_name != sym) {
+            flush_pending();
+        }
+        // Last-wins parity with sibling_map[sym] = sh (order is sorted by (stripped_name, orig_idx)).
+        pending = fi;
+    }
+    flush_pending();
+    buf[count_off + 0] = static_cast<uint8_t>(written & 0xFFu);
+    buf[count_off + 1] = static_cast<uint8_t>((written >> 8u) & 0xFFu);
+    buf[count_off + 2] = static_cast<uint8_t>((written >> 16u) & 0xFFu);
+    buf[count_off + 3] = static_cast<uint8_t>((written >> 24u) & 0xFFu);
+}
+
 void hash_linked_func(const NmAirLinkedFunction &lf, uint8_t out_hash[32], std::string &out_entry) {
     std::memset(out_hash, 0, 32);
     std::string sym = lf.symbol_name ? lf.symbol_name : "";
     out_entry = strip_vis_suffix((lf.entry_name && lf.entry_name[0]) ? std::string(lf.entry_name) : sym);
     if (lf.metallib_bytes && lf.metallib_size > 0) {
+        if (auto cached = get_or_parse_mtlb_index(lf.metallib_bytes, lf.metallib_size)) {
+            int32_t fi = out_entry.empty() ? -1 : cached->find_function_index(out_entry);
+            if (fi < 0 && cached->functions.size() == 1u) {
+                fi = 0;
+                out_entry = cached->functions[0].name;
+            }
+            if (fi >= 0 && cached->functions[static_cast<size_t>(fi)].has_bitcode) {
+                const uint32_t p_idx = static_cast<uint32_t>(fi);
+                if (cached->functions.size() <= 1u) {
+                    cached->get_bitcode_sha(p_idx, out_hash);
+                    return;
+                }
+                uint8_t primary_hash[32]{};
+                cached->get_bitcode_sha(p_idx, primary_hash);
+                std::vector<uint8_t> hbuf;
+                hbuf.reserve(64u + cached->valid_sibling_order.size() * 48u);
+                put_bytes(hbuf, primary_hash, 32u);
+                append_cached_siblings(hbuf, *cached, p_idx, [](const std::string &) { return false; });
+                nm::air::sha256_bytes(hbuf.data(), hbuf.size(), out_hash);
+                return;
+            }
+        }
         nm::air::MtlbArchive arc;
         std::string err;
         if (nm::air::parse_mtlb(lf.metallib_bytes, lf.metallib_size, false, arc, err)) {
@@ -447,32 +755,56 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     std::string target_fn = req->function_name ? req->function_name : "";
     uint8_t payload_hash[32]{};
     bool is_standalone_stitch = false;
+    std::shared_ptr<const CachedMtlbIndex> cached_arc;
+    int32_t cached_primary_idx = -1;
     nm::air::MtlbArchive primary_arc;
     const nm::air::MtlbFunctionEntry *primary_fe = nullptr;
     if (req->metallib_bytes && req->metallib_size > 0) {
-        std::string err;
-        if (!nm::air::parse_mtlb(req->metallib_bytes, req->metallib_size, false, primary_arc, err)) {
-            return NM_AIR_ERR_INVALID_MTLB;
-        }
-        const nm::air::MtlbFunctionEntry *fe = nullptr;
-        if (!target_fn.empty()) fe = primary_arc.find_function(target_fn);
-        else if (primary_arc.functions.size() == 1) {
-            fe = &primary_arc.functions[0];
-            target_fn = fe->name;
-        }
-        if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
-        if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
-            return NM_AIR_ERR_INVALID_BITCODE;
-        }
-        if ((req->flags & NM_AIR_FLAG_VERIFY_MTLB_SHA) != 0 && fe->wrapper_ptr && fe->wrapper_size > 0) {
-            uint8_t digest[32]{};
-            nm::air::sha256_bytes(fe->wrapper_ptr, fe->wrapper_size, digest);
-            if (std::memcmp(digest, fe->sha256, 32) != 0) {
+        cached_arc = get_or_parse_mtlb_index(req->metallib_bytes, req->metallib_size);
+        if (cached_arc) {
+            int32_t fi = -1;
+            if (!target_fn.empty()) {
+                fi = cached_arc->find_function_index(target_fn);
+            } else if (cached_arc->functions.size() == 1u) {
+                fi = 0;
+                target_fn = cached_arc->functions[0].name;
+            }
+            if (fi < 0) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+            const auto &fe = cached_arc->functions[static_cast<size_t>(fi)];
+            if (!fe.has_bitcode || fe.bitcode_size == 0) {
+                return NM_AIR_ERR_INVALID_BITCODE;
+            }
+            if ((req->flags & NM_AIR_FLAG_VERIFY_MTLB_SHA) != 0 &&
+                !cached_arc->verify_wrapper_sha(static_cast<uint32_t>(fi))) {
                 return NM_AIR_ERR_INVALID_MTLB;
             }
+            cached_primary_idx = fi;
+            cached_arc->get_bitcode_sha(static_cast<uint32_t>(fi), payload_hash);
+        } else {
+            std::string err;
+            if (!nm::air::parse_mtlb(req->metallib_bytes, req->metallib_size, false, primary_arc, err)) {
+                return NM_AIR_ERR_INVALID_MTLB;
+            }
+            const nm::air::MtlbFunctionEntry *fe = nullptr;
+            if (!target_fn.empty()) fe = primary_arc.find_function(target_fn);
+            else if (primary_arc.functions.size() == 1) {
+                fe = &primary_arc.functions[0];
+                target_fn = fe->name;
+            }
+            if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+            if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
+                return NM_AIR_ERR_INVALID_BITCODE;
+            }
+            if ((req->flags & NM_AIR_FLAG_VERIFY_MTLB_SHA) != 0 && fe->wrapper_ptr && fe->wrapper_size > 0) {
+                uint8_t digest[32]{};
+                nm::air::sha256_bytes(fe->wrapper_ptr, fe->wrapper_size, digest);
+                if (std::memcmp(digest, fe->sha256, 32) != 0) {
+                    return NM_AIR_ERR_INVALID_MTLB;
+                }
+            }
+            primary_fe = fe;
+            nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, payload_hash);
         }
-        primary_fe = fe;
-        nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, payload_hash);
     } else if (req->bitcode_bytes && req->bitcode_size > 0) {
         nm::air::sha256_bytes(req->bitcode_bytes, req->bitcode_size, payload_hash);
     } else if (req->stitched_functions && req->stitched_function_count > 0) {
@@ -500,8 +832,13 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
         return NM_AIR_ERR_INVALID_ARGUMENT;
     }
 
-    std::vector<uint8_t> buf;
-    buf.reserve(512);
+    thread_local std::vector<uint8_t> tls_buf;
+    if (tls_buf.capacity() > 65536u) {
+        std::vector<uint8_t>().swap(tls_buf);
+    }
+    std::vector<uint8_t> &buf = tls_buf;
+    buf.clear();
+    if (buf.capacity() < 2048u) buf.reserve(2048u);
     static constexpr char kDomain[] = "NMAIRCACHE-V1";
     put_bytes(buf, kDomain, sizeof(kDomain));
     put_u32(buf, NM_AIR_CACHE_FORMAT_VERSION);
@@ -684,23 +1021,31 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     // The other functions of the caller's MTLB (excluding itself and any symbol explicitly provided by
     // req->linked_functions / req->stitched_functions) can be resolved as [[visible]] functions by
     // nm_air_compile, so they are part of the key, sorted by name.
-    std::map<std::string, std::array<uint8_t, 32>> sibling_map;
-    if (primary_fe && primary_arc.functions.size() > 1u) {
-        for (const auto &sfe : primary_arc.functions) {
-            if (&sfe == primary_fe || !sfe.has_bitcode || !sfe.bitcode_ptr || sfe.bitcode_size == 0) {
-                continue;
+    if (cached_arc && cached_primary_idx >= 0 && cached_arc->functions.size() > 1u) {
+        append_cached_siblings(buf, *cached_arc, static_cast<uint32_t>(cached_primary_idx),
+                               [&](const std::string &sym) {
+                                   return (!lf_map.empty() && lf_map.count(sym) != 0u) ||
+                                          (!sg_map.empty() && sg_map.count(sym) != 0u);
+                               });
+    } else {
+        std::map<std::string, std::array<uint8_t, 32>> sibling_map;
+        if (primary_fe && primary_arc.functions.size() > 1u) {
+            for (const auto &sfe : primary_arc.functions) {
+                if (&sfe == primary_fe || !sfe.has_bitcode || !sfe.bitcode_ptr || sfe.bitcode_size == 0) {
+                    continue;
+                }
+                const std::string sym = strip_vis_suffix(sfe.name);
+                if (lf_map.count(sym) || sg_map.count(sym)) continue;
+                std::array<uint8_t, 32> sh{};
+                mtlb_entry_fast_hash(sfe, sh.data());
+                sibling_map[sym] = sh;
             }
-            const std::string sym = strip_vis_suffix(sfe.name);
-            if (lf_map.count(sym) || sg_map.count(sym)) continue;
-            std::array<uint8_t, 32> sh{};
-            mtlb_entry_fast_hash(sfe, sh.data());
-            sibling_map[sym] = sh;
         }
-    }
-    put_u32(buf, static_cast<uint32_t>(sibling_map.size()));
-    for (const auto &[sym, sh] : sibling_map) {
-        put_lstr(buf, sym);
-        put_bytes(buf, sh.data(), 32u);
+        put_u32(buf, static_cast<uint32_t>(sibling_map.size()));
+        for (const auto &[sym, sh] : sibling_map) {
+            put_lstr(buf, sym);
+            put_bytes(buf, sh.data(), 32u);
+        }
     }
 
     nm::air::sha256_bytes(buf.data(), buf.size(), out_key->bytes);
