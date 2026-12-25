@@ -1305,6 +1305,14 @@ static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
     }
     return nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_SHARED_RT_UBWC_DEFAULT);
 }
+
+static inline BOOL nm_v2_private_bo_noncoherent_enabled(void) {
+    static const BOOL sPrivNonCoh = []() {
+        const char *e = getenv("NM_PRIVATE_BO_NONCOHERENT");
+        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+    }();
+    return sPrivNonCoh;
+}
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
 static inline BOOL nm_v2_tier2_argbuf_enabled(id<MTLDevice> airDev) {
     const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
@@ -42646,10 +42654,7 @@ static inline Class nm_v2_device_superclass(void) {
     // nm04a Pillar 3 + v76: Bounded 1B..4 MiB standalone owned buffer BO pool (16 KiB XNU-page
     // bucket for <=16 KiB, 64 KiB buckets for 16 KiB..4 MiB, 0-trap reuse gate, strict zero-init
     // + mark_cpu_written on reuse). Eliminates <=64 KiB kernel BO_ALLOC lock stalls with zero aliasing.
-    static const BOOL sPrivNonCoh = []() {
-        const char *e = getenv("NM_PRIVATE_BO_NONCOHERENT");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
+    const BOOL sPrivNonCoh = nm_v2_private_bo_noncoherent_enabled();
     const BOOL isPrivateOnlyBuf =
         (!pointer && ((options & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate));
     if ((uint64_t)length <= nm_v2_owned_pool_max_single_bytes() &&
@@ -42722,7 +42727,10 @@ static inline Class nm_v2_device_superclass(void) {
     }
 
     NmV2ResourceInfo info{};
-    const uint32_t bufGpuMask = (isPrivateOnlyBuf && sPrivNonCoh) ? 0x13u : 3u;
+    // Private-only buffers never expose CPU contents (`-[NMV2Buffer contents]` returns nil);
+    // pass bit 0x20 (`NO_CPU_MAP`) so v3 (`0x4133`) omits `GpuBoCached` and CPU VA mapping.
+    const uint32_t bufGpuMask =
+        ((isPrivateOnlyBuf && sPrivNonCoh) ? 0x13u : 3u) | (isPrivateOnlyBuf ? 0x20u : 0u);
     int32_t allocRc = nm_v2_resource_alloc_ex(st->_dev, NM_RES_BUFFER, (uint64_t)length, 4096, NM_FMT_NONE,
                                               NM_LAYOUT_LINEAR, (uint32_t)length, 1, (uint32_t)length,
                                               0, bufGpuMask, nullptr, &info);
@@ -43140,12 +43148,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             return nil;
         }
         NmV2ResourceInfo info{};
-        static const BOOL sPrivNonCohTex3d = []() {
-            const char *e = getenv("NM_PRIVATE_BO_NONCOHERENT");
-            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-        }();
+        const BOOL sPrivNonCohTex3d = nm_v2_private_bo_noncoherent_enabled();
         const BOOL isPriv3d = (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless);
-        const uint32_t tex3dGpuMask = (isPriv3d && sPrivNonCohTex3d) ? 0x13u : 3u;
+        const uint32_t tex3dGpuMask =
+            ((isPriv3d && sPrivNonCohTex3d) ? 0x13u : 3u) | (isPriv3d ? 0x20u : 0u);
         const int32_t arc = nm_v2_resource_alloc_ex(
             st->_dev, NM_RES_TEXTURE_2D, mipLayout.total_bo_bytes, 4096, fmt,
             chosen3dLayout, (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
@@ -43191,10 +43197,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_SR_TILED");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
     }();
-    static const BOOL sPrivNonCohTex = []() {
-        const char *e = getenv("NM_PRIVATE_BO_NONCOHERENT");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
+    const BOOL sPrivNonCohTex = nm_v2_private_bo_noncoherent_enabled();
     const BOOL isPrivOrMem =
         (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless);
     const uint32_t texGpuMaskBase = (isPrivOrMem && sPrivNonCohTex) ? 0x13u : 3u;
@@ -43914,10 +43917,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             [st _returnSmallBufferSliceToSlab:slab offset:sliceOff size:allocBytes];
         }
     }
-    static const BOOL sPrivNonCohLinTex = []() {
-        const char *e = getenv("NM_PRIVATE_BO_NONCOHERENT");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
+    const BOOL sPrivNonCohLinTex = nm_v2_private_bo_noncoherent_enabled();
     const BOOL isPrivLinTex =
         (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless);
     const BOOL linPrivRt = isPrivLinTex && ((desc.usage & MTLTextureUsageRenderTarget) != 0);
@@ -45606,10 +45606,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         nm_v2_diag_logf("PRE-HEAP size=%llu MiB", (unsigned long long)(alignedSize >> 20));
     }
     NmV2ResourceInfo info{};
-    static const BOOL sPrivNonCohHeap = []() {
-        const char *e = getenv("NM_PRIVATE_BO_NONCOHERENT");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
+    const BOOL sPrivNonCohHeap = nm_v2_private_bo_noncoherent_enabled();
     const uint32_t heapGpuMask =
         (descriptor.storageMode == MTLStorageModePrivate && sPrivNonCohHeap) ? 0x13u : 3u;
     int32_t heapRc = nm_v2_resource_alloc_ex(st->_dev, NM_RES_HEAP, alignedSize, 4096, NM_FMT_NONE,

@@ -81,6 +81,28 @@ constexpr CpProtectRange kA830ProtectTable[] = {
 static_assert(sizeof(kA830ProtectTable) / sizeof(kA830ProtectTable[0]) == 48u,
               "A830 CP_PROTECT_GLOBAL count");
 
+// Shared validator for explicit UBWC 5.0 plane descriptors used by texture-copy and B2T/T2B blits.
+NmEmitStatus validate_a830_explicit_ubwc5_plane(uint16_t fmt,
+                                                uint64_t pixel_va,
+                                                uint64_t flag_va,
+                                                uint32_t flag_pitch,
+                                                uint32_t flag_layer_size,
+                                                uint32_t stride_bytes) {
+    uint32_t bw = 0u, bh = 0u, ucpp = 0u, pa_rel = 0u, h_al = 0u;
+    const NmEmitStatus st = nm_a830_ubwc5_format_info(fmt, 1u, &bw, &bh, &ucpp, &pa_rel, &h_al);
+    if (st != NM_EMIT_OK) return st;
+    const uint32_t pa_bytes = 1u << (pa_rel + 6u);
+    if (pixel_va == 0ULL || (pixel_va & 0xFFFULL) != 0ULL ||
+        flag_va == 0ULL || (flag_va & 0xFFFULL) != 0ULL ||
+        flag_pitch == 0u || (flag_pitch & 63u) != 0u ||
+        ((flag_pitch >> 6u) & 0xFFFFFF80u) != 0u ||
+        flag_layer_size == 0u || (flag_layer_size & 4095u) != 0u ||
+        (stride_bytes % pa_bytes) != 0u) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    return NM_EMIT_OK;
+}
+
 uint16_t a830_bc_raw_copy_alias(uint16_t fmt, uint32_t &bw_out, uint32_t &bh_out) {
     bw_out = 1u;
     bh_out = 1u;
@@ -4493,18 +4515,10 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 uint32_t dst_flag_pitch_reg = 0u;
                 if (src_is_ubwc) {
                     if (ex_cu.src_flag_va != 0ULL) {
-                        uint32_t bw = 0u, bh = 0u, ucpp = 0u, pa_rel = 0u, h_al = 0u;
-                        st = nm_a830_ubwc5_format_info(src_fmt, 1u, &bw, &bh, &ucpp, &pa_rel, &h_al);
+                        st = validate_a830_explicit_ubwc5_plane(
+                            src_fmt, ex_cu.src_pixel_va, ex_cu.src_flag_va,
+                            ex_cu.src_flag_pitch, ex_cu.src_flag_layer_size, src_stride);
                         if (st != NM_EMIT_OK) return st;
-                        const uint32_t pa_bytes = 1u << (pa_rel + 6u);
-                        if (ex_cu.src_pixel_va == 0ULL || (ex_cu.src_pixel_va & 0xFFFULL) != 0ULL ||
-                            (ex_cu.src_flag_va & 0xFFFULL) != 0ULL ||
-                            ex_cu.src_flag_pitch == 0u || (ex_cu.src_flag_pitch & 63u) != 0u ||
-                            ((ex_cu.src_flag_pitch >> 6u) & 0xFFFFFF80u) != 0u ||
-                            ex_cu.src_flag_layer_size == 0u || (ex_cu.src_flag_layer_size & 4095u) != 0u ||
-                            (src_stride % pa_bytes) != 0u) {
-                            return NM_EMIT_ERR_INVALID_ALIGNMENT;
-                        }
                         src_pixel_va = ex_cu.src_pixel_va;
                         src_flag_va = ex_cu.src_flag_va;
                         src_tpl_flag_pitch_reg = static_cast<uint32_t>(
@@ -4529,18 +4543,10 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 }
                 if (dst_is_ubwc) {
                     if (ex_cu.dst_flag_va != 0ULL) {
-                        uint32_t bw = 0u, bh = 0u, ucpp = 0u, pa_rel = 0u, h_al = 0u;
-                        st = nm_a830_ubwc5_format_info(dst_fmt, 1u, &bw, &bh, &ucpp, &pa_rel, &h_al);
+                        st = validate_a830_explicit_ubwc5_plane(
+                            dst_fmt, ex_cu.dst_pixel_va, ex_cu.dst_flag_va,
+                            ex_cu.dst_flag_pitch, ex_cu.dst_flag_layer_size, dst_stride);
                         if (st != NM_EMIT_OK) return st;
-                        const uint32_t pa_bytes = 1u << (pa_rel + 6u);
-                        if (ex_cu.dst_pixel_va == 0ULL || (ex_cu.dst_pixel_va & 0xFFFULL) != 0ULL ||
-                            (ex_cu.dst_flag_va & 0xFFFULL) != 0ULL ||
-                            ex_cu.dst_flag_pitch == 0u || (ex_cu.dst_flag_pitch & 63u) != 0u ||
-                            ((ex_cu.dst_flag_pitch >> 6u) & 0xFFFFFF80u) != 0u ||
-                            ex_cu.dst_flag_layer_size == 0u || (ex_cu.dst_flag_layer_size & 4095u) != 0u ||
-                            (dst_stride % pa_bytes) != 0u) {
-                            return NM_EMIT_ERR_INVALID_ALIGNMENT;
-                        }
                         dst_pixel_va = ex_cu.dst_pixel_va;
                         dst_flag_va = ex_cu.dst_flag_va;
                         dst_flag_pitch_reg = static_cast<uint32_t>(
@@ -4666,17 +4672,9 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         const uint64_t ex_fl = cmd.inline_args[3];
                         const uint32_t ex_fp = static_cast<uint32_t>(cmd.inline_args[4] & 0xFFFFFFFFu);
                         const uint32_t ex_fls = static_cast<uint32_t>(cmd.inline_args[4] >> 32u);
-                        uint32_t bw = 0u, bh = 0u, ucpp = 0u, pa_rel = 0u, h_al = 0u;
-                        st = nm_a830_ubwc5_format_info(eff_fmt, 1u, &bw, &bh, &ucpp, &pa_rel, &h_al);
+                        st = validate_a830_explicit_ubwc5_plane(
+                            eff_fmt, ex_px, ex_fl, ex_fp, ex_fls, cp.tex_bytes_per_row);
                         if (st != NM_EMIT_OK) return st;
-                        const uint32_t pa_bytes = 1u << (pa_rel + 6u);
-                        if (ex_px == 0ULL || (ex_px & 0xFFFULL) != 0ULL ||
-                            ex_fl == 0ULL || (ex_fl & 0xFFFULL) != 0ULL ||
-                            ex_fp == 0u || (ex_fp & 63u) != 0u || ((ex_fp >> 6u) & 0xFFFFFF80u) != 0u ||
-                            ex_fls == 0u || (ex_fls & 4095u) != 0u ||
-                            (cp.tex_bytes_per_row % pa_bytes) != 0u) {
-                            return NM_EMIT_ERR_INVALID_ALIGNMENT;
-                        }
                         tex_pixel_va = ex_px;
                         tex_flag_va = ex_fl;
                         tex_ubwc.flag_pitch_reg_val = static_cast<uint32_t>(

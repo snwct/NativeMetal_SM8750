@@ -515,6 +515,101 @@ fn arm64_release_store_barrier() {
     }
 }
 
+/// Full-system store drain for write-combined (Normal Non-Cacheable) owned BOs (`dsb sy` without
+/// per-cacheline `dc cvac` sweeps).
+#[inline]
+fn arm64_wc_store_barrier() {
+    fence(Ordering::Release);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+}
+
+/// Authoritative `gpu_abi.h` v3 (`0x4133`) BO creation flags for owned allocations.
+/// GPU-only `NO_CPU_MAP` resources (`MTLStorageModePrivate` / `Memoryless`) omit `GpuBoCached`
+/// so SMMU maps them non-snooped (`writeback=0, shareability=2`), avoiding CPU-interconnect
+/// snoop traffic and power overhead while preserving zero CPU cache maintenance.
+#[inline]
+fn v3_owned_bo_flags(owned_is_coherent: bool, no_cpu_map: bool, gpu_read_only: bool) -> u32 {
+    static CACHED_PRIVATE_OPT_IN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let cached_private = *CACHED_PRIVATE_OPT_IN.get_or_init(|| {
+        matches!(
+            std::env::var("NM_V2_V3_CACHED_PRIVATE").as_deref(),
+            Ok(v) if !v.is_empty() && v != "0"
+        )
+    });
+    let mut flags = 0u32;
+    if no_cpu_map {
+        flags |= v3::bo_flags::NO_CPU;
+        if owned_is_coherent && cached_private {
+            flags |= v3::bo_flags::CACHED;
+        }
+    } else if owned_is_coherent {
+        flags |= v3::bo_flags::CACHED;
+    }
+    if gpu_read_only {
+        flags |= v3::bo_flags::GPU_READ_ONLY;
+    }
+    flags
+}
+
+/// Authoritative `gpu_abi.h` v3 (`0x4133`) flags for internal PM4 IB ring and pooled IB BOs.
+/// Uses CPU write-combined + GPU non-snooped `GPU_READ_ONLY` by default (draining via `dsb sy`),
+/// avoiding CPU cache pollution and GPU-side snoop overhead. Opt-in: `NM_V2_V3_CACHED_IB=1`.
+#[inline]
+fn v3_ib_bo_flags(owned_is_coherent: bool) -> (u32, bool) {
+    static CACHED_IB_OPT_IN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let use_cached = owned_is_coherent
+        && *CACHED_IB_OPT_IN.get_or_init(|| {
+            matches!(
+                std::env::var("NM_V2_V3_CACHED_IB").as_deref(),
+                Ok(v) if !v.is_empty() && v != "0"
+            )
+        });
+    let flags = v3::bo_flags::GPU_READ_ONLY | if use_cached { v3::bo_flags::CACHED } else { 0 };
+    (flags, use_cached)
+}
+
+#[inline]
+fn owned_cpu_maint_forced() -> bool {
+    static FORCE_MAINT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCE_MAINT.get_or_init(|| {
+        matches!(
+            std::env::var("NM_V2_OWNED_CPU_MAINT").as_deref(),
+            Ok(v) if !v.is_empty() && v != "0"
+        )
+    })
+}
+
+/// Encodes `NativeAdrenoAbiSubmitBuffer` slices into stack-backed `v3::GpuIb` entries with zero
+/// heap allocation.
+fn encode_v3_ibs(
+    buffers: &[NativeAdrenoAbiSubmitBuffer],
+    out: &mut [v3::GpuIb; NATIVE_ADRENO_ABI_MAX_BUFFERS],
+) -> Result<usize, XnuAdrenoError> {
+    if buffers.len() > NATIVE_ADRENO_ABI_MAX_BUFFERS {
+        return Err(XnuAdrenoError::TooManyIbs(buffers.len()));
+    }
+    for (i, b) in buffers.iter().enumerate() {
+        if (b.iova & 3) != 0 || (b.bytes & 3) != 0 || b.bytes == 0 {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "v3 IB iova/bytes not 4-byte aligned",
+            ));
+        }
+        let dwords = u32::try_from(b.bytes / 4)
+            .ok()
+            .filter(|&d| d > 0 && d <= v3::GPU_MAX_IB_DWORDS)
+            .ok_or(XnuAdrenoError::InvalidArgument("v3 IB dwords out of range"))?;
+        out[i] = v3::GpuIb {
+            iova: b.iova,
+            dwords,
+            zero: 0,
+        };
+    }
+    Ok(buffers.len())
+}
+
 #[inline]
 pub fn clean_dcache_range_unlocked(ptr: usize, len: usize) {
     if ptr != 0 && len > 0 {
@@ -1956,13 +2051,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let ring_bytes = target_bytes;
         let ring_sz = ring_bytes as u64;
         if self.gpu_abi_v3 {
-            let coherent = self.owned_is_coherent();
+            let (ib_flags, _) = v3_ib_bo_flags(self.owned_is_coherent());
             let req = v3::GpuBoCreate {
                 object: 0,
                 bytes: ring_sz,
                 source: v3::bo_source::NEW,
-                flags: v3::bo_flags::GPU_READ_ONLY
-                    | if coherent { v3::bo_flags::CACHED } else { 0 },
+                flags: ib_flags,
             };
             let mut rep = v3::GpuBoCreated::default();
             if self
@@ -4170,8 +4264,17 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     };
                     cur_off += prep.aligned_64;
                 }
-                if coherent {
+                if self.gpu_abi_v3 {
+                    let (_, ib_cached) = v3_ib_bo_flags(coherent);
+                    if ib_cached {
+                        arm64_release_store_barrier();
+                    } else {
+                        arm64_wc_store_barrier();
+                    }
+                } else if coherent {
                     arm64_release_store_barrier();
+                } else if self.direct_abi && !owned_cpu_maint_forced() {
+                    arm64_wc_store_barrier();
                 } else {
                     arm64_clean_dcache_range(unsafe { ring_ptr.add(slice_start) }, total_ring_bytes);
                     self.cpu_clean_count += 1;
@@ -4224,12 +4327,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 // so slight frame-to-frame PM4 size variation hits warm buckets!
                 let alloc_sz = ib_pool_bucket_size(aligned_sz);
                 if self.gpu_abi_v3 {
+                    let (ib_flags, _) = v3_ib_bo_flags(coherent);
                     let create_req = v3::GpuBoCreate {
                         object: 0,
                         bytes: alloc_sz,
                         source: v3::bo_source::NEW,
-                        flags: v3::bo_flags::GPU_READ_ONLY
-                            | if coherent { v3::bo_flags::CACHED } else { 0 },
+                        flags: ib_flags,
                     };
                     let mut created = v3::GpuBoCreated::default();
                     let create_res = self.transport.call_v3(
@@ -4412,10 +4515,21 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     core::ptr::copy_nonoverlapping(hi.as_ptr(), dst.add(4), 4);
                 }
             }
-            if !coherent {
-                // G2-2: Clean BOTH IB1 prefix AND all appended IB2 blocks!
-                arm64_clean_dcache_range(ptr, total_bytes);
-                self.cpu_clean_count += 1;
+            if self.gpu_abi_v3 {
+                let (_, ib_cached) = v3_ib_bo_flags(coherent);
+                if ib_cached {
+                    arm64_release_store_barrier();
+                } else {
+                    arm64_wc_store_barrier();
+                }
+            } else if !coherent {
+                if self.direct_abi && !owned_cpu_maint_forced() {
+                    arm64_wc_store_barrier();
+                } else {
+                    // G2-2: Clean BOTH IB1 prefix AND all appended IB2 blocks!
+                    arm64_clean_dcache_range(ptr, total_bytes);
+                    self.cpu_clean_count += 1;
+                }
             }
             sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
                 handle,
@@ -4431,36 +4545,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
         let submit_res = if self.gpu_abi_v3 {
             let n_ib = sub.buffer_count as usize;
-            let mut ibs = Vec::with_capacity(n_ib);
-            for b in &sub.buffers[..n_ib] {
-                if (b.iova & 3) != 0 || (b.bytes & 3) != 0 || b.bytes == 0 {
+            let mut ibs = [v3::GpuIb::default(); NATIVE_ADRENO_ABI_MAX_BUFFERS];
+            let ib_count = match encode_v3_ibs(&sub.buffers[..n_ib], &mut ibs) {
+                Ok(c) => c,
+                Err(e) => {
                     for (h, tok, ptr, va, sz) in uploaded {
                         self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
                     }
-                    return Err(XnuAdrenoError::InvalidArgument("v3 IB iova/bytes not 4-byte aligned"));
+                    return Err(e);
                 }
-                let dwords = u32::try_from(b.bytes / 4)
-                    .ok()
-                    .filter(|&d| d > 0 && d <= v3::GPU_MAX_IB_DWORDS)
-                    .ok_or(XnuAdrenoError::InvalidArgument("v3 IB dwords out of range"));
-                let dwords = match dwords {
-                    Ok(d) => d,
-                    Err(e) => {
-                        for (h, tok, ptr, va, sz) in uploaded {
-                            self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
-                        }
-                        return Err(e);
-                    }
-                };
-                ibs.push(v3::GpuIb {
-                    iova: b.iova,
-                    dwords,
-                    zero: 0,
-                });
-            }
+            };
             submit_v3_chunks_with(
                 self.queue_id,
-                &ibs,
+                &ibs[..ib_count],
                 &v3_surfaces,
                 &[],
                 &[],
@@ -5091,8 +5188,17 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     };
                     cur_off += prep.aligned_64;
                 }
-                if coherent {
+                if self.gpu_abi_v3 {
+                    let (_, ib_cached) = v3_ib_bo_flags(coherent);
+                    if ib_cached {
+                        arm64_release_store_barrier();
+                    } else {
+                        arm64_wc_store_barrier();
+                    }
+                } else if coherent {
                     arm64_release_store_barrier();
+                } else if self.direct_abi && !owned_cpu_maint_forced() {
+                    arm64_wc_store_barrier();
                 } else {
                     arm64_clean_dcache_range(unsafe { ring_ptr.add(slice_start) }, total_ring_bytes);
                     self.cpu_clean_count += 1;
@@ -5142,12 +5248,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         self.ib_pool_misses += 1;
                         let alloc_sz = ib_pool_bucket_size(aligned_sz);
                         if self.gpu_abi_v3 {
+                            let (ib_flags, _) = v3_ib_bo_flags(coherent);
                             let create_req = v3::GpuBoCreate {
                                 object: 0,
                                 bytes: alloc_sz,
                                 source: v3::bo_source::NEW,
-                                flags: v3::bo_flags::GPU_READ_ONLY
-                                    | if coherent { v3::bo_flags::CACHED } else { 0 },
+                                flags: ib_flags,
                             };
                             let mut created = v3::GpuBoCreated::default();
                             let create_res = self.transport.call_v3(
@@ -5329,9 +5435,20 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         core::ptr::copy_nonoverlapping(hi.as_ptr(), dst.add(4), 4);
                     }
                 }
-                if !coherent {
-                    arm64_clean_dcache_range(ptr, total_bytes);
-                    self.cpu_clean_count += 1;
+                if self.gpu_abi_v3 {
+                    let (_, ib_cached) = v3_ib_bo_flags(coherent);
+                    if ib_cached {
+                        arm64_release_store_barrier();
+                    } else {
+                        arm64_wc_store_barrier();
+                    }
+                } else if !coherent {
+                    if self.direct_abi && !owned_cpu_maint_forced() {
+                        arm64_wc_store_barrier();
+                    } else {
+                        arm64_clean_dcache_range(ptr, total_bytes);
+                        self.cpu_clean_count += 1;
+                    }
                 }
                 sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
                     handle,
@@ -5475,16 +5592,8 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
     prep: &PreparedOwnedBoAlloc,
 ) -> PreparedOwnedBoAllocOutcome {
     if selector == crate::transport::iokit::GPU_ABI_V3_SELECTOR {
-        let mut flags = 0u32;
-        if prep.owned_is_coherent {
-            flags |= v3::bo_flags::CACHED;
-        }
-        if prep.no_cpu_map {
-            flags |= v3::bo_flags::NO_CPU;
-        }
-        if (prep.req.visibility.gpu_access_mask & map_perm::WRITE) == 0 {
-            flags |= v3::bo_flags::GPU_READ_ONLY;
-        }
+        let gpu_read_only = (prep.req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
+        let flags = v3_owned_bo_flags(prep.owned_is_coherent, prep.no_cpu_map, gpu_read_only);
         let create_req = v3::GpuBoCreate {
             object: 0,
             bytes: prep.aligned_sz,
@@ -6338,31 +6447,17 @@ pub fn execute_prepared_submit_tunnel_raw(
 
     if selector == transport::iokit::GPU_ABI_V3_SELECTOR {
         let n_ib = prep.sub.buffer_count as usize;
-        let mut ibs = Vec::with_capacity(n_ib);
-        for b in &prep.sub.buffers[..n_ib] {
-            if (b.iova & 3) != 0 || (b.bytes & 3) != 0 || b.bytes == 0 {
-                out.res = Err(XnuAdrenoError::InvalidArgument(
-                    "v3 IB iova/bytes not 4-byte aligned",
-                ));
+        let mut ibs = [v3::GpuIb::default(); NATIVE_ADRENO_ABI_MAX_BUFFERS];
+        let ib_count = match encode_v3_ibs(&prep.sub.buffers[..n_ib], &mut ibs) {
+            Ok(c) => c,
+            Err(e) => {
+                out.res = Err(e);
                 return out;
             }
-            let Ok(dwords) = u32::try_from(b.bytes / 4) else {
-                out.res = Err(XnuAdrenoError::InvalidArgument("v3 IB dwords overflow"));
-                return out;
-            };
-            if dwords == 0 || dwords > v3::GPU_MAX_IB_DWORDS {
-                out.res = Err(XnuAdrenoError::InvalidArgument("v3 IB dwords out of range"));
-                return out;
-            }
-            ibs.push(v3::GpuIb {
-                iova: b.iova,
-                dwords,
-                zero: 0,
-            });
-        }
+        };
         out.res = submit_v3_chunks_with(
             prep.sub.queue,
-            &ibs,
+            &ibs[..ib_count],
             &prep.v3_surfaces,
             &[],
             &[],
@@ -6913,16 +7008,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
         let no_cpu_map = (req.visibility.capability_flags & visibility_flags::NO_CPU_MAP) != 0;
         let coherent = self.owned_is_coherent();
-        let mut bo_flags = 0u32;
-        if coherent {
-            bo_flags |= v3::bo_flags::CACHED;
-        }
-        if no_cpu_map {
-            bo_flags |= v3::bo_flags::NO_CPU;
-        }
-        if (req.visibility.gpu_access_mask & map_perm::WRITE) == 0 {
-            bo_flags |= v3::bo_flags::GPU_READ_ONLY;
-        }
+        let gpu_read_only = (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
+        let bo_flags = v3_owned_bo_flags(coherent, no_cpu_map, gpu_read_only);
         let create_req = v3::GpuBoCreate {
             object: 0,
             bytes: aligned_sz,
@@ -10122,6 +10209,55 @@ mod tests {
         b.free_bo(ro_surf.token).unwrap();
         b.free_bo(pages_bo.token).unwrap();
         assert!(b.transport().v3_close_calls >= 7);
+    }
+
+    #[test]
+    fn v3_bo_flags_omit_cached_for_no_cpu_private_and_encode_ibs_stack_only() {
+        // Private (NO_CPU_MAP) BOs must omit GpuBoCached so SMMU maps non-snooped DRAM/LLCC.
+        assert_eq!(
+            v3_owned_bo_flags(true, true, false),
+            v3::bo_flags::NO_CPU
+        );
+        assert_eq!(
+            v3_owned_bo_flags(true, true, true),
+            v3::bo_flags::NO_CPU | v3::bo_flags::GPU_READ_ONLY
+        );
+        // CPU-accessible Shared BOs keep GpuBoCached when GPU_INFO_CACHED is advertised.
+        assert_eq!(
+            v3_owned_bo_flags(true, false, false),
+            v3::bo_flags::CACHED
+        );
+        assert_eq!(
+            v3_owned_bo_flags(false, false, true),
+            v3::bo_flags::GPU_READ_ONLY
+        );
+        // Internal IB BOs default to non-cached write-combined GPU_READ_ONLY.
+        let (ib_flags, ib_cached) = v3_ib_bo_flags(true);
+        assert_eq!(ib_flags, v3::bo_flags::GPU_READ_ONLY);
+        assert!(!ib_cached);
+
+        // Stack-backed encode_v3_ibs validates alignment and converts bytes to dwords.
+        let mut out = [v3::GpuIb::default(); NATIVE_ADRENO_ABI_MAX_BUFFERS];
+        let good = [
+            NativeAdrenoAbiSubmitBuffer { handle: 1, iova: 0x1000, bytes: 16 },
+            NativeAdrenoAbiSubmitBuffer { handle: 2, iova: 0x2004, bytes: 64 },
+        ];
+        assert_eq!(encode_v3_ibs(&good, &mut out).unwrap(), 2);
+        assert_eq!(out[0].iova, 0x1000);
+        assert_eq!(out[0].dwords, 4);
+        assert_eq!(out[1].iova, 0x2004);
+        assert_eq!(out[1].dwords, 16);
+
+        let bad_align = [NativeAdrenoAbiSubmitBuffer { handle: 1, iova: 0x1002, bytes: 16 }];
+        assert!(matches!(
+            encode_v3_ibs(&bad_align, &mut out),
+            Err(XnuAdrenoError::InvalidArgument(_))
+        ));
+        let bad_zero = [NativeAdrenoAbiSubmitBuffer { handle: 1, iova: 0x1000, bytes: 0 }];
+        assert!(matches!(
+            encode_v3_ibs(&bad_zero, &mut out),
+            Err(XnuAdrenoError::InvalidArgument(_))
+        ));
     }
 }
 
