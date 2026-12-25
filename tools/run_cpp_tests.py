@@ -1010,8 +1010,32 @@ def run_pm4_a830_tests(repo_root: Path) -> None:
             print("PASS: cffdump A830 Gen8 (0x44050001) packet verification green (full + split + sysmem_3d + gmem_vsc_lrz + ubwc5 .rd)")
 
 
+def run_bitcode_bounds_tests(repo_root: Path) -> None:
+    air_dir = repo_root / "cpp/air-to-nir"
+    with tempfile.TemporaryDirectory() as td:
+        bin_path = Path(td) / "test_bitcode_bounds"
+        cmd = [
+            "g++",
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            f"-I{air_dir / 'include'}",
+            str(air_dir / "src/bitcode_reader.cpp"),
+            str(air_dir / "src/mtlb_parser.cpp"),
+            str(air_dir / "tests/test_bitcode_bounds.cpp"),
+            "-o",
+            str(bin_path),
+        ]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(bin_path)], check=True)
+
+
 def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
+    run_bitcode_bounds_tests(repo_root)
     run_binary_archive_codec_tests(repo_root)
     run_descriptors_a830_tests(repo_root)
     run_pm4_a830_tests(repo_root)

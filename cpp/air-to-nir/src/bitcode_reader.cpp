@@ -185,6 +185,7 @@ public:
 
     size_t bitpos() const { return bitpos_; }
     size_t nbits() const { return nbits_; }
+    size_t remaining_bits() const { return (bitpos_ < nbits_) ? (nbits_ - bitpos_) : 0u; }
     void seek_bits(size_t pos) { bitpos_ = pos; }
 
     bool read(unsigned n, uint64_t &out) {
@@ -404,6 +405,19 @@ private:
         }
     }
 
+    static constexpr uint64_t kMaxRecordVals = uint64_t(1) << 20;
+    static constexpr uint64_t kMaxTypeReserve = uint64_t(1) << 18;
+
+    static bool abbrev_elem_min_bits(const AbbrevOp &el, uint64_t &out_min_bits) {
+        switch (el.kind) {
+            case AbbrevOp::Literal: out_min_bits = 0u; return true;
+            case AbbrevOp::Fixed:   out_min_bits = std::max<uint64_t>(el.val, 1u); return true;
+            case AbbrevOp::Vbr:     out_min_bits = std::max<uint64_t>(el.val, 2u); return true;
+            case AbbrevOp::Char6:   out_min_bits = 6u; return true;
+            default:                return false;
+        }
+    }
+
     bool read_abbrev_record(const AbbrevDef &def, Record &rec, std::string &err) {
         rec.vals.clear();
         rec.blob_ptr = nullptr;
@@ -416,6 +430,19 @@ private:
                 uint64_t n = 0;
                 if (!br_.read_vbr(6, n)) { err = "truncated Array len"; return false; }
                 const AbbrevOp &el = def.ops[i + 1];
+                uint64_t min_bits = 0u;
+                if (!abbrev_elem_min_bits(el, min_bits)) {
+                    err = "malformed Array element abbrev";
+                    return false;
+                }
+                if (n > kMaxRecordVals || rec.vals.size() > kMaxRecordVals - n) {
+                    err = "Array length exceeds record limit";
+                    return false;
+                }
+                if (min_bits > 0u && n > static_cast<uint64_t>(br_.remaining_bits()) / min_bits) {
+                    err = "truncated Array elem";
+                    return false;
+                }
                 rec.vals.reserve(rec.vals.size() + static_cast<size_t>(n));
                 for (uint64_t k = 0; k < n; ++k) {
                     uint64_t v = 0;
@@ -427,6 +454,10 @@ private:
             } else if (op.kind == AbbrevOp::Blob) {
                 uint64_t n = 0;
                 if (!br_.read_vbr(6, n)) { err = "truncated Blob len"; return false; }
+                if (n > static_cast<uint64_t>(br_.remaining_bits() >> 3)) {
+                    err = "truncated Blob payload";
+                    return false;
+                }
                 if (!br_.read_blob(static_cast<size_t>(n), rec.blob_ptr)) {
                     err = "truncated Blob payload";
                     return false;
@@ -448,6 +479,10 @@ private:
         uint64_t code = 0, nops = 0;
         if (!br_.read_vbr(6, code) || !br_.read_vbr(6, nops)) {
             err = "truncated unabbrev record";
+            return false;
+        }
+        if (nops > kMaxRecordVals || nops > static_cast<uint64_t>(br_.remaining_bits()) / 6u) {
+            err = "truncated unabbrev operand";
             return false;
         }
         rec.code = static_cast<uint32_t>(code);
@@ -601,7 +636,12 @@ private:
             [&](const Record &rec, std::string &e) {
                 switch (rec.code) {
                     case TYPE_NUMENTRY:
-                        if (!rec.vals.empty()) mod_.types.reserve(static_cast<size_t>(rec.vals[0]) + 16);
+                        if (!rec.vals.empty()) {
+                            const uint64_t max_possible = std::min<uint64_t>(
+                                static_cast<uint64_t>(br_.remaining_bits()) / 4u, kMaxTypeReserve);
+                            const uint64_t cap = std::min<uint64_t>(rec.vals[0], max_possible);
+                            mod_.types.reserve(static_cast<size_t>(cap) + 16u);
+                        }
                         return true;
                     case TYPE_VOID:
                         mod_.types.push_back(make_type(TypeKind::Void));

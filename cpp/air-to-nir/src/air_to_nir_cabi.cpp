@@ -261,6 +261,28 @@ struct NmAirCompiler {
 #endif
 };
 
+namespace {
+
+template <typename Fn, typename Cleanup>
+NmAirStatus guard_air_cabi(Fn &&fn, Cleanup &&cleanup) noexcept {
+#if defined(__EXCEPTIONS) && __EXCEPTIONS
+    try {
+        return fn();
+    } catch (const std::bad_alloc &) {
+        cleanup();
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        cleanup();
+        return NM_AIR_ERR_INVALID_BITCODE;
+    }
+#else
+    (void)cleanup;
+    return fn();
+#endif
+}
+
+} // namespace
+
 extern "C" {
 
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
@@ -711,11 +733,11 @@ uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler) {
     return compiler ? compiler->chip_id : 0u;
 }
 
-NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
-                                           size_t metallib_size,
-                                           int verify_sha256,
-                                           NmAirFunctionDesc **out_funcs,
-                                           uint32_t *out_count) {
+static NmAirStatus nm_air_metallib_list_functions_impl(const uint8_t *metallib_bytes,
+                                                       size_t metallib_size,
+                                                       int verify_sha256,
+                                                       NmAirFunctionDesc **out_funcs,
+                                                       uint32_t *out_count) {
     if (!metallib_bytes || metallib_size == 0 || !out_funcs || !out_count) {
         return NM_AIR_ERR_INVALID_ARGUMENT;
     }
@@ -782,15 +804,11 @@ NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
     return NM_AIR_OK;
 }
 
-void nm_air_metallib_free_functions(NmAirFunctionDesc *funcs) {
-    std::free(funcs);
-}
-
-NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_bytes,
-                                                    size_t metallib_size,
-                                                    const char *function_name,
-                                                    NmAirFuncConstInfo **out_fcs,
-                                                    uint32_t *out_count) {
+static NmAirStatus nm_air_metallib_list_function_constants_impl(const uint8_t *metallib_bytes,
+                                                                size_t metallib_size,
+                                                                const char *function_name,
+                                                                NmAirFuncConstInfo **out_fcs,
+                                                                uint32_t *out_count) {
     if (!metallib_bytes || metallib_size == 0 || !out_fcs || !out_count) {
         return NM_AIR_ERR_INVALID_ARGUMENT;
     }
@@ -881,6 +899,42 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
     *out_fcs = arr;
     *out_count = static_cast<uint32_t>(built.size());
     return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
+                                           size_t metallib_size,
+                                           int verify_sha256,
+                                           NmAirFunctionDesc **out_funcs,
+                                           uint32_t *out_count) {
+    return guard_air_cabi(
+        [&]() {
+            return nm_air_metallib_list_functions_impl(
+                metallib_bytes, metallib_size, verify_sha256, out_funcs, out_count);
+        },
+        [&]() {
+            if (out_funcs) *out_funcs = nullptr;
+            if (out_count) *out_count = 0u;
+        });
+}
+
+void nm_air_metallib_free_functions(NmAirFunctionDesc *funcs) {
+    std::free(funcs);
+}
+
+NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_bytes,
+                                                    size_t metallib_size,
+                                                    const char *function_name,
+                                                    NmAirFuncConstInfo **out_fcs,
+                                                    uint32_t *out_count) {
+    return guard_air_cabi(
+        [&]() {
+            return nm_air_metallib_list_function_constants_impl(
+                metallib_bytes, metallib_size, function_name, out_fcs, out_count);
+        },
+        [&]() {
+            if (out_fcs) *out_fcs = nullptr;
+            if (out_count) *out_count = 0u;
+        });
 }
 
 void nm_air_metallib_free_function_constants(NmAirFuncConstInfo *fcs) {
@@ -1765,12 +1819,13 @@ bool eval_fc_global_u32(const nm::air::AirModule &mod,
 
 extern "C" {
 
-NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
-                                               size_t metallib_size,
-                                               const char *function_name,
-                                               const NmAirFuncConstValue *func_constants,
-                                               uint32_t func_constant_count,
-                                               NmAirInspectedReflection *out_refl) {
+static NmAirStatus nm_air_metallib_inspect_reflection_impl(
+    const uint8_t *metallib_bytes,
+    size_t metallib_size,
+    const char *function_name,
+    const NmAirFuncConstValue *func_constants,
+    uint32_t func_constant_count,
+    NmAirInspectedReflection *out_refl) {
     if (!metallib_bytes || metallib_size == 0 || !out_refl ||
         (func_constant_count > 0 && !func_constants)) {
         return NM_AIR_ERR_INVALID_ARGUMENT;
@@ -1942,6 +1997,21 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
     return NM_AIR_OK;
 }
 
+NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+                                               size_t metallib_size,
+                                               const char *function_name,
+                                               const NmAirFuncConstValue *func_constants,
+                                               uint32_t func_constant_count,
+                                               NmAirInspectedReflection *out_refl) {
+    return guard_air_cabi(
+        [&]() {
+            return nm_air_metallib_inspect_reflection_impl(
+                metallib_bytes, metallib_size, function_name, func_constants,
+                func_constant_count, out_refl);
+        },
+        [&]() { nm_air_free_inspected_reflection(out_refl); });
+}
+
 void nm_air_free_inspected_reflection(NmAirInspectedReflection *refl) {
     if (!refl) return;
     std::free(refl->arguments);
@@ -1950,13 +2020,14 @@ void nm_air_free_inspected_reflection(NmAirInspectedReflection *refl) {
     std::memset(refl, 0, sizeof(*refl));
 }
 
-NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_bytes,
-                                                    size_t metallib_size,
-                                                    const char *function_name,
-                                                    uint32_t buffer_index,
-                                                    const NmAirFuncConstValue *func_constants,
-                                                    uint32_t func_constant_count,
-                                                    NmAirInspectedArgBuf *out_argbuf) {
+static NmAirStatus nm_air_metallib_inspect_argument_buffer_impl(
+    const uint8_t *metallib_bytes,
+    size_t metallib_size,
+    const char *function_name,
+    uint32_t buffer_index,
+    const NmAirFuncConstValue *func_constants,
+    uint32_t func_constant_count,
+    NmAirInspectedArgBuf *out_argbuf) {
     if (!metallib_bytes || metallib_size == 0 || !out_argbuf ||
         (func_constant_count > 0 && !func_constants)) {
         return NM_AIR_ERR_INVALID_ARGUMENT;
@@ -2034,6 +2105,22 @@ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
     return NM_AIR_OK;
 }
 
+NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_bytes,
+                                                    size_t metallib_size,
+                                                    const char *function_name,
+                                                    uint32_t buffer_index,
+                                                    const NmAirFuncConstValue *func_constants,
+                                                    uint32_t func_constant_count,
+                                                    NmAirInspectedArgBuf *out_argbuf) {
+    return guard_air_cabi(
+        [&]() {
+            return nm_air_metallib_inspect_argument_buffer_impl(
+                metallib_bytes, metallib_size, function_name, buffer_index,
+                func_constants, func_constant_count, out_argbuf);
+        },
+        [&]() { nm_air_free_inspected_argument_buffer(out_argbuf); });
+}
+
 void nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf) {
     if (!argbuf) return;
     std::free(argbuf->layouts);
@@ -2041,9 +2128,9 @@ void nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf) {
     std::memset(argbuf, 0, sizeof(*argbuf));
 }
 
-NmAirStatus nm_air_compile(NmAirCompiler *compiler,
-                           const NmAirCompileRequest *req,
-                           NmAirCompiledShader *out_shader) {
+static NmAirStatus nm_air_compile_impl(NmAirCompiler *compiler,
+                                       const NmAirCompileRequest *req,
+                                       NmAirCompiledShader *out_shader) {
     if (!compiler || !req || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
     std::memset(out_shader, 0, sizeof(*out_shader));
 
@@ -2708,6 +2795,14 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     }
 
     return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+                           const NmAirCompileRequest *req,
+                           NmAirCompiledShader *out_shader) {
+    return guard_air_cabi(
+        [&]() { return nm_air_compile_impl(compiler, req, out_shader); },
+        [&]() { nm_air_shader_free(out_shader); });
 }
 
 NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src,
