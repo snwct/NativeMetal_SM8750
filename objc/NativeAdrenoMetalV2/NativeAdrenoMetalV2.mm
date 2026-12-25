@@ -24710,20 +24710,21 @@ static void nmba_store_upsert(const std::shared_ptr<NMV2BinaryArchiveStore> &sto
                               const std::string &rev,
                               const std::array<uint8_t, 32> &pipeKey,
                               NMV2BinaryArchiveEntry &&entry) {
+    auto sharedEntry = std::make_shared<const NMV2BinaryArchiveEntry>(std::move(entry));
     std::lock_guard<std::mutex> lk(store->mu);
     if (store->device_chip_id == chipId &&
         store->compiler_abi_version == abiVer &&
         store->compiler_rev == rev) {
         auto it = store->compat_index.find(pipeKey);
         if (it != store->compat_index.end()) {
-            store->all_entries[it->second] = std::move(entry);
+            store->all_entries[it->second] = std::move(sharedEntry);
         } else {
             const size_t idx = store->all_entries.size();
-            store->all_entries.push_back(std::move(entry));
+            store->all_entries.push_back(std::move(sharedEntry));
             store->compat_index.emplace(pipeKey, idx);
         }
     } else {
-        store->all_entries.push_back(std::move(entry));
+        store->all_entries.push_back(std::move(sharedEntry));
     }
 }
 
@@ -25142,8 +25143,7 @@ static BOOL nmba_find_usable_entry_in_archives(NSArray<id<MTLBinaryArchive>> *ar
         if (![obj isKindOfClass:[NMV2BinaryArchive class]]) continue;
         NMV2BinaryArchive *arc = (NMV2BinaryArchive *)obj;
         if (arc->_device != device || !arc->_store) continue;
-        NMV2BinaryArchiveEntry ent{};
-        BOOL matched = NO;
+        std::shared_ptr<const NMV2BinaryArchiveEntry> ent;
         {
             std::lock_guard<std::mutex> lk(arc->_store->mu);
             if (arc->_store->device_chip_id == chipId &&
@@ -25151,20 +25151,20 @@ static BOOL nmba_find_usable_entry_in_archives(NSArray<id<MTLBinaryArchive>> *ar
                 arc->_store->compiler_rev == curRev) {
                 auto it = arc->_store->compat_index.find(pipelineKey);
                 if (it != arc->_store->compat_index.end() && it->second < arc->_store->all_entries.size()) {
-                    const auto &cand = arc->_store->all_entries[it->second];
-                    if (cand.entry_kind == entryKind &&
-                        cand.chip_id == chipId &&
-                        cand.compiler_abi_version == curAbi &&
-                        cand.compiler_rev == curRev) {
-                        ent = cand;
-                        matched = YES;
+                    const auto &candPtr = arc->_store->all_entries[it->second];
+                    if (candPtr &&
+                        candPtr->entry_kind == entryKind &&
+                        candPtr->chip_id == chipId &&
+                        candPtr->compiler_abi_version == curAbi &&
+                        candPtr->compiler_rev == curRev) {
+                        ent = candPtr;
                     }
                 }
             }
         }
-        // Decode & validate outside arc->_store->mu (leaf-lock invariant); on failure, continue
-        // scanning subsequent archives rather than aborting on the first key match.
-        if (matched && tryDecode(ent)) {
+        // Decode & validate outside arc->_store->mu (leaf-lock invariant) with zero deep copy of
+        // stage NMAC blobs; on failure, continue scanning subsequent archives.
+        if (ent && tryDecode(*ent)) {
 #if defined(NM_V2_HOST_TEST)
             arc->_hostTestHitCount.fetch_add(1u, std::memory_order_relaxed);
 #endif
@@ -30172,11 +30172,15 @@ static inline void nm_v2_a830_dec_active_uncommitted_lockfree(NMV2IoSurfaceRoot 
         const BOOL wsAsyncOk = isWs && !sWsInlineCommit && _queue->_rtSubmitExecutor != nullptr &&
                                !hasPresentAtCommit && !hasCapWrite &&
                                (!hasExtIosWrite || wsInExtUpdate);
+        // Keep pure-blit / zero-draw-zero-dispatch CBs inline (avoids ~10-14 us _submitQueue
+        // thread hop on synchronous blit/submit-latency CBs) while preserving _readyToSubmit
+        // coalescing for draw/compute CBs when inlineLimit == 0.
+        const uint32_t totalDrawDispatchOps = _diagDispatchCount + _diagDrawCount;
         const BOOL shouldOffloadAsync =
             _hasGpuCommands && !hasCapWrite &&
             (wsAsyncOk ||
              (!isWs && ((isGlQueue && sGlAsyncCommit) ||
-                        (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= inlineLimit))));
+                        (!isGlQueue && totalDrawDispatchOps > 0u && totalDrawDispatchOps >= inlineLimit))));
         const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
         if (isWs && !preferInline && wsInExtUpdate) {
             if (![self _acquireDisplayHoldTicketIfNeeded]) {
@@ -51697,7 +51701,7 @@ extern "C" BOOL nm_v2_host_test_merge_binary_archives(id<MTLBinaryArchive> arcA,
     NMV2BinaryArchive *a = (NMV2BinaryArchive *)arcA;
     NMV2BinaryArchive *b = (NMV2BinaryArchive *)arcB;
     if (!a->_store || !b->_store) return NO;
-    std::vector<NMV2BinaryArchiveEntry> merged;
+    std::vector<std::shared_ptr<const NMV2BinaryArchiveEntry>> merged;
     NMV2BinaryArchiveStore snap;
     {
         std::lock_guard<std::mutex> lkA(a->_store->mu);
@@ -51722,12 +51726,19 @@ extern "C" BOOL nm_v2_host_test_corrupt_archive_stage_blobs(id<MTLBinaryArchive>
     if (!arc->_store) return NO;
     std::lock_guard<std::mutex> lk(arc->_store->mu);
     BOOL touched = NO;
-    for (auto &ent : arc->_store->all_entries) {
-        for (auto &st : ent.stages) {
+    for (auto &entPtr : arc->_store->all_entries) {
+        if (!entPtr) continue;
+        auto mutated = std::make_shared<NMV2BinaryArchiveEntry>(*entPtr);
+        BOOL entTouched = NO;
+        for (auto &st : mutated->stages) {
             if (!st.blob.empty()) {
                 st.blob.back() ^= 0xA5u;
+                entTouched = YES;
                 touched = YES;
             }
+        }
+        if (entTouched) {
+            entPtr = std::move(mutated);
         }
     }
     return touched;

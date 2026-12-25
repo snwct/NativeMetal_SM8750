@@ -6,9 +6,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <map>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 inline constexpr uint8_t kNmbaMagic[8] = {'N', 'M', 'B', 'A', '0', '0', '0', '1'};
@@ -68,13 +70,21 @@ struct NMV2BinaryArchiveEntry {
     std::vector<NMV2BinaryArchiveStageRecord> stages;
 };
 
+struct NmbaSha256KeyHash {
+    size_t operator()(const std::array<uint8_t, 32> &k) const noexcept {
+        uint64_t h = 0u;
+        std::memcpy(&h, k.data(), sizeof(h));
+        return static_cast<size_t>(h);
+    }
+};
+
 struct NMV2BinaryArchiveStore {
     std::mutex mu;
     uint32_t device_chip_id = 0u;
     uint32_t compiler_abi_version = 0u;
     std::string compiler_rev;
-    std::vector<NMV2BinaryArchiveEntry> all_entries;
-    std::map<std::array<uint8_t, 32>, size_t> compat_index;
+    std::vector<std::shared_ptr<const NMV2BinaryArchiveEntry>> all_entries;
+    std::unordered_map<std::array<uint8_t, 32>, size_t, NmbaSha256KeyHash> compat_index;
 };
 
 #if NM_V2_ENABLE_SYNTHETIC_ARCHIVE_CODEC
@@ -100,9 +110,10 @@ bool nmba_deserialize_entry_payload(const uint8_t *data,
                                     std::string &outRev,
                                     std::vector<NMV2BinaryArchiveStageRecord> &outStages);
 
-bool nmba_serialize_archive_bytes(const NMV2BinaryArchiveStore &storeSnapshot,
-                                  const std::vector<NMV2BinaryArchiveEntry> &entries,
-                                  std::vector<uint8_t> &outFile);
+bool nmba_serialize_archive_bytes(
+    const NMV2BinaryArchiveStore &storeSnapshot,
+    const std::vector<std::shared_ptr<const NMV2BinaryArchiveEntry>> &entries,
+    std::vector<uint8_t> &outFile);
 
 bool nmba_deserialize_archive_bytes(const uint8_t *raw,
                                     size_t rawSize,

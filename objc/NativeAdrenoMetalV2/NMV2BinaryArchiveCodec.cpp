@@ -149,9 +149,10 @@ bool nmba_deserialize_entry_payload(const uint8_t *data,
            ((seenRoleMask & ~kRenderAllowedMask) == 0u);
 }
 
-bool nmba_serialize_archive_bytes(const NMV2BinaryArchiveStore &storeSnapshot,
-                                  const std::vector<NMV2BinaryArchiveEntry> &entries,
-                                  std::vector<uint8_t> &outFile) {
+bool nmba_serialize_archive_bytes(
+    const NMV2BinaryArchiveStore &storeSnapshot,
+    const std::vector<std::shared_ptr<const NMV2BinaryArchiveEntry>> &entries,
+    std::vector<uint8_t> &outFile) {
     outFile.clear();
     if (entries.size() > kNmbaMaxEntries) return false;
     if (storeSnapshot.compiler_rev.size() > 256u) return false;
@@ -159,7 +160,10 @@ bool nmba_serialize_archive_bytes(const NMV2BinaryArchiveStore &storeSnapshot,
     // Sort deterministically by (chip_id, compiler_abi_version, entry_kind, pipeline_key).
     std::vector<const NMV2BinaryArchiveEntry *> sorted;
     sorted.reserve(entries.size());
-    for (const auto &e : entries) sorted.push_back(&e);
+    for (const auto &e : entries) {
+        if (!e) return false;
+        sorted.push_back(e.get());
+    }
     std::sort(sorted.begin(), sorted.end(), [](const NMV2BinaryArchiveEntry *a, const NMV2BinaryArchiveEntry *b) {
         if (a->chip_id != b->chip_id) return a->chip_id < b->chip_id;
         if (a->compiler_abi_version != b->compiler_abi_version) return a->compiler_abi_version < b->compiler_abi_version;
@@ -315,9 +319,11 @@ bool nmba_deserialize_archive_bytes(const uint8_t *raw,
 
     nm::le::Reader idxRd{raw + static_cast<size_t>(indexStart), static_cast<size_t>(indexBytes), 0u};
     outStore.all_entries.reserve(entryCount);
+    outStore.compat_index.reserve(entryCount);
     uint64_t expectedOff = 0u;
     for (uint32_t i = 0u; i < entryCount; ++i) {
-        NMV2BinaryArchiveEntry ent{};
+        auto entPtr = std::make_shared<NMV2BinaryArchiveEntry>();
+        NMV2BinaryArchiveEntry &ent = *entPtr;
         uint32_t rsv0 = 0u;
         uint64_t pOff = 0u, pLen = 0u;
         uint8_t pSha[32]{};
@@ -353,13 +359,12 @@ bool nmba_deserialize_archive_bytes(const uint8_t *raw,
             (ent.chip_id == deviceChipId &&
              ent.compiler_abi_version == expectedAbi &&
              ent.compiler_rev == expectedRev);
-        outStore.all_entries.push_back(std::move(ent));
+        const std::array<uint8_t, 32> key = ent.pipeline_key;
+        outStore.all_entries.push_back(std::move(entPtr));
         if (isCompat) {
-            const auto &stored = outStore.all_entries[newIdx];
-            if (outStore.compat_index.find(stored.pipeline_key) != outStore.compat_index.end()) {
+            if (!outStore.compat_index.emplace(key, newIdx).second) {
                 return fail("binary archive contains duplicate compatible pipeline key");
             }
-            outStore.compat_index.emplace(stored.pipeline_key, newIdx);
         }
     }
     if (expectedOff != payloadTotal) {

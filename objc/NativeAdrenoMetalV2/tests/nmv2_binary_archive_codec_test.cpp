@@ -20,21 +20,21 @@ constexpr uint32_t kChipA750 = 0x43050c01u;
 constexpr uint32_t kChipA830 = 0x44050001u;
 constexpr uint32_t kAbiV1 = 0x00030003u;
 
-NMV2BinaryArchiveEntry make_entry(uint8_t keyByte, uint32_t chipId, uint32_t abi,
-                                  const std::string &rev, uint32_t kind, uint32_t role,
-                                  const std::vector<uint8_t> &blob) {
-    NMV2BinaryArchiveEntry ent{};
-    ent.pipeline_key.fill(keyByte);
-    ent.chip_id = chipId;
-    ent.compiler_abi_version = abi;
-    ent.entry_kind = kind;
-    ent.compiler_rev = rev;
+std::shared_ptr<const NMV2BinaryArchiveEntry> make_entry(uint8_t keyByte, uint32_t chipId, uint32_t abi,
+                                                         const std::string &rev, uint32_t kind, uint32_t role,
+                                                         const std::vector<uint8_t> &blob) {
+    auto ent = std::make_shared<NMV2BinaryArchiveEntry>();
+    ent->pipeline_key.fill(keyByte);
+    ent->chip_id = chipId;
+    ent->compiler_abi_version = abi;
+    ent->entry_kind = kind;
+    ent->compiler_rev = rev;
     NMV2BinaryArchiveStageRecord rec{};
     rec.role = role;
     rec.codec = kNMV2ArchiveCodecAirCacheNmac;
     rec.stage_key.fill(static_cast<uint8_t>(keyByte ^ 0x5Au));
     rec.blob = blob;
-    ent.stages.push_back(std::move(rec));
+    ent->stages.push_back(std::move(rec));
     return ent;
 }
 
@@ -102,8 +102,13 @@ int main() {
         key740.fill(0x11u);
         assert(on740.compat_index.count(key740) == 1u);
         const auto &e740 = on740.all_entries[on740.compat_index[key740]];
-        assert(nmba_find_stage(e740, kNMV2ArchiveStageCompute) != nullptr);
-        assert(nmba_find_stage(e740, kNMV2ArchiveStageVertex) == nullptr);
+        assert(e740 != nullptr);
+        assert(nmba_find_stage(*e740, kNMV2ArchiveStageCompute) != nullptr);
+        assert(nmba_find_stage(*e740, kNMV2ArchiveStageVertex) == nullptr);
+        // Zero-copy shared_ptr clone shares the exact same immutable entry address and blob buffer.
+        const std::shared_ptr<const NMV2BinaryArchiveEntry> cloned = e740;
+        assert(cloned.get() == e740.get());
+        assert(cloned->stages[0].blob.data() == e740->stages[0].blob.data());
 
         // Load on A750: sees ONLY A750 in compat_index.
         NMV2BinaryArchiveStore on750{};
