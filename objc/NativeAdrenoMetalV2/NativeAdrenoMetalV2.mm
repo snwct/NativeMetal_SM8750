@@ -11247,6 +11247,18 @@ static void nm_v2_register_spi_protocols(void);
 @property(copy, nullable) NSString *label;
 - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
 - (BOOL)_packA740DescriptorForMipLevel:(uint32_t)mipLevel outDwords:(uint32_t[16])outDwords;
+- (void)_replaceBackingRegion:(MTLRegion)region
+                  mipmapLevel:(NSUInteger)level
+                        slice:(NSUInteger)slice
+                    withBytes:(const void *)pixelBytes
+                  bytesPerRow:(NSUInteger)bytesPerRow
+                bytesPerImage:(NSUInteger)bytesPerImage;
+- (void)_getBackingBytes:(void *)pixelBytes
+             bytesPerRow:(NSUInteger)bytesPerRow
+           bytesPerImage:(NSUInteger)bytesPerImage
+              fromRegion:(MTLRegion)region
+             mipmapLevel:(NSUInteger)level
+                   slice:(NSUInteger)slice;
 @end
 
 static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
@@ -16528,6 +16540,44 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
             withBytes:(const void *)pixelBytes
           bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage {
+    if (_xr10FP16 && !nm_v2_xr10::currentProcess() && _desc &&
+        nm_v2_xr10::isExtendedXR10(_desc.pixelFormat) &&
+        pixelBytes && region.size.width > 0 && region.size.height > 0 && region.size.depth > 0) {
+        const uint32_t xrBpp = nm_v2_xr10::bytesPerPixel(_desc.pixelFormat);
+        const uint64_t xrRowBytes = (uint64_t)region.size.width * (uint64_t)xrBpp;
+        const uint64_t srcBpr = bytesPerRow ? (uint64_t)bytesPerRow : xrRowBytes;
+        const uint64_t srcBpi = bytesPerImage ? (uint64_t)bytesPerImage : (srcBpr * (uint64_t)region.size.height);
+        const uint64_t fp16RowBytes = (uint64_t)region.size.width * 8ULL;
+        const uint64_t fp16ImgBytes = fp16RowBytes * (uint64_t)region.size.height;
+        const uint64_t totalBytes = fp16ImgBytes * (uint64_t)region.size.depth;
+        if (xrBpp == 0u || srcBpr < xrRowBytes || totalBytes == 0ULL || totalBytes > (256ULL << 20)) {
+            return;
+        }
+        std::vector<uint16_t> fp16Buf((size_t)(totalBytes / 2ULL));
+        const uint8_t *srcBase = (const uint8_t *)pixelBytes;
+        for (NSUInteger z = 0; z < region.size.depth; ++z) {
+            for (NSUInteger y = 0; y < region.size.height; ++y) {
+                const uint8_t *srcRow = srcBase + (size_t)z * (size_t)srcBpi + (size_t)y * (size_t)srcBpr;
+                uint16_t *dstRow = fp16Buf.data() + ((size_t)z * (size_t)region.size.height + (size_t)y) * (size_t)region.size.width * 4u;
+                nm_v2_xr10::unpackRowToRgba16F(_desc.pixelFormat, srcRow, dstRow, (size_t)region.size.width);
+            }
+        }
+        [self _replaceBackingRegion:region mipmapLevel:level slice:slice
+                          withBytes:fp16Buf.data()
+                        bytesPerRow:(NSUInteger)fp16RowBytes
+                      bytesPerImage:(NSUInteger)fp16ImgBytes];
+        return;
+    }
+    [self _replaceBackingRegion:region mipmapLevel:level slice:slice
+                      withBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage];
+}
+
+- (void)_replaceBackingRegion:(MTLRegion)region
+                  mipmapLevel:(NSUInteger)level
+                        slice:(NSUInteger)slice
+                    withBytes:(const void *)pixelBytes
+                  bytesPerRow:(NSUInteger)bytesPerRow
+                bytesPerImage:(NSUInteger)bytesPerImage {
     if (_isImmutableGpuRo || (_desc && _desc.sampleCount > 1)) {
         return;
     }
@@ -16859,6 +16909,46 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
       fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level
            slice:(NSUInteger)slice {
+    if (_xr10FP16 && !nm_v2_xr10::currentProcess() && _desc &&
+        nm_v2_xr10::isExtendedXR10(_desc.pixelFormat) &&
+        pixelBytes && region.size.width > 0 && region.size.height > 0 && region.size.depth > 0) {
+        const uint32_t xrBpp = nm_v2_xr10::bytesPerPixel(_desc.pixelFormat);
+        const uint64_t xrRowBytes = (uint64_t)region.size.width * (uint64_t)xrBpp;
+        const uint64_t dstBpr = bytesPerRow ? (uint64_t)bytesPerRow : xrRowBytes;
+        const uint64_t dstBpi = bytesPerImage ? (uint64_t)bytesPerImage : (dstBpr * (uint64_t)region.size.height);
+        const uint64_t fp16RowBytes = (uint64_t)region.size.width * 8ULL;
+        const uint64_t fp16ImgBytes = fp16RowBytes * (uint64_t)region.size.height;
+        const uint64_t totalBytes = fp16ImgBytes * (uint64_t)region.size.depth;
+        if (xrBpp == 0u || dstBpr < xrRowBytes || totalBytes == 0ULL || totalBytes > (256ULL << 20)) {
+            return;
+        }
+        std::vector<uint16_t> fp16Buf((size_t)(totalBytes / 2ULL), 0u);
+        [self _getBackingBytes:fp16Buf.data()
+                   bytesPerRow:(NSUInteger)fp16RowBytes
+                 bytesPerImage:(NSUInteger)fp16ImgBytes
+                    fromRegion:region
+                   mipmapLevel:level
+                         slice:slice];
+        uint8_t *dstBase = (uint8_t *)pixelBytes;
+        for (NSUInteger z = 0; z < region.size.depth; ++z) {
+            for (NSUInteger y = 0; y < region.size.height; ++y) {
+                const uint16_t *srcRow = fp16Buf.data() + ((size_t)z * (size_t)region.size.height + (size_t)y) * (size_t)region.size.width * 4u;
+                uint8_t *dstRow = dstBase + (size_t)z * (size_t)dstBpi + (size_t)y * (size_t)dstBpr;
+                nm_v2_xr10::packRowFromRgba16F(_desc.pixelFormat, srcRow, dstRow, (size_t)region.size.width);
+            }
+        }
+        return;
+    }
+    [self _getBackingBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage
+                fromRegion:region mipmapLevel:level slice:slice];
+}
+
+- (void)_getBackingBytes:(void *)pixelBytes
+             bytesPerRow:(NSUInteger)bytesPerRow
+           bytesPerImage:(NSUInteger)bytesPerImage
+              fromRegion:(MTLRegion)region
+             mipmapLevel:(NSUInteger)level
+                   slice:(NSUInteger)slice {
     if (_desc && _desc.sampleCount > 1) {
         return;
     }
@@ -17202,7 +17292,8 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
          (_layout == NM_LAYOUT_TILED_6_3 || _layout == NM_LAYOUT_UBWC_4));
     const BOOL isPvrtcView = (_isPvrtcEmulated && nm_v2_is_pvrtc_mtl_format(pixelFormat));
     const bool xr10View = _xr10FP16 && parentFmt == NM_FMT_RGBA16_FLOAT &&
-        pixelFormat == _desc.pixelFormat && nm_v2_xr10::usesFP16(pixelFormat);
+        nm_v2_xr10::usesFP16(pixelFormat) &&
+        nm_v2_xr10::sameLayoutFamily(pixelFormat, _desc.pixelFormat);
     const uint16_t viewFmt = xr10View ? parentFmt : isX32Stencil8View
         ? (uint16_t)NM_FMT_STENCIL8
         : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
@@ -42859,7 +42950,8 @@ static inline Class nm_v2_device_superclass(void) {
 }
 
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
-    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)format);
+    const MTLPixelFormat effFmt = nm_v2_xr10::usesFP16(format) ? MTLPixelFormatRGBA16Float : format;
+    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)effFmt);
     return (NSUInteger)nm_v2_required_linear_bytes_per_row(fmt, 1);
 }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format {
@@ -42867,7 +42959,8 @@ static inline Class nm_v2_device_superclass(void) {
 }
 - (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescriptor *)desc {
     if (!desc) return 256;
-    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+    const MTLPixelFormat effFmt = nm_v2_xr10::usesFP16(desc.pixelFormat) ? MTLPixelFormatRGBA16Float : desc.pixelFormat;
+    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)effFmt);
     const uint32_t samples = (uint32_t)nm_v2_effective_sample_count(desc.sampleCount, nm_v2_state_chip_id(nm_v2_state(self)));
     return (NSUInteger)nm_v2_required_linear_bytes_per_row_msaa(fmt, (uint32_t)desc.width, samples);
 }
@@ -43375,7 +43468,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // compression metadata) via the normal FP16 path. Keep the caller's
     // logical pixel format on the returned Metal object.
     if (nm_v2_xr10::usesFP16(desc.pixelFormat) &&
-        nm_v2_xr10::private2D(desc.storageMode, desc.textureType)) {
+        (nm_v2_xr10::private2D(desc.storageMode, desc.textureType) ||
+         !nm_v2_xr10::currentProcess())) {
         MTLTextureDescriptor *physical = [desc copy];
         physical.pixelFormat = MTLPixelFormatRGBA16Float;
         NMV2Texture *texture = (NMV2Texture *)[self newTextureWithDescriptor:physical];
@@ -43385,6 +43479,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         }
         texture->_desc = [desc copy];
         texture->_xr10FP16 = YES;
+        if (nm_v2_xr10::isExtendedXR10Opaque(desc.pixelFormat) &&
+            texture->_swizzle[3] == NM_A740_SWIZ_DEFAULT) {
+            texture->_swizzle[3] = NM_A740_SWIZ_ONE;
+            texture->_cachedA740DescState.store(0u, std::memory_order_release);
+        }
         NM_V2_XR10_EVENT(self, 6, desc.pixelFormat, desc.width, desc.height, texture->_bytesPerRow,
                          (int)desc.usage);
         return texture;

@@ -6770,6 +6770,77 @@ static void test_binary_archives_arc01_to_arc06(id<MTLDevice> dev) {
     printf("PASS: MTLBinaryArchive ARC-01..ARC-06 + Audit F-01/F-03/F-04 (roundtrip, 0-compile hit, FailOnBinaryArchiveMiss, cross-chip/multi-chip, VSC BinningVS gate, FC type check)\n");
 }
 
+static void test_xr10_formats_and_color_helpers(id<MTLDevice> dev) {
+    // 1. All 4 Extended XR10 formats allocate cleanly (Private & Shared), keep logical pixelFormat,
+    //    support same-family views, and round-trip negative + super-white EDR values via replaceRegion/getBytes.
+    const MTLPixelFormat fmts[4] = {
+        MTLPixelFormatBGRA10_XR,
+        MTLPixelFormatBGRA10_XR_sRGB,
+        MTLPixelFormatBGR10_XR,
+        MTLPixelFormatBGR10_XR_sRGB,
+    };
+    for (int i = 0; i < 4; ++i) {
+        MTLTextureDescriptor *pd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmts[i]
+                                                                                      width:32
+                                                                                     height:16
+                                                                                  mipmapped:NO];
+        pd.storageMode = MTLStorageModePrivate;
+        pd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        id<MTLTexture> pt = [dev newTextureWithDescriptor:pd];
+        assert(pt != nil);
+        assert(pt.pixelFormat == fmts[i]);
+        MTLPixelFormat twin = (i == 0) ? MTLPixelFormatBGRA10_XR_sRGB
+                            : (i == 1) ? MTLPixelFormatBGRA10_XR
+                            : (i == 2) ? MTLPixelFormatBGR10_XR_sRGB
+                                       : MTLPixelFormatBGR10_XR;
+        id<MTLTexture> view = [pt newTextureViewWithPixelFormat:twin];
+        assert(view != nil && view.pixelFormat == twin);
+
+        MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmts[i]
+                                                                                      width:4
+                                                                                     height:2
+                                                                                  mipmapped:NO];
+        sd.storageMode = MTLStorageModeShared;
+        sd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> st = [dev newTextureWithDescriptor:sd];
+        assert(st != nil && st.pixelFormat == fmts[i]);
+        const bool opaque = (i >= 2);
+        const uint32_t bpp = opaque ? 4u : 8u;
+        std::vector<uint8_t> inBuf(4 * 2 * bpp, 0u);
+        std::vector<uint8_t> outBuf(4 * 2 * bpp, 0u);
+        // Encode biased-10-bit test codes: R=129 (-0.5), G=639 (+0.5), B=996 (+1.2), A=894 (+1.0)
+        const uint32_t rC = 129u, gC = 639u, bC = 996u, aC = 894u;
+        for (int p = 0; p < 8; ++p) {
+            if (opaque) {
+                uint32_t w = (bC & 0x3FFu) | ((gC & 0x3FFu) << 10u) | ((rC & 0x3FFu) << 20u);
+                memcpy(inBuf.data() + p * 4, &w, 4);
+            } else {
+                uint16_t lanes[4] = {(uint16_t)(bC << 6u), (uint16_t)(gC << 6u),
+                                     (uint16_t)(rC << 6u), (uint16_t)(aC << 6u)};
+                memcpy(inBuf.data() + p * 8, lanes, 8);
+            }
+        }
+        [st replaceRegion:MTLRegionMake2D(0, 0, 4, 2) mipmapLevel:0 withBytes:inBuf.data() bytesPerRow:4 * bpp];
+        [st getBytes:outBuf.data() bytesPerRow:4 * bpp fromRegion:MTLRegionMake2D(0, 0, 4, 2) mipmapLevel:0];
+        if (opaque) {
+            uint32_t w = 0u;
+            memcpy(&w, outBuf.data(), 4);
+            assert(std::abs((int)(w & 0x3FFu) - (int)bC) <= 2);
+            assert(std::abs((int)((w >> 10u) & 0x3FFu) - (int)gC) <= 2);
+            assert(std::abs((int)((w >> 20u) & 0x3FFu) - (int)rC) <= 2);
+        } else {
+            uint16_t lanes[4] = {};
+            memcpy(lanes, outBuf.data(), 8);
+            assert(std::abs((int)(lanes[0] >> 6u) - (int)bC) <= 2);
+            assert(std::abs((int)(lanes[1] >> 6u) - (int)gC) <= 2);
+            assert(std::abs((int)(lanes[2] >> 6u) - (int)rC) <= 2);
+            assert(std::abs((int)(lanes[3] >> 6u) - (int)aC) <= 2);
+        }
+        assert([dev minimumLinearTextureAlignmentForPixelFormat:fmts[i]] >= 64u);
+    }
+    printf("PASS: test_xr10_formats_and_color_helpers (all 4 XR10 formats, views, negative/EDR & extended-sRGB codec)\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -6838,6 +6909,7 @@ int main() {
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
         NMV2_RUN_TEST(test_binary_archives_arc01_to_arc06, dev);
+        NMV2_RUN_TEST(test_xr10_formats_and_color_helpers, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
