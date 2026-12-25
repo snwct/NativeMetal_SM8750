@@ -30,6 +30,7 @@
 #include <pthread.h>
 
 #include "NativeMetalV2FFI.h"
+#import "../NativeMetalColorHelpers.h"
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
@@ -6841,6 +6842,81 @@ static void test_xr10_formats_and_color_helpers(id<MTLDevice> dev) {
     printf("PASS: test_xr10_formats_and_color_helpers (all 4 XR10 formats, views, negative/EDR & extended-sRGB codec)\n");
 }
 
+static void test_ycbcr_color_helpers_and_raw_swizzle(id<MTLDevice> dev) {
+    // 1. Format classifier covers Apple private formats 500..545.
+    assert(nm_v2_color::classifyAppleYcbcrFormat(500u) == nm_v2_color::YcbcrMode::ConvertedRgb8);
+    assert(nm_v2_color::classifyAppleYcbcrFormat(520u) == nm_v2_color::YcbcrMode::ConvertedSrgb8);
+    assert(nm_v2_color::classifyAppleYcbcrFormat(505u) == nm_v2_color::YcbcrMode::ConvertedRgb10);
+    assert(nm_v2_color::classifyAppleYcbcrFormat(540u) == nm_v2_color::YcbcrMode::RawCodes8);
+    assert(nm_v2_color::classifyAppleYcbcrFormat(543u) == nm_v2_color::YcbcrMode::RawCodes10);
+    assert(nm_v2_color::classifyAppleYcbcrFormat((uint64_t)MTLPixelFormatBGRA8Unorm) == nm_v2_color::YcbcrMode::None);
+
+    // 2. BT.709 video-range & full-range 8-bit and 10-bit P010 matrix math.
+    auto evalMat = [](const nm_v2_color::YcbcrMatrixUniform &m, float y, float cb, float cr, float out[3]) {
+        out[0] = m.row0[0] * y + m.row0[1] * cb + m.row0[2] * cr + m.row0[3];
+        out[1] = m.row1[0] * y + m.row1[1] * cb + m.row1[2] * cr + m.row1[3];
+        out[2] = m.row2[0] * y + m.row2[1] * cb + m.row2[2] * cr + m.row2[3];
+    };
+    nm_v2_color::YcbcrMatrixUniform m709v{};
+    nm_v2_color::buildYcbcrToRgbMatrix(nm_v2_color::YcbcrStandard::BT709, false, 8u, 64u, 64u, m709v);
+    float rgb[3] = {};
+    evalMat(m709v, 63.0f / 255.0f, 102.0f / 255.0f, 240.0f / 255.0f, rgb);
+    assert(std::fabs(rgb[0] - 1.0f) < 0.01f && std::fabs(rgb[1]) < 0.01f && std::fabs(rgb[2]) < 0.01f);
+    evalMat(m709v, 235.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, rgb);
+    assert(std::fabs(rgb[0] - 1.0f) < 1e-4f && std::fabs(rgb[1] - 1.0f) < 1e-4f && std::fabs(rgb[2] - 1.0f) < 1e-4f);
+    evalMat(m709v, 16.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, rgb);
+    assert(std::fabs(rgb[0]) < 1e-4f && std::fabs(rgb[1]) < 1e-4f && std::fabs(rgb[2]) < 1e-4f);
+
+    nm_v2_color::YcbcrMatrixUniform m709f{};
+    nm_v2_color::buildYcbcrToRgbMatrix(nm_v2_color::YcbcrStandard::BT709, true, 8u, 64u, 64u, m709f);
+    evalMat(m709f, 63.0f / 255.0f, 102.0f / 255.0f, 240.0f / 255.0f, rgb);
+    assert(std::fabs(rgb[0] - 0.939f) < 0.01f && std::fabs(rgb[1] - 0.061f) < 0.01f && std::fabs(rgb[2] - 0.058f) < 0.01f);
+
+    nm_v2_color::YcbcrMatrixUniform m709p10{};
+    nm_v2_color::buildYcbcrToRgbMatrix(nm_v2_color::YcbcrStandard::BT709, false, 10u, 64u, 64u, m709p10);
+    evalMat(m709p10, (float)(250u << 6) / 65535.0f, (float)(409u << 6) / 65535.0f, (float)(960u << 6) / 65535.0f, rgb);
+    assert(std::fabs(rgb[0] - 1.0f) < 0.01f && std::fabs(rgb[1]) < 0.01f && std::fabs(rgb[2]) < 0.01f);
+
+    // 3. Raw YCbCr format 540 ('420v') remaps Adreno (Y, Cb, Cr) -> Metal (Cr, Y, Cb, 1.0).
+    NSDictionary *p0 = @{
+        (id)kIOSurfacePlaneWidth: @(64),
+        (id)kIOSurfacePlaneHeight: @(64),
+        (id)kIOSurfacePlaneBytesPerElement: @(1),
+        (id)kIOSurfacePlaneBytesPerRow: @(64),
+        (id)kIOSurfacePlaneOffset: @(0),
+        (id)kIOSurfacePlaneSize: @(64 * 64),
+    };
+    NSDictionary *p1 = @{
+        (id)kIOSurfacePlaneWidth: @(32),
+        (id)kIOSurfacePlaneHeight: @(32),
+        (id)kIOSurfacePlaneBytesPerElement: @(2),
+        (id)kIOSurfacePlaneBytesPerRow: @(64),
+        (id)kIOSurfacePlaneOffset: @(64 * 64),
+        (id)kIOSurfacePlaneSize: @(64 * 32),
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth: @(64),
+        (id)kIOSurfaceHeight: @(64),
+        (id)kIOSurfacePixelFormat: @((uint32_t)0x34323076u), // '420v'
+        (id)kIOSurfacePlaneInfo: @[p0, p1],
+    });
+    assert(surf != nullptr);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)540
+                                                                                  width:64
+                                                                                 height:64
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> t540 = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
+    assert(t540 != nil);
+    MTLTextureSwizzleChannels sw = t540.swizzle;
+    assert(sw.red == MTLTextureSwizzleBlue);
+    assert(sw.green == MTLTextureSwizzleRed);
+    assert(sw.blue == MTLTextureSwizzleGreen);
+    assert(sw.alpha == MTLTextureSwizzleOne);
+    CFRelease(surf);
+    printf("PASS: test_ycbcr_color_helpers_and_raw_swizzle (500..545 classifier, BT.709/P010 matrix, 540 CrYCb swizzle)\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -6910,6 +6986,7 @@ int main() {
         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
         NMV2_RUN_TEST(test_binary_archives_arc01_to_arc06, dev);
         NMV2_RUN_TEST(test_xr10_formats_and_color_helpers, dev);
+        NMV2_RUN_TEST(test_ycbcr_color_helpers_and_raw_swizzle, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

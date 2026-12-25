@@ -4058,6 +4058,9 @@ struct NMV2AirInFlightCompile {
     id<MTLLibrary> _srgbResolveLib;
     BOOL _srgbResolveLibFailed;
     NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *_srgbResolvePsos;
+    id<MTLLibrary> _ycbcrConvertLib;
+    BOOL _ycbcrConvertLibFailed;
+    NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *_ycbcrConvertPsos;
     // Tier 2 Argument Buffer global bindless heaps:
     //   SP_BINDLESS_BASE[2] = 65,536 x 64B texture descriptors (4 MiB)
     //   SP_BINDLESS_BASE[3] =  4,096 x 64B sampler descriptors (256 KiB)
@@ -4195,6 +4198,13 @@ struct NMV2AirInFlightCompile {
 - (id<MTLRenderPipelineState>)_linearSrgbResolvePsoForDevice:(id<MTLDevice>)device
                                                  sampleCount:(uint32_t)samples
                                                  pixelFormat:(MTLPixelFormat)fmt;
+- (id<MTLRenderPipelineState>)_ycbcrToRgbPsoForDevice:(id<MTLDevice>)device
+                                          pixelFormat:(MTLPixelFormat)fmt;
+- (BOOL)_runYcbcrToRgbConvertForDevice:(id<MTLDevice>)device
+                                target:(id<MTLTexture>)target
+                             rawSource:(id<MTLTexture>)rawSrc
+                                   pso:(id<MTLRenderPipelineState>)pso
+                                matrix:(const nm_v2_color::YcbcrMatrixUniform &)mat;
 - (NMV2IoSurfaceRoot *)_acquireExistingActiveIoSurfaceRootForPageBase:(uint64_t)pageAlignedBase
                                                         totalPinBytes:(uint64_t)totalPinBytes
                                                           iosurfaceId:(uint32_t)iosurfaceId
@@ -7102,6 +7112,84 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
         _srgbResolvePsos[key] = pso;
     }
     return pso;
+}
+
+- (id<MTLRenderPipelineState>)_ycbcrToRgbPsoForDevice:(id<MTLDevice>)device
+                                          pixelFormat:(MTLPixelFormat)fmt {
+    if (!device) return nil;
+    NSNumber *key = @((uint64_t)fmt);
+    id<MTLLibrary> lib = nil;
+    BOOL libFailed = NO;
+    NMV2_LOCK_RAW(_colorHelperLock) {
+        if (_ycbcrConvertPsos) {
+            id<MTLRenderPipelineState> hit = _ycbcrConvertPsos[key];
+            if (hit) return hit;
+        }
+        lib = _ycbcrConvertLib;
+        libFailed = _ycbcrConvertLibFailed;
+    }
+    if (libFailed) return nil;
+    if (!lib) {
+        NSError *libErr = nil;
+        NSString *src = [NSString stringWithUTF8String:nm_v2_color::kYcbcrToRgbMsl];
+        lib = [device newLibraryWithSource:src options:nil error:&libErr];
+        NMV2_LOCK_RAW(_colorHelperLock) {
+            if (!_ycbcrConvertLib && lib) {
+                _ycbcrConvertLib = lib;
+            } else if (_ycbcrConvertLib) {
+                lib = _ycbcrConvertLib;
+            } else {
+                _ycbcrConvertLibFailed = YES;
+            }
+        }
+        if (!lib) return nil;
+    }
+    id<MTLFunction> vs = [lib newFunctionWithName:@"nm_ycbcr_full_vs"];
+    id<MTLFunction> fs = [lib newFunctionWithName:@"nm_ycbcr_to_rgb_fs"];
+    if (!vs || !fs) return nil;
+    MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+    rpd.vertexFunction = vs;
+    rpd.fragmentFunction = fs;
+    rpd.rasterSampleCount = 1;
+    rpd.colorAttachments[0].pixelFormat = fmt;
+    NSError *psoErr = nil;
+    id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:rpd error:&psoErr];
+    if (!pso) return nil;
+    NMV2_LOCK_RAW(_colorHelperLock) {
+        if (!_ycbcrConvertPsos) {
+            _ycbcrConvertPsos = [[NSMutableDictionary alloc] init];
+        }
+        id<MTLRenderPipelineState> existing = _ycbcrConvertPsos[key];
+        if (existing) return existing;
+        _ycbcrConvertPsos[key] = pso;
+    }
+    return pso;
+}
+
+- (BOOL)_runYcbcrToRgbConvertForDevice:(id<MTLDevice>)device
+                                target:(id<MTLTexture>)target
+                             rawSource:(id<MTLTexture>)rawSrc
+                                   pso:(id<MTLRenderPipelineState>)pso
+                                matrix:(const nm_v2_color::YcbcrMatrixUniform &)mat {
+    if (!device || !target || !rawSrc || !pso) return NO;
+    id<MTLCommandQueue> q = [self _internalUploadQueueForDevice:device];
+    if (!q) return NO;
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    if (!cb) return NO;
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = target;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) return NO;
+    [enc setRenderPipelineState:pso];
+    [enc setFragmentTexture:rawSrc atIndex:0];
+    [enc setFragmentBytes:&mat length:sizeof(mat) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    return ([cb status] == MTLCommandBufferStatusCompleted);
 }
 
 - (void)_armMallocReliefTimerWithDelayNs:(uint64_t)delayNs {
@@ -11243,6 +11331,13 @@ static void nm_v2_register_spi_protocols(void);
     uint32_t _a830UbwcObservedGen;
     NMV2IoSurfaceRoot *_retiredWsLinearRoot;
     NmV2ResourceInfo _retiredWsLinearRes;
+    NMV2Texture *_ycbcrRawSource;
+    NMV2Texture *_ycbcrRenderTarget;
+    id<MTLRenderPipelineState> _ycbcrConvertPso;
+    nm_v2_color::YcbcrMatrixUniform _ycbcrMatrix;
+    uint32_t _ycbcrConvertedSeed;
+    MTLPixelFormat _ycbcrRequestedFormat;
+    NMV2Lock _ycbcrRefreshLock;
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
@@ -15704,7 +15799,11 @@ static BOOL nm_v2_a830_access_texture(NMV2CommandBuffer *cb,
         nm_v2_unmap_tex_swizzle(_swizzle[3], MTLTextureSwizzleAlpha));
 }
 - (MTLTextureType)textureType { return _desc.textureType; }
-- (MTLPixelFormat)pixelFormat { return _isPvrtcEmulated ? _pvrtcRequestedFormat : _desc.pixelFormat; }
+- (MTLPixelFormat)pixelFormat {
+    if (_isPvrtcEmulated) return _pvrtcRequestedFormat;
+    if (_ycbcrRequestedFormat != MTLPixelFormatInvalid) return _ycbcrRequestedFormat;
+    return _desc.pixelFormat;
+}
 - (NSUInteger)width { return _desc.width; }
 - (NSUInteger)height { return _desc.height; }
 - (NSUInteger)depth { return _desc.depth; }
@@ -36529,6 +36628,27 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _csDirtyBufMask |= bit;
     }
 }
+static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture *tex) {
+    if (__builtin_expect(!tex || !tex->_ycbcrRawSource, 1)) return;
+    IOSurfaceRef surf = tex->_iosurface;
+    if (!surf || !tex->_ycbcrRenderTarget || !tex->_ycbcrConvertPso) return;
+    const uint32_t curSeed = IOSurfaceGetSeed(surf);
+    if (__builtin_expect(curSeed == tex->_ycbcrConvertedSeed, 1)) return;
+    NMV2DeviceState *st = nm_v2_state(tex->_device);
+    if (!st) return;
+    NMV2_LOCK_RAW(tex->_ycbcrRefreshLock) {
+        const uint32_t seed2 = IOSurfaceGetSeed(surf);
+        if (seed2 == tex->_ycbcrConvertedSeed) return;
+        if ([st _runYcbcrToRgbConvertForDevice:tex->_device
+                                        target:tex->_ycbcrRenderTarget
+                                     rawSource:tex->_ycbcrRawSource
+                                           pso:tex->_ycbcrConvertPso
+                                        matrix:tex->_ycbcrMatrix]) {
+            tex->_ycbcrConvertedSeed = seed2;
+        }
+    }
+}
+
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
     if (index >= kNMV2MaxTextureSlots) return;
     if (!texture) {
@@ -36541,6 +36661,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
+    nm_v2_refresh_ycbcr_if_needed(t);
     if (!nm_v2_a830_access_texture(_cmdBuf, t, NMV2A830UbwcAccessRead)) {
         return;
     }
@@ -39058,6 +39179,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
+    nm_v2_refresh_ycbcr_if_needed(t);
     if (!nm_v2_a830_access_texture(_cmdBuf, t, NMV2A830UbwcAccessRead)) {
         return;
     }
@@ -39199,6 +39321,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
+    nm_v2_refresh_ycbcr_if_needed(t);
     if (!nm_v2_a830_access_texture(_cmdBuf, t, NMV2A830UbwcAccessRead)) {
         return;
     }
@@ -44460,6 +44583,86 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     return props;
 }
 
+static NMV2Texture *nm_v2_finalize_ycbcr_iosurface_texture(id<MTLDevice> device,
+                                                           NMV2DeviceState *st,
+                                                           NMV2Texture *rawTex,
+                                                           IOSurfaceRef iosurface,
+                                                           NSUInteger plane,
+                                                           uint64_t rawMtlFmt,
+                                                           uint16_t ycbcrFmt,
+                                                           MTLTextureDescriptor *desc,
+                                                           nm_v2_color::YcbcrMode mode) {
+    if (!rawTex || mode == nm_v2_color::YcbcrMode::None) return rawTex;
+    if (mode == nm_v2_color::YcbcrMode::RawCodes8 || mode == nm_v2_color::YcbcrMode::RawCodes10) {
+        // Apple private raw YCbCr codes (540..545) expose (R=Cr, G=Y, B=Cb, A=1.0).
+        // Adreno TPL1 bi-planar YCbCr natively reads (R=Y, G=Cb, B=Cr, A=1.0).
+        rawTex->_swizzle[0] = NM_A740_SWIZ_BLUE;
+        rawTex->_swizzle[1] = NM_A740_SWIZ_RED;
+        rawTex->_swizzle[2] = NM_A740_SWIZ_GREEN;
+        rawTex->_swizzle[3] = NM_A740_SWIZ_ONE;
+        rawTex->_cachedA740DescState.store(0u, std::memory_order_release);
+        return rawTex;
+    }
+    if (!nm_v2_color::isConvertedYcbcrMode(mode) ||
+        !nm_v2_color::gpuYcbcrConvertEnabled() ||
+        !nm_v2_is_strict_ro_texture_usage(desc.usage)) {
+        return rawTex;
+    }
+    const MTLPixelFormat renderFmt = (mode == nm_v2_color::YcbcrMode::ConvertedRgb10)
+        ? MTLPixelFormatRGB10A2Unorm
+        : MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> pso = [st _ycbcrToRgbPsoForDevice:device pixelFormat:renderFmt];
+    if (!pso) {
+        return rawTex;
+    }
+    MTLTextureDescriptor *rtDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:renderFmt
+                                                                                      width:desc.width
+                                                                                     height:desc.height
+                                                                                  mipmapped:NO];
+    rtDesc.storageMode = MTLStorageModePrivate;
+    rtDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    NMV2Texture *renderTarget = (NMV2Texture *)[device newTextureWithDescriptor:rtDesc];
+    if (!renderTarget) return rawTex;
+
+    NMV2Texture *exposedTex = renderTarget;
+    if (mode == nm_v2_color::YcbcrMode::ConvertedSrgb8) {
+        NMV2Texture *srgbView = (NMV2Texture *)[renderTarget newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+        if (!srgbView) return rawTex;
+        exposedTex = srgbView;
+    }
+    nm_v2_init_swizzle_from_channels(desc.swizzle, exposedTex->_swizzle);
+    exposedTex->_cachedA740DescState.store(0u, std::memory_order_release);
+
+    CFTypeRef matrixVal = IOSurfaceCopyValue(iosurface, CFSTR("IOSurfaceYCbCrMatrix"));
+    const nm_v2_color::YcbcrStandard stdKind = nm_v2_color::ycbcrStandardFromCfString(matrixVal);
+    if (matrixVal) CFRelease(matrixVal);
+    const OSType fourcc = IOSurfaceGetPixelFormat(iosurface);
+    const bool fullRange = (ycbcrFmt == NM_FMT_YCBCR_420F || fourcc == 0x78663230u /* 'xf20' */);
+    const uint32_t bits = (ycbcrFmt == NM_FMT_YCBCR_P010) ? 10u : 8u;
+    nm_v2_color::YcbcrMatrixUniform mat{};
+    nm_v2_color::buildYcbcrToRgbMatrix(stdKind, fullRange, bits,
+                                       (uint32_t)desc.width, (uint32_t)desc.height, mat);
+
+    const uint32_t initialSeed = IOSurfaceGetSeed(iosurface);
+    if (![st _runYcbcrToRgbConvertForDevice:device
+                                    target:renderTarget
+                                 rawSource:rawTex
+                                       pso:pso
+                                    matrix:mat]) {
+        return rawTex;
+    }
+    exposedTex->_ycbcrRawSource = rawTex;
+    exposedTex->_ycbcrRenderTarget = renderTarget;
+    exposedTex->_ycbcrConvertPso = pso;
+    exposedTex->_ycbcrMatrix = mat;
+    exposedTex->_ycbcrConvertedSeed = initialSeed;
+    exposedTex->_ycbcrRequestedFormat = (MTLPixelFormat)rawMtlFmt;
+    CFRetain(iosurface);
+    exposedTex->_iosurface = iosurface;
+    exposedTex->_iosurfacePlane = plane;
+    return exposedTex;
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
                                  iosurface:(IOSurfaceRef)iosurface
                                      plane:(NSUInteger)plane {
@@ -44489,11 +44692,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                  surfFourCC == 0x78663230u /* 'xf20' */) ycbcrFmt = NM_FMT_YCBCR_P010;
     }
     const uint64_t rawMtlFmt = (uint64_t)desc.pixelFormat;
-    // Detect explicit bi-planar YCbCr request (invalid/Apple private YCbCr 500..505) vs explicit
+    const nm_v2_color::YcbcrMode ycbcrMode = nm_v2_color::classifyAppleYcbcrFormat(rawMtlFmt);
+    // Detect explicit bi-planar YCbCr request (invalid/Apple private YCbCr 500..545) vs explicit
     // single-plane R8/RG8 views (which AVFoundation/CoreAnimation also use on '420v' IOSurfaces).
     const BOOL bindBiPlanarYCbCr =
         (ycbcrFmt != NM_FMT_NONE) &&
-        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
+        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || ycbcrMode != nm_v2_color::YcbcrMode::None);
 
     // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
     // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
@@ -45264,6 +45468,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 tex->_nonNativeScanout = (!nativeSize && !nm_v2_is_window_server_proc());
             }
             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+            if (bindBiPlanarYCbCr) {
+                return nm_v2_finalize_ycbcr_iosurface_texture(
+                    (id<MTLDevice>)self, st, tex, iosurface, plane, rawMtlFmt, ycbcrFmt, desc, ycbcrMode);
+            }
             return tex;
         }
     }
@@ -45590,6 +45798,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     tex->_xr10FP16 = xr10Panel;
     tex->_gpuReadOnly = activeGpuRo;
     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+    if (bindBiPlanarYCbCr) {
+        return nm_v2_finalize_ycbcr_iosurface_texture(
+            (id<MTLDevice>)self, st, tex, iosurface, plane, rawMtlFmt, ycbcrFmt, desc, ycbcrMode);
+    }
     return tex;
 }
 
