@@ -178,7 +178,8 @@ int main() {
 
         // Restore byte -> must return original key bit-exact.
         mtlb[mut_idx] ^= 0x01u;
-        req.flags = NM_AIR_FLAG_BINDLESS | (with_hash ? NM_AIR_FLAG_VERIFY_MTLB_SHA : 0u);
+        req.flags = static_cast<uint32_t>(NM_AIR_FLAG_BINDLESS) |
+                    (with_hash ? static_cast<uint32_t>(NM_AIR_FLAG_VERIFY_MTLB_SHA) : 0u);
         NmAirCacheKey k_restored{};
         assert(nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_830, &req, &k_restored) == NM_AIR_OK);
         assert(std::memcmp(k_orig.bytes, k_restored.bytes, 32u) == 0);
