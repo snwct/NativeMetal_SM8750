@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -220,14 +222,37 @@ inline enum a6xx_format map_a830_a2d_sp_fmt(enum a6xx_format hw_fmt) {
     return (hw_fmt == FMT6_10_10_10_2_UNORM_DEST) ? FMT6_16_16_16_16_FLOAT : hw_fmt;
 }
 
+inline bool a830_fast_sync_enabled() {
+    static const bool sEnabled = []() {
+        const char *d = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+        if (d && d[0] != '\0' && d[0] != '0') return false;
+        const char *e = std::getenv("NATIVE_METAL_A8XX_FAST_SYNC");
+        if (e && e[0] == '0' && e[1] == '\0') return false;
+        return true;
+    }();
+    return sEnabled;
+}
+
 class Gen8IbWriter {
 public:
-    explicit Gen8IbWriter(const IbLimits &limits) : limits_(limits) {
-        if (limits_.max_dwords_per_ib == 0u) limits_.max_dwords_per_ib = 16384u;
-        if (limits_.max_bo_refs_per_ib == 0u) limits_.max_bo_refs_per_ib = 256u;
-        if (limits_.max_relocs_per_ib == 0u) limits_.max_relocs_per_ib = 1024u;
-        if (limits_.max_segments == 0u) limits_.max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
+    explicit Gen8IbWriter(const IbLimits &limits)
+        : limits_(limits), batch_(owned_batch_) {
+        init_limits();
     }
+
+    Gen8IbWriter(const IbLimits &limits, SegmentedBatch &target_batch)
+        : limits_(limits), batch_(target_batch) {
+        init_limits();
+        batch_.words.clear();
+        batch_.segments.clear();
+        batch_.bo_refs.clear();
+        batch_.relocs.clear();
+        batch_.fences.clear();
+        batch_.ib2_words.clear();
+        batch_.ib2_patches.clear();
+    }
+
+    [[nodiscard]] const uint32_t *words_data() const { return batch_.words.data(); }
 
     [[nodiscard]] uint32_t segment_count() const {
         return static_cast<uint32_t>(batch_.segments.size());
@@ -477,6 +502,44 @@ public:
         return emit_pkt4(reg_lo.reg, v, 2u);
     }
 
+    NmEmitStatus emit_pkt7_load_state6_direct(enum adreno_pm4_type3_packets opcode,
+                                              uint32_t ls0_word,
+                                              const uint8_t *data,
+                                              uint32_t byte_len,
+                                              uint32_t dwords) {
+        const uint32_t pkt_words = 3u + dwords;
+        if (pkt_words > 0x3FFFu || (byte_len > 0u && !data)) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        NmEmitStatus st = claim_words(1u + pkt_words);
+        if (st != NM_EMIT_OK) return st;
+        const size_t base = batch_.words.size();
+        batch_.words.resize(base + 1u + pkt_words);
+        uint32_t *dst = batch_.words.data() + base;
+        dst[0] = pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(pkt_words));
+        dst[1] = ls0_word;
+        dst[2] = 0u;
+        dst[3] = 0u;
+        if (byte_len > 0u) {
+            std::memcpy(dst + 4u, data, byte_len);
+        }
+        const uint32_t total_bytes = dwords * 4u;
+        if (total_bytes > byte_len) {
+            std::memset(reinterpret_cast<uint8_t *>(dst + 4u) + byte_len, 0, total_bytes - byte_len);
+        }
+        return NM_EMIT_OK;
+    }
+
+    // Fast path for pre-validated register-write words replayed from the per-pass SDS dynamic cache.
+    NmEmitStatus emit_reg_words(const uint32_t *words, uint32_t count) {
+        if (count == 0u) return NM_EMIT_OK;
+        if (!words) return NM_EMIT_ERR_INVALID_ARGUMENT;
+        NmEmitStatus st = claim_words(count);
+        if (st != NM_EMIT_OK) return st;
+        batch_.words.insert(batch_.words.end(), words, words + count);
+        return NM_EMIT_OK;
+    }
+
     NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload,
                            uint32_t count) {
         if (count > 0x3FFFu || (count > 0u && !payload)) {
@@ -661,9 +724,38 @@ public:
                                 true);
         }
         constexpr uint32_t kSpStages = NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
+        // resource_hints bitmask contract (shared with metal-plan & ib_writer.cpp):
+        //   bit 0 (1u)   = HAS_TEXTURE
+        //   bit 1 (2u)   = HAS_UBWC
+        //   bit 2 (4u)   = HAS_BUFFER
+        //   bit 3 (8u)   = HAS_HEAP
+        //   bit 4 (16u)  = HAS_UNTRACKED_BUF
+        //   bit 5 (32u)  = PURE_STANDALONE_TEX
+        //   bit 6 (64u)  = INDIRECT_READ (CP_EXEC_CS_INDIRECT / CP_DRAW_INDIRECT reads DDR directly)
+        //   bit 7 (128u) = EXPLICIT_UNTRACKED
+        const bool is_indirect_read = (resource_hints & 64u) != 0u;
+        const bool dst_is_sp_only = (dst_stages != 0u) && ((dst_stages & ~kSpStages) == 0u);
         const bool pure_sp_src =
             (src_stages != 0u) && ((src_stages & ~kSpStages) == 0u) &&
             !any_ccu_dirty && !stale_ccu_color_read_ && !stale_ccu_depth_read_;
+        // A830 FastSync L2-coherent SP-only barrier: non-UBWC shader-to-shader buffer/image
+        // hazards stay coherent inside UCHE L2; emit WFI (+ CP_CCHE_INVALIDATE unless pure
+        // standalone texture-only) instead of full CACHE_CLEAN + CACHE_INVALIDATE7. Keep
+        // dirty_uche_ / stale_uche_read_ intact so any later non-SP consumer or segment close
+        // still flushes UCHE to memory.
+        if (a830_fast_sync_enabled() &&
+            pure_sp_src && dst_is_sp_only &&
+            !dirty_cp_mem_ && !is_indirect_read && !has_ubwc_hint) {
+            NmEmitStatus st = emit_wfi();
+            if (st != NM_EMIT_OK) return st;
+            const bool pure_tex_no_cche =
+                ((resource_hints & 32u) != 0u) && ((resource_hints & (4u | 8u | 16u)) == 0u);
+            if (!pure_tex_no_cche) {
+                st = emit_pkt7(CP_CCHE_INVALIDATE, nullptr, 0u);
+                if (st != NM_EMIT_OK) return st;
+            }
+            return NM_EMIT_OK;
+        }
         const bool do_clean_ccu_color = !pure_sp_src && (dirty_ccu_ || dirty_blit_);
         const bool do_clean_ccu_depth = !pure_sp_src && dirty_ccu_depth_;
         const bool do_inv_ccu_color =
@@ -1177,11 +1269,19 @@ public:
             NmEmitStatus st = close_current_segment(limits_.emit_ib1_preamble, true);
             if (st != NM_EMIT_OK) return st;
         }
-        out = std::move(batch_);
+        if (&out != &batch_) {
+            out = std::move(batch_);
+        }
         return NM_EMIT_OK;
     }
 
 private:
+    void init_limits() {
+        if (limits_.max_dwords_per_ib == 0u) limits_.max_dwords_per_ib = 16384u;
+        if (limits_.max_bo_refs_per_ib == 0u) limits_.max_bo_refs_per_ib = 256u;
+        if (limits_.max_relocs_per_ib == 0u) limits_.max_relocs_per_ib = 1024u;
+        if (limits_.max_segments == 0u) limits_.max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
+    }
     NmEmitStatus claim_words(uint32_t count) {
         if (!segment_open_ || batch_.segments.empty()) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -1363,7 +1463,8 @@ private:
     }
 
     IbLimits limits_;
-    SegmentedBatch batch_;
+    SegmentedBatch owned_batch_;
+    SegmentedBatch &batch_;
     TokenIndex bo_index_;
     PersistentComputeState compute_state_;
     uint32_t active_pass_id_ = 0u;

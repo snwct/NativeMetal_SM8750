@@ -2932,6 +2932,117 @@ NmEmitStatus emit_viewports_scissors_state(Gen8IbWriter &writer,
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 
+    if (count == 1u) {
+        const auto &pl = pls[0];
+        if (pl.viewport_index >= 16u ||
+            !std::isfinite(pl.origin_x) || !std::isfinite(pl.origin_y) ||
+            !std::isfinite(pl.width) || !std::isfinite(pl.height) ||
+            !std::isfinite(pl.znear) || !std::isfinite(pl.zfar)) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        const bool empty_scissor = (pl.scissor_w == 0u || pl.scissor_h == 0u);
+        if (!empty_scissor) {
+            const uint64_t sx1_64 = static_cast<uint64_t>(pl.scissor_x) + pl.scissor_w - 1u;
+            const uint64_t sy1_64 = static_cast<uint64_t>(pl.scissor_y) + pl.scissor_h - 1u;
+            if (pl.scissor_x > 0x3FFFu || pl.scissor_y > 0x3FFFu ||
+                sx1_64 > 0x3FFFu || sy1_64 > 0x3FFFu) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
+            if (max_rt_w > 0u && max_rt_h > 0u) {
+                if (static_cast<uint64_t>(pl.scissor_x) + pl.scissor_w > max_rt_w ||
+                    static_cast<uint64_t>(pl.scissor_y) + pl.scissor_h > max_rt_h) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
+            }
+        }
+        const uint32_t idx = pl.viewport_index;
+        const float xscale = pl.width * 0.5f;
+        const float xoffset = pl.origin_x + xscale;
+        const float yscale = -pl.height * 0.5f;
+        const float yoffset = pl.origin_y + pl.height * 0.5f;
+        uint32_t gbh = 511u;
+        uint32_t gbv = 511u;
+        uint32_t tl_x = 1u, tl_y = 1u, br_x = 0u, br_y = 0u;
+        if (pl.width != 0.0f && pl.height != 0.0f) {
+            if (!std::isfinite(xoffset) || !std::isfinite(yoffset) ||
+                !std::isfinite(xscale) || !std::isfinite(yscale)) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
+            const uint32_t safe_h = calc_guardband_a830(xoffset, xscale);
+            const uint32_t safe_v = calc_guardband_a830(yoffset, yscale);
+            gbh = (pl.guardband_horz && pl.guardband_horz <= 511u) ? std::min(pl.guardband_horz, safe_h) : safe_h;
+            gbv = (pl.guardband_vert && pl.guardband_vert <= 511u) ? std::min(pl.guardband_vert, safe_v) : safe_v;
+            const float vx0 = (pl.width >= 0.0f) ? pl.origin_x : (pl.origin_x + pl.width);
+            const float vx1 = (pl.width >= 0.0f) ? (pl.origin_x + pl.width) : pl.origin_x;
+            const float vy0 = (pl.height >= 0.0f) ? pl.origin_y : (pl.origin_y + pl.height);
+            const float vy1 = (pl.height >= 0.0f) ? (pl.origin_y + pl.height) : pl.origin_y;
+            if (vx1 > 0.0f && vx0 < 16384.0f && vy1 > 0.0f && vy0 < 16384.0f) {
+                int32_t min_x = static_cast<int32_t>(std::floor(std::clamp(vx0, 0.0f, 16383.0f)));
+                int32_t max_x = static_cast<int32_t>(std::ceil(std::clamp(vx1, 0.0f, 16384.0f)));
+                int32_t min_y = static_cast<int32_t>(std::floor(std::clamp(vy0, 0.0f, 16383.0f)));
+                int32_t max_y = static_cast<int32_t>(std::ceil(std::clamp(vy1, 0.0f, 16384.0f)));
+                if (min_x == max_x) max_x += 1;
+                if (min_y == max_y) max_y += 1;
+                min_x = std::clamp(min_x, 0, 16383);
+                min_y = std::clamp(min_y, 0, 16383);
+                max_x = std::clamp(max_x, 1, 16384);
+                max_y = std::clamp(max_y, 1, 16384);
+                if (min_x >= max_x) min_x = max_x - 1;
+                if (min_y >= max_y) min_y = max_y - 1;
+                tl_x = static_cast<uint32_t>(min_x);
+                tl_y = static_cast<uint32_t>(min_y);
+                br_x = static_cast<uint32_t>(max_x - 1);
+                br_y = static_cast<uint32_t>(max_y - 1);
+            }
+        }
+        const bool neg1_to_1 = ((pl.flags & NM_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
+        const float zscale = neg1_to_1 ? (0.5f * (pl.zfar - pl.znear)) : (pl.zfar - pl.znear);
+        const float zoffset = neg1_to_1 ? (0.5f * (pl.znear + pl.zfar)) : pl.znear;
+        const float zmin = std::min(pl.znear, pl.zfar);
+        const float zmax = std::max(pl.znear, pl.zfar);
+        const auto vxoff = GRAS_CL_VIEWPORT_XOFFSET(A8XX, idx, .gras_cl_viewport_xoffset = xoffset);
+        const auto vxsc = GRAS_CL_VIEWPORT_XSCALE(A8XX, idx, .gras_cl_viewport_xscale = xscale);
+        const auto vyoff = GRAS_CL_VIEWPORT_YOFFSET(A8XX, idx, .gras_cl_viewport_yoffset = yoffset);
+        const auto vysc = GRAS_CL_VIEWPORT_YSCALE(A8XX, idx, .gras_cl_viewport_yscale = yscale);
+        const auto vzoff = GRAS_CL_VIEWPORT_ZOFFSET(A8XX, idx, .gras_cl_viewport_zoffset = zoffset);
+        const auto vzsc = GRAS_CL_VIEWPORT_ZSCALE(A8XX, idx, .gras_cl_viewport_zscale = zscale);
+        const auto vp_tl = GRAS_SC_VIEWPORT_SCISSOR_TL(A8XX, idx, .x = tl_x, .y = tl_y);
+        const auto vp_br = GRAS_SC_VIEWPORT_SCISSOR_BR(A8XX, idx, .x = br_x, .y = br_y);
+        const auto vzmin = GRAS_CL_VIEWPORT_ZCLAMP_MIN(A8XX, idx, .gras_cl_viewport_zclamp_min = zmin);
+        const auto vzmax = GRAS_CL_VIEWPORT_ZCLAMP_MAX(A8XX, idx, .gras_cl_viewport_zclamp_max = zmax);
+        const auto rbzmin = RB_VIEWPORT_ZCLAMP_MIN_REG(A8XX, idx, .rb_viewport_zclamp_min_reg = zmin);
+        const auto rbzmax = RB_VIEWPORT_ZCLAMP_MAX_REG(A8XX, idx, .rb_viewport_zclamp_max_reg = zmax);
+        const auto gb = GRAS_CL_GUARDBAND_CLIP_ADJ(A8XX, .horz = gbh, .vert = gbv);
+        const std::pair<uint32_t, uint32_t> bunch[13] = {
+            {vxoff.reg, static_cast<uint32_t>(vxoff.value)},
+            {vxsc.reg, static_cast<uint32_t>(vxsc.value)},
+            {vyoff.reg, static_cast<uint32_t>(vyoff.value)},
+            {vysc.reg, static_cast<uint32_t>(vysc.value)},
+            {vzoff.reg, static_cast<uint32_t>(vzoff.value)},
+            {vzsc.reg, static_cast<uint32_t>(vzsc.value)},
+            {vp_tl.reg, static_cast<uint32_t>(vp_tl.value)},
+            {vp_br.reg, static_cast<uint32_t>(vp_br.value)},
+            {vzmin.reg, static_cast<uint32_t>(vzmin.value)},
+            {vzmax.reg, static_cast<uint32_t>(vzmax.value)},
+            {rbzmin.reg, static_cast<uint32_t>(rbzmin.value)},
+            {rbzmax.reg, static_cast<uint32_t>(rbzmax.value)},
+            {gb.reg, static_cast<uint32_t>(gb.value)},
+        };
+        NmEmitStatus st = writer.emit_context_reg_bunch(bunch, 13u);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t sx0 = empty_scissor ? 1u : pl.scissor_x;
+        const uint32_t sy0 = empty_scissor ? 1u : pl.scissor_y;
+        const uint32_t sx1 = empty_scissor ? 0u : (pl.scissor_x + pl.scissor_w - 1u);
+        const uint32_t sy1 = empty_scissor ? 0u : (pl.scissor_y + pl.scissor_h - 1u);
+        const auto sc_tl = GRAS_SC_SCREEN_SCISSOR_TL(A8XX, idx, .x = sx0, .y = sy0);
+        const auto sc_br = GRAS_SC_SCREEN_SCISSOR_BR(A8XX, idx, .x = sx1, .y = sy1);
+        const uint32_t pair[2] = {
+            static_cast<uint32_t>(sc_tl.value),
+            static_cast<uint32_t>(sc_br.value),
+        };
+        return writer.emit_pkt4(sc_tl.reg, pair, 2u);
+    }
+
     uint32_t gbh = 511u;
     uint32_t gbv = 511u;
     bool contiguous_from_zero = true;
@@ -3442,17 +3553,8 @@ NmEmitStatus emit_graphics_constants(Gen8IbWriter &writer, uint32_t stage, uint3
         .state_block = blk,
         .num_unit = num_vec4s,
     );
-    const uint32_t pkt_words = 3u + dwords;
-    if (pkt_words <= 256u) {
-        uint32_t stack_pkt[256]{};
-        stack_pkt[0] = static_cast<uint32_t>(ls0.value);
-        std::memcpy(stack_pkt + 3u, data, byte_len);
-        return writer.emit_pkt7(pkt_op, stack_pkt, pkt_words);
-    }
-    std::vector<uint32_t> pkt(pkt_words, 0u);
-    pkt[0] = static_cast<uint32_t>(ls0.value);
-    std::memcpy(pkt.data() + 3u, data, byte_len);
-    return writer.emit_pkt7(pkt_op, pkt.data(), pkt_words);
+    return writer.emit_pkt7_load_state6_direct(
+        pkt_op, static_cast<uint32_t>(ls0.value), data, byte_len, dwords);
 }
 
 NmEmitStatus emit_graphics_constants_indirect(Gen8IbWriter &writer, uint32_t stage,

@@ -11170,9 +11170,9 @@ thread_local nm::pm4::SegmentedBatch g_tls_emit_batch;
 thread_local bool g_tls_emit_borrowed = false;
 
 void trim_tls_emit_batch(nm::pm4::SegmentedBatch &batch) {
-    // Cap retained TLS scratch capacity (<= 2 MiB words / 1 MiB IB2) so occasional huge
-    // frames do not pin excess memory permanently on idle threads.
-    if (batch.words.capacity() > 524288u) {
+    // Cap retained TLS scratch capacity (<= 4 MiB words / 1 MiB IB2) so large 3,000-draw
+    // batches do not thrash free/realloc while occasional huge frames stay bounded on idle threads.
+    if (batch.words.capacity() > 1048576u) {
         std::vector<uint32_t>().swap(batch.words);
     }
     if (batch.ib2_words.capacity() > 262144u) {

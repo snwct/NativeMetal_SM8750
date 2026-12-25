@@ -14,6 +14,7 @@
 #include "pm4_a740/ubwc_a830.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -80,6 +81,49 @@ constexpr CpProtectRange kA830ProtectTable[] = {
 
 static_assert(sizeof(kA830ProtectTable) / sizeof(kA830ProtectTable[0]) == 48u,
               "A830 CP_PROTECT_GLOBAL count");
+
+// Compile-time 64 KiB register bitmap (8 KiB table) for O(1) CP_PROTECT checks across all
+// 16-bit PM4 register addresses (0x0000..0xFFFF), eliminating 48-entry linear scans per write.
+constexpr std::array<uint64_t, 1024> build_a830_write_protect_bitmap() {
+    std::array<uint64_t, 1024> bits{};
+    for (const auto &r : kA830ProtectTable) {
+        if (r.start >= 0x10000u) continue;
+        const uint32_t hi = (r.end < 0x10000u) ? r.end : 0xFFFFu;
+        for (uint32_t reg = r.start; reg <= hi; ++reg) {
+            bits[reg >> 6u] |= (uint64_t(1) << (reg & 63u));
+        }
+    }
+    return bits;
+}
+
+constexpr std::array<uint64_t, 1024> kA830WriteProtectBitmap = build_a830_write_protect_bitmap();
+static_assert((kA830WriteProtectBitmap[0x0000u >> 6u] & 1ULL) != 0ULL, "reg 0x0000 protected");
+static_assert((kA830WriteProtectBitmap[0x8600u >> 6u] & 1ULL) != 0ULL, "reg 0x8600 protected");
+static_assert((kA830WriteProtectBitmap[0x8800u >> 6u] & 1ULL) == 0ULL, "reg 0x8800 unprotected");
+
+struct A830SdsDynCacheEntry {
+    bool valid = false;
+    bool binning_only = false;
+    bool ds_is_s8_only = false;
+    bool oq_active = false;
+    uint32_t payload_offset = 0u;
+    uint32_t payload_bytes = 0u;
+    uint64_t eff_sds_va = 0ULL;
+    uint32_t eff_sds_dwords = 0u;
+    uint32_t word_count = 0u;
+    uint32_t words[128]{};
+    uint32_t cull_mode = NM_CULL_NONE;
+    bool front_cw = true;
+    uint32_t vs_sideband_cnt = 0u;
+    uint32_t vs_dp_offset = 0u;
+    uint32_t vs_dp_dwords = 0u;
+    bool bin_vfd_active = false;
+    uint32_t bin_vfd_attr_count = 0u;
+    uint16_t bin_vfd_dst_regid[16]{};
+    bool pipe_has_a2c_or_ss = false;
+    bool pipe_base_late_z = false;
+    bool pipe_emitted_late_z = false;
+};
 
 // Shared validator for explicit UBWC 5.0 plane descriptors used by texture-copy and B2T/T2B blits.
 NmEmitStatus validate_a830_explicit_ubwc5_plane(uint16_t fmt,
@@ -250,6 +294,10 @@ struct A830PassState {
     uint32_t fb_tex_desc_off = 0u;
     uint32_t fb_tex_count = 0u;
     std::vector<uint32_t> *fb_load_offsets = nullptr;
+
+    // 8-slot per-pass SDS dynamic PM4 word cache (zero payload memcpy/packing on repeat binds).
+    A830SdsDynCacheEntry sds_cache[8]{};
+    uint32_t sds_cache_next = 0u;
 };
 
 // OPT-NM1 (Mesa 6faf5977 tu_cmd_buffer.cc:2959-3025): Pack 1..8 non-bindless A8XX_TEX_MEMOBJ
@@ -541,8 +589,11 @@ const CpProtectRange *cp_protect_ranges(size_t *out_count) {
 }
 
 bool is_reg_write_protected(uint32_t reg) {
-    for (const auto &r : kA830ProtectTable) {
-        if (reg >= r.start && reg <= r.end) {
+    if (reg < 0x10000u) {
+        return ((kA830WriteProtectBitmap[reg >> 6u] >> (reg & 63u)) & 1ULL) != 0ULL;
+    }
+    for (size_t i = 35u; i < sizeof(kA830ProtectTable) / sizeof(kA830ProtectTable[0]); ++i) {
+        if (reg >= kA830ProtectTable[i].start && reg <= kA830ProtectTable[i].end) {
             return true;
         }
     }
@@ -585,7 +636,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
     const auto *relocs = reinterpret_cast<const NmRelocEntry *>(batch_bytes + hdr.relocs_offset);
     const auto *fences = reinterpret_cast<const NmFenceDependency *>(batch_bytes + hdr.fences_offset);
 
-    Gen8IbWriter writer(limits);
+    Gen8IbWriter writer(limits, out);
     uint64_t batch_gmem_emitted = 0ULL;
     uint64_t batch_sysmem_emitted = 0ULL;
     uint64_t batch_msaa_gmem_emitted = 0ULL;
@@ -595,8 +646,16 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         writer.add_fence(fences[fi]);
     }
 
-    std::vector<uint32_t> cmd_reloc_start(hdr.command_count, 0u);
-    std::vector<uint32_t> cmd_reloc_count(hdr.command_count, 0u);
+    thread_local std::vector<uint32_t> tls_cmd_reloc_start;
+    thread_local std::vector<uint32_t> tls_cmd_reloc_count;
+    if (tls_cmd_reloc_start.capacity() > 65536u && hdr.command_count <= 4096u) {
+        std::vector<uint32_t>().swap(tls_cmd_reloc_start);
+        std::vector<uint32_t>().swap(tls_cmd_reloc_count);
+    }
+    tls_cmd_reloc_start.assign(hdr.command_count, 0u);
+    tls_cmd_reloc_count.assign(hdr.command_count, 0u);
+    auto &cmd_reloc_start = tls_cmd_reloc_start;
+    auto &cmd_reloc_count = tls_cmd_reloc_count;
     for (uint32_t ri = 0u; ri < hdr.reloc_count; ++ri) {
         const uint32_t ci = relocs[ri].command_index;
         if (ci < hdr.command_count) {
@@ -799,8 +858,6 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         s = writer.emit_pkt4(sc_tl.reg, sc_regs, 2u);
         if (s != NM_EMIT_OK) return s;
 
-        s = writer.emit_wfi();
-        if (s != NM_EMIT_OK) return s;
         const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
         s = writer.emit_pkt7(CP_BLIT, &blit_w, 1u);
         if (s != NM_EMIT_OK) return s;
@@ -916,8 +973,6 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         s = writer.emit_pkt4(sc_tl.reg, sc_regs, 2u);
         if (s != NM_EMIT_OK) return s;
 
-        s = writer.emit_wfi();
-        if (s != NM_EMIT_OK) return s;
         const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
         s = writer.emit_pkt7(CP_BLIT, &blit_w, 1u);
         if (s != NM_EMIT_OK) return s;
@@ -1047,18 +1102,87 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         ? (bin_ext_ptr ? bin_ext_ptr->binning_sds_dwords : inline_bin_sds_dwords)
                         : sds_dwords);
 
+                // Fast path 1: O(1) identical consecutive pipeline bind (payload_offset match avoids memcmp).
                 if (ps.last_pipe_valid &&
                     c.payload_bytes == ps.last_pipe_len &&
                     ps.last_sds_va == eff_sds_va &&
                     ps.last_sds_dwords == eff_sds_dwords &&
-                    std::memcmp(cur_pipe_ptr,
-                                batch_bytes + hdr.payload_offset + ps.last_pipe_off,
-                                c.payload_bytes) == 0) {
+                    (c.payload_offset == ps.last_pipe_off ||
+                     std::memcmp(cur_pipe_ptr,
+                                 batch_bytes + hdr.payload_offset + ps.last_pipe_off,
+                                 c.payload_bytes) == 0)) {
                     if (!record_only) {
                         rs = attach_refs_to(dst_writer, idx);
                         if (rs != NM_EMIT_OK) return rs;
                     }
                     return NM_EMIT_OK;
+                }
+
+                // Fast path 2: 8-slot per-pass SDS dynamic PM4 word cache (zero payload memcpy/packing
+                // when alternating between recently bound SDS pipelines with !reads_fb && !lrz.active).
+                const bool sds_cache_eligible = (eff_sds_va != 0ULL && !reads_fb && !ps.lrz.active);
+                if (sds_cache_eligible) {
+                    const bool oq_active = (!ps.binning_only && ps.oq_slot_idx >= 0);
+                    for (uint32_t ci_slot = 0u; ci_slot < 8u; ++ci_slot) {
+                        const auto &ent = ps.sds_cache[ci_slot];
+                        if (!ent.valid ||
+                            ent.binning_only != ps.binning_only ||
+                            ent.ds_is_s8_only != ps.ds_is_s8_only ||
+                            ent.oq_active != oq_active ||
+                            ent.payload_bytes != c.payload_bytes ||
+                            ent.eff_sds_va != eff_sds_va ||
+                            ent.eff_sds_dwords != eff_sds_dwords) {
+                            continue;
+                        }
+                        if (ent.payload_offset != c.payload_offset &&
+                            std::memcmp(cur_pipe_ptr,
+                                        batch_bytes + hdr.payload_offset + ent.payload_offset,
+                                        c.payload_bytes) != 0) {
+                            continue;
+                        }
+                        if (!record_only) {
+                            rs = dst_writer.ensure_budget(ent.word_count + 8u, n_new_bo, n_rel,
+                                                          NM_IB_SEG_CONTAINS_RENDER_PASS);
+                            if (rs != NM_EMIT_OK) return rs;
+                            rs = attach_refs_to(dst_writer, idx);
+                            if (rs != NM_EMIT_OK) return rs;
+                        }
+                        if (ps.last_sds_va != eff_sds_va || ps.last_sds_dwords != eff_sds_dwords) {
+                            rs = ps.binning_only
+                                ? dst_writer.emit_draw_state_group(0u, eff_sds_va, eff_sds_dwords,
+                                                                   true, false, false)
+                                : dst_writer.emit_draw_state_group(0u, eff_sds_va, eff_sds_dwords);
+                            if (rs != NM_EMIT_OK) return rs;
+                        }
+                        rs = dst_writer.emit_reg_words(ent.words, ent.word_count);
+                        if (rs != NM_EMIT_OK) return rs;
+                        ps.last_sds_va = eff_sds_va;
+                        ps.last_sds_dwords = eff_sds_dwords;
+                        ps.pipe_bound = true;
+                        ps.cur_pipe_reads_fb = false;
+                        ps.cull_mode = ent.cull_mode;
+                        ps.front_cw = ent.front_cw;
+                        ps.vs_sideband_cnt = ent.vs_sideband_cnt;
+                        ps.vs_dp_offset = ent.vs_dp_offset;
+                        ps.vs_dp_dwords = ent.vs_dp_dwords;
+                        ps.bin_vfd_active = ent.bin_vfd_active;
+                        ps.bin_vfd_attr_count = ent.bin_vfd_attr_count;
+                        if (ent.bin_vfd_active) {
+                            std::memcpy(ps.bin_vfd_dst_regid, ent.bin_vfd_dst_regid,
+                                        sizeof(ps.bin_vfd_dst_regid));
+                        }
+                        ps.pipe_has_a2c_or_ss = ent.pipe_has_a2c_or_ss;
+                        ps.pipe_base_late_z = ent.pipe_base_late_z;
+                        ps.pipe_emitted_late_z = ent.pipe_emitted_late_z;
+                        ps.last_pipe_valid = true;
+                        ps.last_pipe_off = c.payload_offset;
+                        ps.last_pipe_len = c.payload_bytes;
+                        ps.last_dbias_valid = false;
+                        ps.last_pf_valid = false;
+                        ps.last_vi_valid = false;
+                        ps.last_vs_dp_valid = false;
+                        return NM_EMIT_OK;
+                    }
                 }
 
                 NmRenderPipelineMrtExtPayload mrt_ext{};
@@ -1096,6 +1220,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                            NM_BIN_VFD_SIDEBAND_MASK)
                         : compute_vs_sideband_cnt(rp_pl);
 
+                uint32_t dyn_words_start = UINT32_MAX;
                 if (ps.binning_only) {
                     if (eff_sds_va != 0ULL) {
                         if (ps.last_sds_va != eff_sds_va || ps.last_sds_dwords != eff_sds_dwords) {
@@ -1104,6 +1229,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                                                   /*sysmem=*/false);
                             if (rs != NM_EMIT_OK) return rs;
                         }
+                        dyn_words_start = dst_writer.word_count();
                         rs = emit_render_pipeline_state_binning_dynamic(
                             dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr,
                             eff_vs_sideband_cnt);
@@ -1126,6 +1252,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         rs = dst_writer.emit_draw_state_group(0u, eff_sds_va, eff_sds_dwords);
                         if (rs != NM_EMIT_OK) return rs;
                     }
+                    dyn_words_start = dst_writer.word_count();
                     rs = emit_render_pipeline_state_dynamic(
                         dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
                     if (rs != NM_EMIT_OK) return rs;
@@ -1251,6 +1378,43 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 ps.last_pf_valid = false;
                 ps.last_vi_valid = false;
                 ps.last_vs_dp_valid = false;
+                if (sds_cache_eligible && dyn_words_start != UINT32_MAX) {
+                    const uint32_t dyn_words_end = dst_writer.word_count();
+                    if (dyn_words_end >= dyn_words_start) {
+                        const uint32_t dyn_cnt = dyn_words_end - dyn_words_start;
+                        if (dyn_cnt <= 128u) {
+                            auto &ent = ps.sds_cache[ps.sds_cache_next & 7u];
+                            ps.sds_cache_next += 1u;
+                            ent.valid = true;
+                            ent.binning_only = ps.binning_only;
+                            ent.ds_is_s8_only = ps.ds_is_s8_only;
+                            ent.oq_active = (!ps.binning_only && ps.oq_slot_idx >= 0);
+                            ent.payload_offset = c.payload_offset;
+                            ent.payload_bytes = c.payload_bytes;
+                            ent.eff_sds_va = eff_sds_va;
+                            ent.eff_sds_dwords = eff_sds_dwords;
+                            ent.word_count = dyn_cnt;
+                            if (dyn_cnt > 0u) {
+                                std::memcpy(ent.words, dst_writer.words_data() + dyn_words_start,
+                                            static_cast<size_t>(dyn_cnt) * sizeof(uint32_t));
+                            }
+                            ent.cull_mode = ps.cull_mode;
+                            ent.front_cw = ps.front_cw;
+                            ent.vs_sideband_cnt = ps.vs_sideband_cnt;
+                            ent.vs_dp_offset = ps.vs_dp_offset;
+                            ent.vs_dp_dwords = ps.vs_dp_dwords;
+                            ent.bin_vfd_active = ps.bin_vfd_active;
+                            ent.bin_vfd_attr_count = ps.bin_vfd_attr_count;
+                            if (ent.bin_vfd_active) {
+                                std::memcpy(ent.bin_vfd_dst_regid, ps.bin_vfd_dst_regid,
+                                            sizeof(ent.bin_vfd_dst_regid));
+                            }
+                            ent.pipe_has_a2c_or_ss = ps.pipe_has_a2c_or_ss;
+                            ent.pipe_base_late_z = ps.pipe_base_late_z;
+                            ent.pipe_emitted_late_z = ps.pipe_emitted_late_z;
+                        }
+                    }
+                }
                 return NM_EMIT_OK;
             }
 
@@ -1263,21 +1427,28 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const uint8_t *cur_vp_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
                 if (ps.last_vp_valid &&
                     c.payload_bytes == ps.last_vp_len &&
-                    std::memcmp(cur_vp_ptr,
-                                batch_bytes + hdr.payload_offset + ps.last_vp_off,
-                                c.payload_bytes) == 0) {
+                    (c.payload_offset == ps.last_vp_off ||
+                     std::memcmp(cur_vp_ptr,
+                                 batch_bytes + hdr.payload_offset + ps.last_vp_off,
+                                 c.payload_bytes) == 0)) {
                     return NM_EMIT_OK;
                 }
                 const uint32_t count =
                     c.payload_bytes / static_cast<uint32_t>(sizeof(NmViewportScissorPayload));
                 if (count == 0u || count > 16u) return NM_EMIT_ERR_INVALID_ARGUMENT;
-                NmViewportScissorPayload vps[16]{};
-                std::memcpy(vps, cur_vp_ptr, c.payload_bytes);
                 if (!record_only) {
                     rs = dst_writer.ensure_budget(32u * count + 16u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                rs = emit_viewports_scissors_state(dst_writer, vps, count, ps.rt_w, ps.rt_h);
+                if (count == 1u) {
+                    NmViewportScissorPayload vp;
+                    std::memcpy(&vp, cur_vp_ptr, sizeof(vp));
+                    rs = emit_viewports_scissors_state(dst_writer, &vp, 1u, ps.rt_w, ps.rt_h);
+                } else {
+                    NmViewportScissorPayload vps[16];
+                    std::memcpy(vps, cur_vp_ptr, c.payload_bytes);
+                    rs = emit_viewports_scissors_state(dst_writer, vps, count, ps.rt_w, ps.rt_h);
+                }
                 if (rs != NM_EMIT_OK) return rs;
                 ps.last_vp_valid = true;
                 ps.last_vp_off = c.payload_offset;
@@ -3054,11 +3225,25 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     scratch_lim.emit_ib1_preamble = false;
                     scratch_lim.skip_reloc_tables = true;
 
+                    // Reuse thread-local scratch batches for GMEM binning/body recording to
+                    // eliminate ~1-2 MiB/submit heap reallocations on high-draw GMEM passes.
+                    thread_local SegmentedBatch tls_a830_bin_batch;
+                    thread_local SegmentedBatch tls_a830_body_batch;
+                    auto trim_scratch = [](SegmentedBatch &b) {
+                        if (b.words.capacity() > 1048576u) std::vector<uint32_t>().swap(b.words);
+                        if (b.ib2_words.capacity() > 262144u) std::vector<uint32_t>().swap(b.ib2_words);
+                        if (b.bo_refs.capacity() > 4096u) decltype(b.bo_refs)().swap(b.bo_refs);
+                        if (b.relocs.capacity() > 8192u) decltype(b.relocs)().swap(b.relocs);
+                    };
+                    trim_scratch(tls_a830_bin_batch);
+                    trim_scratch(tls_a830_body_batch);
+
                     // Record HW VSC binning body (VS-only, FS disabled) across all fused spans.
-                    SegmentedBatch bin_batch{};
+                    SegmentedBatch &bin_batch = tls_a830_bin_batch;
+                    bin_batch.words.clear();
                     A830PassState bin_pstate{};
                     if (run_hw_vsc) {
-                        Gen8IbWriter bin_scratch(scratch_lim);
+                        Gen8IbWriter bin_scratch(scratch_lim, bin_batch);
                         st = bin_scratch.ensure_budget(
                             scratch_lim.max_dwords_per_ib > 16u ? (scratch_lim.max_dwords_per_ib - 16u) : 0u,
                             0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS);
@@ -3091,11 +3276,12 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     // Record GMEM tile draw body once across all fused spans (capturing SB6_FS_TEX
                     // reload points after every framebuffer-fetch pipeline bind so SP_UPDATE_CNTL
                     // never drops the load).
-                    SegmentedBatch body_batch{};
+                    SegmentedBatch &body_batch = tls_a830_body_batch;
+                    body_batch.words.clear();
                     A830PassState body_pstate{};
                     std::vector<uint32_t> fb_load_offsets;
                     {
-                        Gen8IbWriter body_scratch(scratch_lim);
+                        Gen8IbWriter body_scratch(scratch_lim, body_batch);
                         st = body_scratch.ensure_budget(
                             scratch_lim.max_dwords_per_ib > 16u ? (scratch_lim.max_dwords_per_ib - 16u) : 0u,
                             0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS);
@@ -4346,10 +4532,16 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         cur_d += chunk;
                         rem -= chunk;
                     }
-                    st = writer.ensure_budget(24u, 0u, 0u, NM_IB_SEG_CONTAINS_BLIT);
-                    if (st != NM_EMIT_OK) return st;
-                    st = writer.emit_barrier(true, true, true);
-                    if (st != NM_EMIT_OK) return st;
+                    const bool next_handles_barrier =
+                        (rem == 0ULL) &&
+                        ((ci + 1u == hdr.command_count) ||
+                         (commands[ci + 1u].opcode == NM_CMD_BARRIER));
+                    if (!next_handles_barrier) {
+                        st = writer.ensure_budget(24u, 0u, 0u, NM_IB_SEG_CONTAINS_BLIT);
+                        if (st != NM_EMIT_OK) return st;
+                        st = writer.emit_barrier(true, true, true);
+                        if (st != NM_EMIT_OK) return st;
+                    }
                     if (rem > 0ULL) {
                         st = emit_m2m_span(cur_s, cur_d, rem);
                         if (st != NM_EMIT_OK) return st;

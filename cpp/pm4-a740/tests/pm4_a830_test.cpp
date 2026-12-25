@@ -515,6 +515,19 @@ void test_cp_protect_and_pvtmem_helpers() {
     assert(nm::pm4::a830::is_reg_write_protected(0x8600u));
     assert(nm::pm4::a830::is_reg_read_protected(0x8600u));
 
+    // Exhaustive equivalence check: O(1) CP_PROTECT write bitmap must match cp_protect_ranges
+    // across the entire 18-bit register address space [0, 0x3FFFF].
+    for (uint32_t r = 0u; r < 0x40000u; ++r) {
+        bool ref_wp = false;
+        for (size_t i = 0u; i < count; ++i) {
+            if (r >= ranges[i].start && r <= ranges[i].end) {
+                ref_wp = true;
+                break;
+            }
+        }
+        assert(nm::pm4::a830::is_reg_write_protected(r) == ref_wp);
+    }
+
     // QCTDD10982019 (a8xx_gen1): per-wave doubles per-SP pvtmem size.
     assert(nm::pm4::a830::min_pvtmem_per_sp_bytes(0u, false) == 0u);
     assert(nm::pm4::a830::min_pvtmem_per_sp_bytes(512u, false) == 2097152u);  // 2 MiB
@@ -6086,6 +6099,233 @@ void test_a830_audit_p0_p1_regressions() {
     std::printf("PASS: test_a830_audit_p0_p1_regressions (P0-05..11 + P1-01/02/04/11 all green)\n");
 }
 
+void test_a830_fastsync_and_sds_dyn_cache() {
+    constexpr uint64_t kGen = 77ULL;
+    NmPm4EmitConfig cfg{};
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+    cfg.max_dwords_per_ib = 65536u;
+    cfg.max_bo_refs_per_ib = 1024u;
+    cfg.max_relocs_per_ib = 1024u;
+
+    auto count_events = [](const uint32_t *words, uint32_t n,
+                           uint32_t &cc, uint32_t &ci, uint32_t &cche, uint32_t &wfi) {
+        cc = ci = cche = wfi = 0u;
+        uint32_t i = 0u;
+        while (i < n) {
+            const uint32_t h = words[i];
+            const uint32_t type = (h >> 28u) & 0xFu;
+            if (type == 4u) {
+                i += 1u + (h & 0x7Fu);
+            } else if (type == 7u) {
+                const uint32_t op = (h >> 16u) & 0x7Fu;
+                const uint32_t cnt = h & 0x7FFFu;
+                if (op == CP_WAIT_FOR_IDLE) ++wfi;
+                else if (op == CP_CCHE_INVALIDATE) ++cche;
+                else if (op == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < n) {
+                    const uint32_t ev = words[i + 1u] & 0xFFu;
+                    if (ev == CACHE_CLEAN) ++cc;
+                    else if (ev == CACHE_INVALIDATE7) ++ci;
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+    };
+
+    // 1. A830 FastSync SP-only non-UBWC barrier vs INDIRECT_READ / HAS_UBWC / EXPLICIT_UNTRACKED.
+    auto run_cs_barrier_case = [&](uint32_t hints, uint32_t &cc, uint32_t &ci, uint32_t &cche, uint32_t &wfi) {
+        struct { uint32_t w[18]; } refl{};
+        refl.w[0] = 2u; refl.w[2] = 1u; refl.w[3] = 0x1Eu;
+        refl.w[4] = 0xFCu; refl.w[5] = 0xFCu; refl.w[6] = 0xFCu;
+        refl.w[7] = 0xFCu; refl.w[8] = 0xFCu; refl.w[9] = 4u; refl.w[10] = 4u;
+        std::vector<uint8_t> pl;
+        std::vector<NmCommandRecord> cmds;
+        NmResourceDescriptor cs_res = make_res(10ULL, NM_RES_BUFFER, 0x30000000ULL, 4096u, kGen);
+
+        NmCommandRecord bind{};
+        bind.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+        bind.inline_args[0] = 0x30000000ULL;
+        bind.inline_args[1] = 8u;
+        bind.inline_args[2] = 4u;
+        bind.inline_args[4] = 1u;
+        bind.resource_start = 0u;
+        bind.resource_count = 1u;
+        append_payload(pl, &refl, sizeof(refl), &bind.payload_offset, &bind.payload_bytes);
+        cmds.push_back(bind);
+
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            if (d > 0u) {
+                NmCommandRecord bar{};
+                bar.opcode = NM_CMD_BARRIER;
+                bar.flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+                bar.inline_args[0] = NM_STAGE_COMPUTE;
+                bar.inline_args[1] = NM_STAGE_COMPUTE;
+                bar.inline_args[2] = hints;
+                cmds.push_back(bar);
+            }
+            NmCommandRecord disp{};
+            disp.opcode = NM_CMD_DISPATCH_COMPUTE;
+            disp.inline_args[0] = (1ULL << 32u) | 64ULL;
+            disp.inline_args[1] = 1ULL;
+            disp.inline_args[2] = (1ULL << 32u) | 64ULL;
+            disp.inline_args[3] = 1ULL;
+            disp.inline_args[4] = 0x31000000ULL;
+            cmds.push_back(disp);
+        }
+        const auto batch = build_batch(kGen, cmds, {cs_res}, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &res) == NM_EMIT_OK);
+        count_events(res.words, res.word_count, cc, ci, cche, wfi);
+        nm_pm4_a740_result_free(&res);
+    };
+
+    uint32_t cc = 0u, ci = 0u, cche = 0u, wfi = 0u;
+    // Buffer SP->SP barrier (hint=4u): 3 mid-batch barriers use WFI + CP_CCHE_INVALIDATE, 0 mid-batch CC/CI;
+    // trailing segment close preserves dirty_uche_ and emits exactly 1 CACHE_CLEAN.
+    run_cs_barrier_case(4u, cc, ci, cche, wfi);
+    assert(cc == 1u);
+    assert(ci == 1u); // Only segment preamble/epilogue invalidate if any, never 3 mid-batch CI.
+    assert(cche == 3u);
+
+    // Pure standalone non-UBWC texture SP->SP barrier (hint=32u): WFI only, 0 CCHE_INVALIDATE.
+    run_cs_barrier_case(32u, cc, ci, cche, wfi);
+    assert(cc == 1u);
+    assert(cche == 0u);
+
+    // INDIRECT_READ (hint=64u): MUST NOT take FastSync; emits full CACHE_CLEAN on all 3 barriers (+1 epilogue).
+    run_cs_barrier_case(4u | 64u, cc, ci, cche, wfi);
+    assert(cc >= 4u);
+
+    // HAS_UBWC (hint=2u) and EXPLICIT_UNTRACKED (hint=128u): MUST keep full CACHE_CLEAN + CACHE_INVALIDATE7.
+    run_cs_barrier_case(2u, cc, ci, cche, wfi);
+    assert(cc >= 4u && ci >= 3u);
+    run_cs_barrier_case(128u, cc, ci, cche, wfi);
+    assert(cc >= 4u && ci >= 3u);
+
+    // 2. A830 SDS dynamic cache parity: alternating binds of PSO A / PSO B produce bit-identical
+    //    PM4 word spans on cached replay (#2/#3) vs initial miss (#0/#1).
+    {
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp.render_width = 256u;
+        rp.render_height = 256u;
+        rp.color_count = 1u;
+        rp.sample_count = 1u;
+        rp.colors[0].va = 0x10000000ULL;
+        rp.colors[0].width = 256u;
+        rp.colors[0].height = 256u;
+        rp.colors[0].stride_bytes = 256u * 4u;
+        rp.colors[0].size_bytes = 256u * 256u * 4u;
+        rp.colors[0].pixel_format = NM_FMT_RGBA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+
+        NmRenderPipelinePayload psoA{};
+        psoA.vs_va = 0x20000000ULL; psoA.vs_instrlen = 2u; psoA.vs_constlen_vec4s = 4u; psoA.vs_full_regs = 2u; psoA.vs_branchstack = 1u;
+        psoA.fs_va = 0x20010000ULL; psoA.fs_instrlen = 2u; psoA.fs_constlen_vec4s = 4u; psoA.fs_full_regs = 2u; psoA.fs_branchstack = 1u;
+        psoA.vfd_vertex_regid = 0u; psoA.vfd_instance_regid = 0xFCu; psoA.pos_loc = 0u; psoA.psize_loc = 255u;
+        psoA.vs_out_count = 1u; psoA.vpc_stride = 4u; psoA.ps_ij_persp_pixel_regid = 0xFCu; psoA.ps_output_regid = 0u;
+        psoA.mrt0_format = NM_FMT_RGBA8_UNORM; psoA.sample_count = 1u; psoA.color_write_mask = 0xFu;
+        psoA.cull_mode = NM_CULL_NONE;
+
+        NmRenderPipelinePayload psoB = psoA;
+        psoB.cull_mode = NM_CULL_BACK;
+
+        NmViewportScissorPayload vp{};
+        vp.width = 256.0f; vp.height = 256.0f; vp.zfar = 1.0f; vp.scissor_w = 256u; vp.scissor_h = 256u; vp.viewport_count = 1u;
+
+        std::vector<uint8_t> pl;
+        std::vector<NmCommandRecord> cmds;
+        NmCommandRecord bp{};
+        bp.opcode = NM_CMD_BEGIN_PASS; bp.pass_id = 1u; bp.inline_args[0] = 1u;
+        append_payload(pl, &rp, sizeof(rp), &bp.payload_offset, &bp.payload_bytes);
+        cmds.push_back(bp);
+
+        NmCommandRecord sv{};
+        sv.opcode = NM_CMD_SET_VIEWPORT_SCISSOR; sv.pass_id = 1u;
+        append_payload(pl, &vp, sizeof(vp), &sv.payload_offset, &sv.payload_bytes);
+        cmds.push_back(sv);
+
+        NmRenderPipelinePayload psoC = psoA;
+        psoC.cull_mode = NM_CULL_FRONT;
+
+        uint32_t offA = 0u, lenA = 0u, offB = 0u, lenB = 0u, offC = 0u, lenC = 0u;
+        append_payload(pl, &psoA, sizeof(psoA), &offA, &lenA);
+        append_payload(pl, &psoB, sizeof(psoB), &offB, &lenB);
+        append_payload(pl, &psoC, sizeof(psoC), &offC, &lenC);
+
+        // Warmup draw with PSO C so one-time first-draw VFD offset state is already initialized,
+        // then emit A (miss), B (miss), A (SDS cache hit), B (SDS cache hit).
+        for (uint32_t k = 0u; k < 5u; ++k) {
+            NmCommandRecord sp{};
+            sp.opcode = NM_CMD_BIND_RENDER_PIPELINE; sp.pass_id = 1u;
+            if (k == 0u) {
+                sp.inline_args[2] = 0x22000200ULL;
+                sp.inline_args[3] = 16u;
+                sp.payload_offset = offC;
+                sp.payload_bytes = lenC;
+            } else {
+                const uint32_t ab = (k - 1u) & 1u;
+                sp.inline_args[2] = 0x22000000ULL + (ab ? 256ULL : 0ULL);
+                sp.inline_args[3] = 16u;
+                sp.payload_offset = ab ? offB : offA;
+                sp.payload_bytes = ab ? lenB : lenA;
+            }
+            cmds.push_back(sp);
+
+            NmCommandRecord dr{};
+            dr.opcode = NM_CMD_DRAW_PRIMITIVES; dr.pass_id = 1u;
+            dr.inline_args[0] = NM_PRIM_TRIANGLE_LIST; dr.inline_args[1] = 3ULL << 32u; dr.inline_args[2] = 1ULL;
+            cmds.push_back(dr);
+        }
+        NmCommandRecord ep{};
+        ep.opcode = NM_CMD_END_PASS; ep.pass_id = 1u; ep.inline_args[0] = 1u;
+        cmds.push_back(ep);
+
+        const auto batch = build_batch(kGen, cmds, {}, {}, {}, pl);
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &res) == NM_EMIT_OK);
+
+        // Locate all 4 A/B CP_SET_DRAW_STATE packets (ignoring warmup C at 0x22000200) and verify
+        // that the word span from CP_SET_DRAW_STATE to CP_DRAW_INDX_OFFSET is bit-identical for
+        // A miss vs A hit (0 == 2) and B miss vs B hit (1 == 3).
+        std::vector<uint32_t> sds_pos, draw_pos;
+        uint32_t i = 0u;
+        while (i < res.word_count) {
+            const uint32_t h = res.words[i];
+            const uint32_t type = (h >> 28u) & 0xFu;
+            if (type == 4u) {
+                i += 1u + (h & 0x7Fu);
+            } else if (type == 7u) {
+                const uint32_t op = (h >> 16u) & 0x7Fu;
+                const uint32_t cnt = h & 0x7FFFu;
+                if (op == CP_SET_DRAW_STATE && cnt >= 3u && i + 2u < res.word_count &&
+                    (res.words[i + 2u] == 0x22000000u || res.words[i + 2u] == 0x22000100u)) {
+                    sds_pos.push_back(i);
+                } else if (op == CP_DRAW_INDX_OFFSET) {
+                    draw_pos.push_back(i);
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        assert(sds_pos.size() == 4u && draw_pos.size() == 5u);
+        for (size_t pair = 0u; pair < 2u; ++pair) {
+            const uint32_t len0 = draw_pos[pair + 1u] - sds_pos[pair];
+            const uint32_t len2 = draw_pos[pair + 3u] - sds_pos[pair + 2u];
+            assert(len0 == len2 && len0 > 10u);
+            assert(std::memcmp(res.words + sds_pos[pair], res.words + sds_pos[pair + 2u],
+                               len0 * sizeof(uint32_t)) == 0);
+        }
+        nm_pm4_a740_result_free(&res);
+    }
+
+    std::printf("PASS: test_a830_fastsync_and_sds_dyn_cache (FastSync SP/Ind/UBWC + SDS cache bit-exact parity)\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6112,6 +6352,7 @@ int main(int argc, char **argv) {
     test_a830_optc_fusion_clip_concurrent_resolve_and_fast_chain(rd_opt);
     test_a830_vfd_int_to_float_convert();
     test_a830_audit_p0_p1_regressions();
+    test_a830_fastsync_and_sds_dyn_cache();
     std::printf("PASS: pm4_a830_test (all Phase 2 + Phase 3 + Phase 4A + Phase 4B + Phase 5 + Pre-PR OPT-C/clip/concurrent-resolve/fast-chain Gen8 assertions passed)\n");
     return 0;
 }
