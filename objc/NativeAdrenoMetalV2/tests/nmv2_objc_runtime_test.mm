@@ -5648,11 +5648,31 @@ static void test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface(id<MTLDevi
         assert(optInSharedRt != nil);
         assert(nm_v2_host_test_texture_layout(optInSharedRt) == NM_LAYOUT_UBWC_4);
 
+        // Shared RT with MTLTextureUsagePixelFormatView must NOT be promoted to UBWC_4 because
+        // cross-format/cross-channel views (e.g. RGBA8 -> R32Uint / BGRA8) are UBWC-incompatible.
+        MTLTextureDescriptor *sharedViewRtDesc = [sharedRtDesc copy];
+        sharedViewRtDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        id<MTLTexture> sharedViewRt = [dev newTextureWithDescriptor:sharedViewRtDesc];
+        assert(sharedViewRt != nil);
+        assert(nm_v2_host_test_texture_layout(sharedViewRt) == NM_LAYOUT_LINEAR);
+
+        MTLHeapDescriptor *shd = [[MTLHeapDescriptor alloc] init];
+        shd.size = 2 * 1024 * 1024;
+        shd.storageMode = MTLStorageModeShared;
+        id<MTLHeap> optInSharedHeap = [dev newHeapWithDescriptor:shd];
+        assert(optInSharedHeap != nil);
+        id<MTLTexture> heapSharedViewRt = [optInSharedHeap newTextureWithDescriptor:sharedViewRtDesc];
+        assert(heapSharedViewRt != nil);
+        assert(nm_v2_host_test_texture_layout(heapSharedViewRt) == NM_LAYOUT_LINEAR);
+
         unsetenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
         (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_750);
         id<MTLTexture> a750SharedRt = [dev newTextureWithDescriptor:sharedRtDesc];
         assert(a750SharedRt != nil);
         assert(nm_v2_host_test_texture_layout(a750SharedRt) == NM_LAYOUT_UBWC_4);
+        id<MTLTexture> a750SharedViewRt = [dev newTextureWithDescriptor:sharedViewRtDesc];
+        assert(a750SharedViewRt != nil);
+        assert(nm_v2_host_test_texture_layout(a750SharedViewRt) != NM_LAYOUT_UBWC_4);
 
         (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_740);
     }

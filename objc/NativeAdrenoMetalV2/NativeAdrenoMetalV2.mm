@@ -18358,7 +18358,9 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     const BOOL allowSharedStorageUbwc =
         nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_SHARED_RT_UBWC_DEFAULT);
     const BOOL sharedRtAllowed =
-        (nm_v2_shared_rt_ubwc_allowed(chipId) && isCpuAccessibleMode &&
+        (nm_v2_shared_rt_ubwc_allowed(chipId) && !nm_v2_is_window_server_proc() &&
+         isCpuAccessibleMode &&
+         ((usage & MTLTextureUsagePixelFormatView) == 0) &&
          (allowSharedStorageUbwc ? (isRt || isStorage) : isRt));
     if (nm_gpu_profile_supports(nm_v2_gpu_profile(chipId), NM_GPU_SUPPORT_UBWC_DIRECT) &&
         mips == 1 && slices == 1 &&
@@ -18531,7 +18533,9 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
     const BOOL isPrivOrMem =
         (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless);
     const BOOL isSharedAllowed =
-        (nm_v2_shared_rt_ubwc_allowed(chipId) && nm_v2_cpu_accessible_storage(desc.storageMode));
+        (nm_v2_shared_rt_ubwc_allowed(chipId) && !nm_v2_is_window_server_proc() &&
+         nm_v2_cpu_accessible_storage(desc.storageMode) &&
+         ((desc.usage & MTLTextureUsagePixelFormatView) == 0));
     const BOOL allowMultiSliceDepthUbwc =
         (slices > 1 && slices <= 2048 && nm_v2_depth_array_ubwc_enabled() &&
          desc.textureType == MTLTextureType2DArray &&
@@ -43364,6 +43368,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     const BOOL isSharedRtUbwc =
         (nm_v2_shared_rt_ubwc_allowed(chipId) && !nm_v2_is_window_server_proc() &&
          isCpuAccessibleTex &&
+         ((desc.usage & MTLTextureUsagePixelFormatView) == 0) &&
          ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0 || isDepthStencil));
     // v329: Promote large (>= 128 KiB) power-of-two single-mip/single-slice Shared 2D ShaderRead
     // textures (e.g. SNL volumetric noise/cloud 512x512/512x256 RGBA8 & 256x512/128x1024 R8 LUTs)
