@@ -34,44 +34,14 @@ uint32_t a830_gmem_format_cpp(uint16_t fmt) {
     return nm::pm4::a830::a830_pixel_format_bpp(fmt);
 }
 
-bool a830_is_pure_uint(uint16_t fmt) {
-    switch (fmt) {
-        case NM_FMT_R8_UINT:
-        case NM_FMT_R16_UINT:
-        case NM_FMT_RG8_UINT:
-        case NM_FMT_R32_UINT:
-        case NM_FMT_RG16_UINT:
-        case NM_FMT_RGBA8_UINT:
-        case NM_FMT_RGB10A2_UINT:
-        case NM_FMT_RG32_UINT:
-        case NM_FMT_RGBA16_UINT:
-        case NM_FMT_RGBA32_UINT:
-            return true;
-        default:
-            return false;
-    }
-}
-
-bool a830_is_pure_sint(uint16_t fmt) {
-    switch (fmt) {
-        case NM_FMT_R8_SINT:
-        case NM_FMT_R16_SINT:
-        case NM_FMT_RG8_SINT:
-        case NM_FMT_R32_SINT:
-        case NM_FMT_RG16_SINT:
-        case NM_FMT_RGBA8_SINT:
-        case NM_FMT_RG32_SINT:
-        case NM_FMT_RGBA16_SINT:
-        case NM_FMT_RGBA32_SINT:
-            return true;
-        default:
-            return false;
-    }
-}
-
-bool a830_is_pure_int(uint16_t fmt) {
-    return a830_is_pure_uint(fmt) || a830_is_pure_sint(fmt);
-}
+using nm::pm4::a830::a830_extract_stencil_actions;
+using nm::pm4::a830::a830_is_pure_int;
+using nm::pm4::a830::a830_is_pure_sint;
+using nm::pm4::a830::a830_is_pure_uint;
+using nm::pm4::a830::a830_map_compare_func;
+using nm::pm4::a830::a830_map_depth_fmt;
+using nm::pm4::a830::a830_map_samples;
+using nm::pm4::a830::a830_map_stencil_op;
 
 enum a6xx_format a830_map_color_fmt(uint16_t fmt, enum a3xx_color_swap &swap, bool &srgb) {
     enum adreno_2d_ifmt dummy_ifmt{};
@@ -82,60 +52,6 @@ enum a6xx_format a830_map_color_fmt(uint16_t fmt, enum a3xx_color_swap &swap, bo
         return FMT6_NONE;
     }
     return nm::pm4::a830::map_a830_pixel_format(fmt, swap, dummy_ifmt, srgb);
-}
-
-enum a6xx_depth_format a830_map_depth_fmt(uint16_t fmt) {
-    switch (fmt) {
-        case NM_FMT_DEPTH16_UNORM:          return DEPTH6_16;
-        case NM_FMT_DEPTH32_FLOAT:
-        case NM_FMT_DEPTH32_FLOAT_STENCIL8: return DEPTH6_32;
-        default:                            return DEPTH6_NONE;
-    }
-}
-
-enum a3xx_msaa_samples a830_map_samples(uint32_t sample_count, bool &msaa_disable) {
-    switch (sample_count) {
-        case 2u: msaa_disable = false; return MSAA_TWO;
-        case 4u: msaa_disable = false; return MSAA_FOUR;
-        default: msaa_disable = true; return MSAA_ONE;
-    }
-}
-
-enum adreno_compare_func a830_map_compare_func(uint32_t f) {
-    switch (f) {
-        case NM_COMPARE_NEVER:         return FUNC_NEVER;
-        case NM_COMPARE_LESS:          return FUNC_LESS;
-        case NM_COMPARE_EQUAL:         return FUNC_EQUAL;
-        case NM_COMPARE_LESS_EQUAL:    return FUNC_LEQUAL;
-        case NM_COMPARE_GREATER:       return FUNC_GREATER;
-        case NM_COMPARE_NOT_EQUAL:     return FUNC_NOTEQUAL;
-        case NM_COMPARE_GREATER_EQUAL: return FUNC_GEQUAL;
-        default:                       return FUNC_ALWAYS;
-    }
-}
-
-enum adreno_stencil_op a830_map_stencil_op(uint32_t op) {
-    switch (op & 0x7u) {
-        case 1u: return STENCIL_ZERO;
-        case 2u: return STENCIL_REPLACE;
-        case 3u: return STENCIL_INCR_CLAMP;
-        case 4u: return STENCIL_DECR_CLAMP;
-        case 5u: return STENCIL_INVERT;
-        case 6u: return STENCIL_INCR_WRAP;
-        case 7u: return STENCIL_DECR_WRAP;
-        default: return STENCIL_KEEP;
-    }
-}
-
-void a830_extract_stencil_actions(const NmRenderPassAttachmentDesc &ds,
-                                  uint32_t &s_load, uint32_t &s_store) {
-    if ((ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) != 0u) {
-        s_load = (ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK;
-        s_store = (ds.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & NM_ATT_FLAG_STENCIL_STORE_MASK;
-    } else {
-        s_load = ds.load_action;
-        s_store = ds.store_action;
-    }
 }
 
 bool a830_resolve_needs_cp_blit(const NmRenderPassAttachmentDesc &dst,

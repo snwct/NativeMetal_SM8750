@@ -105,45 +105,6 @@ bool is_snorm8_format(uint16_t fmt) {
     return fmt == NM_FMT_R8_SNORM || fmt == NM_FMT_RG8_SNORM || fmt == NM_FMT_RGBA8_SNORM;
 }
 
-bool is_pure_uint_format(uint16_t fmt) {
-    switch (fmt) {
-        case NM_FMT_R8_UINT:
-        case NM_FMT_R16_UINT:
-        case NM_FMT_RG8_UINT:
-        case NM_FMT_R32_UINT:
-        case NM_FMT_RG16_UINT:
-        case NM_FMT_RGBA8_UINT:
-        case NM_FMT_RGB10A2_UINT:
-        case NM_FMT_RG32_UINT:
-        case NM_FMT_RGBA16_UINT:
-        case NM_FMT_RGBA32_UINT:
-            return true;
-        default:
-            return false;
-    }
-}
-
-bool is_pure_sint_format(uint16_t fmt) {
-    switch (fmt) {
-        case NM_FMT_R8_SINT:
-        case NM_FMT_R16_SINT:
-        case NM_FMT_RG8_SINT:
-        case NM_FMT_R32_SINT:
-        case NM_FMT_RG16_SINT:
-        case NM_FMT_RGBA8_SINT:
-        case NM_FMT_RG32_SINT:
-        case NM_FMT_RGBA16_SINT:
-        case NM_FMT_RGBA32_SINT:
-            return true;
-        default:
-            return false;
-    }
-}
-
-bool is_pure_int_format(uint16_t fmt) {
-    return is_pure_uint_format(fmt) || is_pure_sint_format(fmt);
-}
-
 bool is_float_color_format(uint16_t fmt) {
     switch (fmt) {
         case NM_FMT_R16_FLOAT:
@@ -216,34 +177,6 @@ void pack_a2d_clear_color(uint16_t fmt, const uint32_t clear_bits[4],
     }
 }
 
-enum a6xx_depth_format map_depth_format(uint16_t fmt) {
-    switch (fmt) {
-        case NM_FMT_DEPTH16_UNORM:          return DEPTH6_16;
-        case NM_FMT_DEPTH32_FLOAT:
-        case NM_FMT_DEPTH32_FLOAT_STENCIL8: return DEPTH6_32;
-        default:                            return DEPTH6_NONE;
-    }
-}
-
-void extract_stencil_actions(const NmRenderPassAttachmentDesc &ds,
-                             uint32_t &s_load, uint32_t &s_store) {
-    if ((ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) != 0u) {
-        s_load = (ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK;
-        s_store = (ds.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & NM_ATT_FLAG_STENCIL_STORE_MASK;
-    } else {
-        s_load = ds.load_action;
-        s_store = ds.store_action;
-    }
-}
-
-enum a3xx_msaa_samples map_samples(uint32_t sample_count, bool &msaa_disable_out) {
-    switch (sample_count) {
-        case 2u: msaa_disable_out = false; return MSAA_TWO;
-        case 4u: msaa_disable_out = false; return MSAA_FOUR;
-        default: msaa_disable_out = true; return MSAA_ONE;
-    }
-}
-
 enum pc_di_primtype map_prim_type(uint32_t pt, bool &valid) {
     valid = true;
     switch (pt) {
@@ -257,19 +190,6 @@ enum pc_di_primtype map_prim_type(uint32_t pt, bool &valid) {
         default:
             valid = false;
             return DI_PT_NONE;
-    }
-}
-
-enum adreno_compare_func map_compare_func(uint32_t f) {
-    switch (f) {
-        case NM_COMPARE_NEVER:         return FUNC_NEVER;
-        case NM_COMPARE_LESS:          return FUNC_LESS;
-        case NM_COMPARE_EQUAL:         return FUNC_EQUAL;
-        case NM_COMPARE_LESS_EQUAL:    return FUNC_LEQUAL;
-        case NM_COMPARE_GREATER:       return FUNC_GREATER;
-        case NM_COMPARE_NOT_EQUAL:     return FUNC_NOTEQUAL;
-        case NM_COMPARE_GREATER_EQUAL: return FUNC_GEQUAL;
-        default:                       return FUNC_ALWAYS;
     }
 }
 
@@ -310,19 +230,6 @@ enum a3xx_rb_blend_opcode map_blend_op(uint32_t op) {
         case NM_BLEND_OP_MIN:              return BLEND_MIN_DST_SRC;
         case NM_BLEND_OP_MAX:              return BLEND_MAX_DST_SRC;
         default:                           return BLEND_DST_PLUS_SRC;
-    }
-}
-
-enum adreno_stencil_op map_stencil_op(uint32_t op) {
-    switch (op & 0x7u) {
-        case 1:  return STENCIL_ZERO;
-        case 2:  return STENCIL_REPLACE;
-        case 3:  return STENCIL_INCR_CLAMP;
-        case 4:  return STENCIL_DECR_CLAMP;
-        case 5:  return STENCIL_INVERT;
-        case 6:  return STENCIL_INCR_WRAP;
-        case 7:  return STENCIL_DECR_WRAP;
-        default: return STENCIL_KEEP;
     }
 }
 
@@ -1175,8 +1082,8 @@ NmEmitStatus emit_render_pipeline_state_impl(Gen8IbWriter &writer, const NmRende
             const auto sp_mrt = A6XX_SP_PS_MRT_REG(
                 i,
                 .color_format = mrt_active[i] ? mrt_hw_fmt[i] : FMT6_NONE,
-                .color_sint = mrt_active[i] && is_pure_sint_format(mrts[i].pixel_format),
-                .color_uint = mrt_active[i] && is_pure_uint_format(mrts[i].pixel_format),
+                .color_sint = mrt_active[i] && a830_is_pure_sint(mrts[i].pixel_format),
+                .color_uint = mrt_active[i] && a830_is_pure_uint(mrts[i].pixel_format),
             );
             vpc_crb[vpc_crb_n++] = {sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value)};
         }
@@ -1422,7 +1329,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(
 
     const uint32_t samples = pl.sample_count ? pl.sample_count : 1u;
     bool msaa_disable = true;
-    const auto hw_samples = map_samples(samples, msaa_disable);
+    const auto hw_samples = a830_map_samples(samples, msaa_disable);
 
     NmA740Tiled63Layout color_tiled[8]{};
     bool color_is_ubwc[8]{};
@@ -1552,7 +1459,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         if (ds_has_stencil) {
-            extract_stencil_actions(ds, ds_s_load, ds_s_store);
+            a830_extract_stencil_actions(ds, ds_s_load, ds_s_store);
         }
         // Adreno HW depth/stencil is always TILE6_3 (or UBWC 5.0 for D16/D32F/D32F_S8; never linear/S8-UBWC).
         if (ds.layout == NM_LAYOUT_LINEAR ||
@@ -2030,7 +1937,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(
 
             st = writer.emit_reg32(A6XX_RB_RESOLVE_OPERATION(
                 .type = BLIT_EVENT_CLEAR,
-                .sample_0 = is_pure_int_format(att.pixel_format),
+                .sample_0 = a830_is_pure_int(att.pixel_format),
                 .depth = false,
                 .clear_mask = 0xFu,
                 .buffer_id = (color_buf_id++) & 0x7u,
@@ -2199,7 +2106,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(
     if (pl.has_depth_stencil) {
         writer.mark_ccu_depth_dirty();
         const auto &ds = pl.depth_stencil;
-        const auto dfmt = ds_is_s8_only ? DEPTH6_32 : map_depth_format(ds.pixel_format);
+        const auto dfmt = ds_is_s8_only ? DEPTH6_32 : a830_map_depth_fmt(ds.pixel_format);
         const bool d_ubwc = !ds_is_s8_only && ds_is_ubwc;
         const uint64_t pixel_va = ds_is_s8_only ? ds_stencil_va : ds_pixel_va;
         const uint32_t dpitch_val = ds_is_s8_only ? ds_stencil_tiled.pixel_pitch : ds.stride_bytes;
@@ -2464,7 +2371,7 @@ NmEmitStatus emit_sysmem_msaa_resolve(Gen8IbWriter &writer,
     }
 
     bool dummy_dis = false;
-    const auto hw_src_samples = map_samples(sample_count, dummy_dis);
+    const auto hw_src_samples = a830_map_samples(sample_count, dummy_dis);
     const auto src_tile =
         (src_msaa.layout == NM_LAYOUT_TILED_6_3 || src_is_ubwc) ? TILE6_3 : TILE6_LINEAR;
     const auto dst_tile =
@@ -2498,7 +2405,7 @@ NmEmitStatus emit_sysmem_msaa_resolve(Gen8IbWriter &writer,
         .mask = 0xFu));
     if (st != NM_EMIT_OK) return st;
 
-    const bool is_pure_int = is_pure_int_format(src_msaa.pixel_format);
+    const bool is_pure_int = a830_is_pure_int(src_msaa.pixel_format);
     const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
         A8XX,
         .color_format = tpl_src_fmt,
@@ -3391,7 +3298,7 @@ NmEmitStatus emit_depth_stencil_state(Gen8IbWriter &writer, const NmDepthStencil
     const auto rb_dc = A6XX_RB_DEPTH_CNTL(
         .z_test_enable = ztest,
         .z_write_enable = zwrite,
-        .zfunc = map_compare_func(pl.depth_compare_func),
+        .zfunc = a830_map_compare_func(pl.depth_compare_func),
         .z_clamp_enable = true,
         .z_read_enable = ztest,
         .o_depth_01_clamp_en = true,
@@ -3401,21 +3308,21 @@ NmEmitStatus emit_depth_stencil_state(Gen8IbWriter &writer, const NmDepthStencil
     const bool front_valid = (pl.stencil_front_word & (1u << 16u)) != 0u;
     const bool back_valid = (pl.stencil_back_word & (1u << 16u)) != 0u;
     const enum adreno_compare_func f_func =
-        front_valid ? map_compare_func(pl.stencil_front_word & 0x7u) : FUNC_ALWAYS;
+        front_valid ? a830_map_compare_func(pl.stencil_front_word & 0x7u) : FUNC_ALWAYS;
     const enum adreno_stencil_op f_fail =
-        front_valid ? map_stencil_op((pl.stencil_front_word >> 4u) & 0x7u) : STENCIL_KEEP;
+        front_valid ? a830_map_stencil_op((pl.stencil_front_word >> 4u) & 0x7u) : STENCIL_KEEP;
     const enum adreno_stencil_op f_zpass =
-        front_valid ? map_stencil_op((pl.stencil_front_word >> 8u) & 0x7u) : STENCIL_KEEP;
+        front_valid ? a830_map_stencil_op((pl.stencil_front_word >> 8u) & 0x7u) : STENCIL_KEEP;
     const enum adreno_stencil_op f_zfail =
-        front_valid ? map_stencil_op((pl.stencil_front_word >> 12u) & 0x7u) : STENCIL_KEEP;
+        front_valid ? a830_map_stencil_op((pl.stencil_front_word >> 12u) & 0x7u) : STENCIL_KEEP;
     const enum adreno_compare_func b_func =
-        back_valid ? map_compare_func(pl.stencil_back_word & 0x7u) : FUNC_ALWAYS;
+        back_valid ? a830_map_compare_func(pl.stencil_back_word & 0x7u) : FUNC_ALWAYS;
     const enum adreno_stencil_op b_fail =
-        back_valid ? map_stencil_op((pl.stencil_back_word >> 4u) & 0x7u) : STENCIL_KEEP;
+        back_valid ? a830_map_stencil_op((pl.stencil_back_word >> 4u) & 0x7u) : STENCIL_KEEP;
     const enum adreno_stencil_op b_zpass =
-        back_valid ? map_stencil_op((pl.stencil_back_word >> 8u) & 0x7u) : STENCIL_KEEP;
+        back_valid ? a830_map_stencil_op((pl.stencil_back_word >> 8u) & 0x7u) : STENCIL_KEEP;
     const enum adreno_stencil_op b_zfail =
-        back_valid ? map_stencil_op((pl.stencil_back_word >> 12u) & 0x7u) : STENCIL_KEEP;
+        back_valid ? a830_map_stencil_op((pl.stencil_back_word >> 12u) & 0x7u) : STENCIL_KEEP;
 
     const auto rb_sc = A6XX_RB_STENCIL_CNTL(
         .stencil_enable = sten,
