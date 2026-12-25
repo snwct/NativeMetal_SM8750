@@ -2914,7 +2914,8 @@ NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
     }
 
     if (a830_need_tile_end_wfi(cp_blit_store_mask, cp_blit_resolve_mask,
-                               disable_sample_counter, fb_fetch_active)) {
+                               disable_sample_counter && (plan.total_tiles > 1u),
+                               fb_fetch_active)) {
         st = writer.emit_wfi();
         if (st != NM_EMIT_OK) return st;
     }
@@ -2933,7 +2934,7 @@ NmEmitStatus emit_a830_gmem_pass_epilogue(Gen8IbWriter &writer, bool lrz_active)
         if (st != NM_EMIT_OK) return st;
     }
 
-    st = writer.emit_barrier(true, true, true, lrz_active || writer.dirty_ccu_depth());
+    st = writer.emit_barrier(writer.dirty_uche(), true, true, lrz_active || writer.dirty_ccu_depth());
     if (st != NM_EMIT_OK) return st;
     writer.invalidate_sysmem_fast_chain();
     writer.reset_sysmem_mrt_dirty_mask();

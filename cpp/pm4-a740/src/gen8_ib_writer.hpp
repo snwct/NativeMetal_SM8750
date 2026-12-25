@@ -333,7 +333,33 @@ public:
     void set_sysmem_mrt_dirty_mask(uint8_t mask) { sysmem_mrt_dirty_mask_ = mask; }
     void reset_sysmem_mrt_dirty_mask() { sysmem_mrt_dirty_mask_ = 0xFFu; }
 
+    [[nodiscard]] bool dirty_ccu() const { return dirty_ccu_; }
     [[nodiscard]] bool dirty_ccu_depth() const { return dirty_ccu_depth_; }
+    [[nodiscard]] bool dirty_blit() const { return dirty_blit_; }
+    [[nodiscard]] bool dirty_uche() const { return dirty_uche_; }
+    [[nodiscard]] bool has_prior_work() const { return has_prior_work_; }
+
+    NmEmitStatus emit_a830_pre_generic_clear_sync(bool color_cleared, bool ds_cleared) {
+        const bool need_clean_c = color_cleared && (dirty_ccu_ || dirty_blit_);
+        const bool need_clean_d = ds_cleared && dirty_ccu_depth_;
+        const bool need_inv_c = color_cleared && (need_clean_c || stale_ccu_color_read_);
+        const bool need_inv_d = ds_cleared && (need_clean_d || stale_ccu_depth_read_);
+        if (!need_clean_c && !need_clean_d && !need_inv_c && !need_inv_d && !dirty_uche_ && !dirty_cp_mem_) {
+            return NM_EMIT_OK;
+        }
+        return emit_barrier(dirty_uche_, need_inv_c || need_inv_d, need_clean_c || need_inv_c,
+                            need_clean_d || need_inv_d);
+    }
+
+    NmEmitStatus emit_a830_post_generic_clear_sync() {
+        NmEmitStatus st = emit_event(CCU_RESOLVE_CLEAN);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0u);
+        if (st != NM_EMIT_OK) return st;
+        dirty_blit_ = false;
+        stale_uche_read_ = true;
+        return emit_wfi();
+    }
     [[nodiscard]] bool any_dirty() const {
         return dirty_ccu_ || dirty_ccu_depth_ || dirty_blit_ || dirty_uche_ || dirty_cp_mem_;
     }
@@ -738,6 +764,35 @@ public:
         const bool pure_sp_src =
             (src_stages != 0u) && ((src_stages & ~kSpStages) == 0u) &&
             !any_ccu_dirty && !stale_ccu_color_read_ && !stale_ccu_depth_read_;
+        const bool pure_blit_src =
+            (src_stages == NM_STAGE_BLIT) && !dirty_uche_ && !dirty_ccu_depth_ && !dirty_cp_mem_;
+        // A830 FastSync A2D->A2D blit coherence (Mesa tu_cmd_buffer.cc:6160 / tu_clear_blit.cc:814):
+        // - WAW (flush_writes && !invalidate_reads): A2D operations execute strictly in-order
+        //   through the 2D engine / CCU, so consecutive overwrites need zero flushes or WFI.
+        // - RAW (invalidate_reads): A2D writes via CCU and reads via TPL1/UCHE (never CCU/UCHE write),
+        //   so only CCU_CLEAN_COLOR + CCU_RESOLVE_CLEAN + CACHE_INVALIDATE7 + WFI are required
+        //   (no bogus 2 MiB L2 CACHE_CLEAN, no CCU_INVALIDATE_COLOR, no CP_WAIT_MEM_WRITES).
+        if (a830_fast_sync_enabled() && pure_blit_src && dst_stages == NM_STAGE_BLIT) {
+            if (!do_inv_reads) {
+                // WAW (flush_writes && !invalidate_reads): A2D writes hit the same CCU
+                // color cache in strict order. Keep dirty_ccu_/dirty_blit_/stale_ccu_color_read_
+                // set so any later RAW consumer or segment epilogue still cleans CCU.
+                return NM_EMIT_OK;
+            }
+            NmEmitStatus st = NM_EMIT_OK;
+            if (dirty_ccu_ || dirty_blit_) {
+                st = emit_event(CCU_CLEAN_COLOR);
+                if (st != NM_EMIT_OK) return st;
+                st = emit_event(CCU_RESOLVE_CLEAN);
+                if (st != NM_EMIT_OK) return st;
+                dirty_ccu_ = false;
+                dirty_blit_ = false;
+            }
+            st = emit_event(CACHE_INVALIDATE7);
+            if (st != NM_EMIT_OK) return st;
+            stale_uche_read_ = false;
+            return emit_wfi();
+        }
         // A830 FastSync L2-coherent SP-only barrier: non-UBWC shader-to-shader buffer/image
         // hazards stay coherent inside UCHE L2; emit WFI (+ CP_CCHE_INVALIDATE unless pure
         // standalone texture-only) instead of full CACHE_CLEAN + CACHE_INVALIDATE7. Keep
@@ -764,7 +819,7 @@ public:
             do_inv_reads && !pure_sp_src && (do_clean_ccu_depth || stale_ccu_depth_read_);
         const bool do_flush_uche =
             (flush_writes || !invalidate_reads) &&
-            (dirty_uche_ || has_ubwc_hint ||
+            (dirty_uche_ || (has_ubwc_hint && !pure_blit_src) ||
              (src_stages == 0u && !do_clean_ccu_color && !do_clean_ccu_depth && any_dirty()));
 
         NmEmitStatus st = NM_EMIT_OK;
@@ -801,9 +856,11 @@ public:
             if (st != NM_EMIT_OK) return st;
             stale_uche_read_ = false;
         }
-        st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0u);
-        if (st != NM_EMIT_OK) return st;
-        dirty_cp_mem_ = false;
+        if (dirty_cp_mem_ || do_flush_uche) {
+            st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0u);
+            if (st != NM_EMIT_OK) return st;
+            dirty_cp_mem_ = false;
+        }
         return emit_wfi();
     }
 
@@ -1349,8 +1406,6 @@ private:
         if (st != NM_EMIT_OK) return st;
         st = emit_event(CACHE_INVALIDATE7);
         if (st != NM_EMIT_OK) return st;
-        st = emit_wfi();
-        if (st != NM_EMIT_OK) return st;
 
         const auto sp_upd_all = SP_UPDATE_CNTL(
             A8XX,
@@ -1364,8 +1419,6 @@ private:
         st = emit_reg32(sp_upd_all);
         if (st != NM_EMIT_OK) return st;
         st = emit_reg32(A6XX_SP_CS_BINDLESS_INVALIDATE(.dword = 1u));
-        if (st != NM_EMIT_OK) return st;
-        st = emit_wfi();
         if (st != NM_EMIT_OK) return st;
 
         const auto sp_mode = A6XX_SP_MODE_CNTL(
@@ -1418,6 +1471,8 @@ private:
 
         st = emit_disable_all_draw_states();
         if (st != NM_EMIT_OK) return st;
+        // Single WFI drains all 4 cache invalidates, SP_CS_BINDLESS_INVALIDATE, and context
+        // register init together (eliminating 2 redundant WFI stalls per IB1 submit).
         st = emit_wfi();
         if (st != NM_EMIT_OK) return st;
 

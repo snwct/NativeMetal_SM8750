@@ -149,6 +149,7 @@ NmEmitStatus emit_oq_init(Gen8IbWriter &writer, uint64_t oq_scratch_va, uint32_t
 NmEmitStatus emit_oq_begin(Gen8IbWriter &writer, uint64_t slot_va, bool need_wfi = false);
 NmEmitStatus emit_oq_end(Gen8IbWriter &writer, uint64_t slot_va);
 NmEmitStatus emit_oq_epilogue(Gen8IbWriter &writer, uint64_t oq_scratch_va, uint64_t vis_buf_va,
-                              bool vis_accumulate, const NmOqSlotDesc *slots, uint32_t slot_count);
+                              bool vis_accumulate, const NmOqSlotDesc *slots, uint32_t slot_count,
+                              bool defer_trailing_barrier = false);
 
 } // namespace nm::pm4::a830

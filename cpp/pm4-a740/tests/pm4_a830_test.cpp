@@ -47,6 +47,10 @@ struct ScanStats {
     uint32_t cp_m2m_count = 0;
     uint32_t cp_reg_to_mem_count = 0;
     uint32_t cp_event_write7_count = 0;
+    uint32_t ccu_resolve_count = 0;
+    uint32_t wfi_count = 0;
+    uint32_t cache_clean_count = 0;
+    uint32_t ccu_clean_color_count = 0;
     uint32_t draw_indx_offset_count = 0;
     uint32_t draw_indirect_multi_count = 0;
     uint32_t set_draw_state_count = 0;
@@ -320,9 +324,19 @@ ScanStats scan_a830_ib_stream(const uint32_t *words, uint32_t word_count) {
                 st.cp_m2m_count += 1u;
             } else if (op == CP_EVENT_WRITE7) {
                 st.cp_event_write7_count += 1u;
-                if (cnt >= 1u && (words[i + 1u] & 0xFFu) == static_cast<uint32_t>(CACHE_CLEAN)) {
-                    st.saw_cache_clean_event = true;
+                if (cnt >= 1u) {
+                    const uint32_t ev = words[i + 1u] & 0xFFu;
+                    if (ev == static_cast<uint32_t>(CACHE_CLEAN)) {
+                        st.saw_cache_clean_event = true;
+                        st.cache_clean_count += 1u;
+                    } else if (ev == static_cast<uint32_t>(CCU_RESOLVE)) {
+                        st.ccu_resolve_count += 1u;
+                    } else if (ev == static_cast<uint32_t>(CCU_CLEAN_COLOR)) {
+                        st.ccu_clean_color_count += 1u;
+                    }
                 }
+            } else if (op == CP_WAIT_FOR_IDLE) {
+                st.wfi_count += 1u;
             } else if (op == CP_DRAW_INDX_OFFSET) {
                 st.draw_indx_offset_count += 1u;
             } else if (op == CP_DRAW_INDIRECT_MULTI) {
@@ -1868,6 +1882,7 @@ void test_sysmem_3d_full_and_export_rd(const char *rd_3d_path) {
         total.cp_barrier_count += ss.cp_barrier_count;
         total.load_state6_geom_count += ss.load_state6_geom_count;
         total.cp_blit_count += ss.cp_blit_count;
+        total.ccu_resolve_count += ss.ccu_resolve_count;
         total.saw_ccu_cache_cntl_sysmem |= ss.saw_ccu_cache_cntl_sysmem;
         total.saw_gfx_bindless_invalidate |= ss.saw_gfx_bindless_invalidate;
         total.saw_rb_ps_cntl |= ss.saw_rb_ps_cntl;
@@ -1901,7 +1916,8 @@ void test_sysmem_3d_full_and_export_rd(const char *rd_3d_path) {
     assert(total.set_draw_state_count >= 2u);      // DISABLE_ALL_GROUPS + group 0 SDS
     assert(total.cp_barrier_count >= 2u);          // A8XX OQ counter barrier (2 OQ slots)
     assert(total.load_state6_geom_count >= 1u);
-    assert(total.cp_blit_count >= 5u);             // 1x clears + MSAA 4x generic clears + 4x->1x resolve
+    assert(total.cp_blit_count >= 1u);             // MSAA 4x->1x A2D resolve
+    assert(total.ccu_resolve_count >= 5u);         // 1x + MSAA 4x hardware generic clears
 
     // Verify in-process emit parity produces identical dwords.
     NmPm4SegmentedResult res_ip{};
@@ -2926,6 +2942,7 @@ void test_gmem_a830_full_vsc_lrz_ib2_and_export_rd(const char *rd_gmem_path) {
         total.bin_resolve_count += ss.bin_resolve_count;
         total.bin_render_end_count += ss.bin_render_end_count;
         total.cp_blit_count += ss.cp_blit_count;
+        total.ccu_resolve_count += ss.ccu_resolve_count;
         total.saw_ccu_cache_cntl_sysmem |= ss.saw_ccu_cache_cntl_sysmem;
         total.saw_ccu_cache_cntl_gmem |= ss.saw_ccu_cache_cntl_gmem;
         total.saw_vpc_attr_gmem_mode |= ss.saw_vpc_attr_gmem_mode;
@@ -6326,6 +6343,151 @@ void test_a830_fastsync_and_sds_dyn_cache() {
     std::printf("PASS: test_a830_fastsync_and_sds_dyn_cache (FastSync SP/Ind/UBWC + SDS cache bit-exact parity)\n");
 }
 
+void test_a830_round2_blit_gmem_sync_and_generic_clear() {
+    constexpr uint64_t kGen = 88ULL;
+    NmPm4EmitConfig cfg{};
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+
+    // 1. A2D -> A2D WAW barrier elides all cache cleans and WFI; A2D -> A2D RAW avoids L2 CACHE_CLEAN.
+    {
+        NmA830Ubwc5Layout lay{};
+        assert(nm_a830_compute_ubwc5_layout(2048u, 2048u, NM_FMT_RGBA8_UNORM, 1u, 1u, 1u, &lay) == NM_EMIT_OK);
+        NmResourceDescriptor src{}, dst{};
+        src.token.id = 1001ULL; src.token.generation = 1u; src.token.kind = NM_RES_TEXTURE_2D;
+        src.gpu_addr.va = 0x100000000ULL; src.gpu_addr.address_space_generation = kGen;
+        src.gpu_addr.size_bytes = lay.total_bo_bytes; src.gpu_addr.align_bytes = 4096u;
+        src.width = 2048u; src.height = 2048u; src.stride_bytes = lay.pixel_pitch;
+        src.pixel_format = NM_FMT_RGBA8_UNORM; src.layout = NM_LAYOUT_UBWC_4;
+        dst = src;
+        dst.token.id = 1002ULL;
+        dst.gpu_addr.va = 0x110000000ULL;
+
+        auto make_blit_cmd = [&](uint64_t sva, uint64_t dva) {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BLIT_COPY_TEXTURE;
+            c.inline_args[0] = sva;
+            c.inline_args[1] = dva;
+            c.inline_args[2] = 2048ULL | (2048ULL << 32u);
+            c.inline_args[3] = static_cast<uint64_t>(lay.pixel_pitch) |
+                               (static_cast<uint64_t>(lay.pixel_pitch) << 32u);
+            c.inline_args[4] = static_cast<uint64_t>(NM_FMT_RGBA8_UNORM) |
+                               (static_cast<uint64_t>(NM_FMT_RGBA8_UNORM) << 16u) |
+                               (static_cast<uint64_t>(NM_LAYOUT_UBWC_4) << 32u) |
+                               (static_cast<uint64_t>(NM_LAYOUT_UBWC_4) << 48u);
+            return c;
+        };
+
+        // 4x back-to-back WAW UBWC blits
+        std::vector<NmCommandRecord> cmds;
+        for (int k = 0; k < 4; ++k) {
+            cmds.push_back(make_blit_cmd(src.gpu_addr.va, dst.gpu_addr.va));
+            if (k < 3) {
+                NmCommandRecord b{};
+                b.opcode = NM_CMD_BARRIER;
+                b.flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH;
+                b.inline_args[0] = NM_STAGE_BLIT;
+                b.inline_args[1] = NM_STAGE_BLIT;
+                b.inline_args[2] = 1u | 2u; // HAS_TEXTURE | HAS_UBWC
+                cmds.push_back(b);
+            }
+        }
+        const auto batch = build_batch(kGen, cmds, {src, dst}, {}, {}, {});
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &res) == NM_EMIT_OK);
+        assert(res.segment_count == 1u);
+        const ScanStats ss = scan_a830_ib_stream(res.words, res.word_count);
+        assert(ss.cp_blit_count == 4u);
+        assert(ss.cache_clean_count == 0u);
+        // Only 1 preamble WFI + 1 trailing post-barrier WFI = 2 WFIs total for 4 WAW blits!
+        assert(ss.wfi_count == 2u);
+        assert(ss.ccu_clean_color_count == 1u);
+        nm_pm4_a740_result_free(&res);
+
+        // 4x RAW UBWC blits: 0 L2 CACHE_CLEAN, CCU_CLEAN_COLOR + WFI between each RAW pair.
+        cmds.clear();
+        for (int k = 0; k < 4; ++k) {
+            const uint64_t sva = (k & 1) ? dst.gpu_addr.va : src.gpu_addr.va;
+            const uint64_t dva = (k & 1) ? src.gpu_addr.va : dst.gpu_addr.va;
+            cmds.push_back(make_blit_cmd(sva, dva));
+            if (k < 3) {
+                NmCommandRecord b{};
+                b.opcode = NM_CMD_BARRIER;
+                b.flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+                b.inline_args[0] = NM_STAGE_BLIT;
+                b.inline_args[1] = NM_STAGE_BLIT;
+                b.inline_args[2] = 1u | 2u; // HAS_TEXTURE | HAS_UBWC
+                cmds.push_back(b);
+            }
+        }
+        const auto batch_raw = build_batch(kGen, cmds, {src, dst}, {}, {}, {});
+        NmPm4SegmentedResult res_raw{};
+        assert(nm_pm4_a830_emit_batch(batch_raw.data(), batch_raw.size(), kGen, &cfg, &res_raw) == NM_EMIT_OK);
+        const ScanStats ss_raw = scan_a830_ib_stream(res_raw.words, res_raw.word_count);
+        assert(ss_raw.cp_blit_count == 4u);
+        assert(ss_raw.cache_clean_count == 0u);
+        assert(ss_raw.ccu_clean_color_count == 4u); // 3 RAW barriers + 1 post-barrier
+        nm_pm4_a740_result_free(&res_raw);
+    }
+
+    // 2. 32 MiB buffer-to-buffer copy uses a single 16 KiB-row CP_BLIT instead of 2x 16 MiB chunks.
+    {
+        NmResourceDescriptor b0{}, b1{};
+        b0.token.id = 1010ULL; b0.token.generation = 1u; b0.token.kind = NM_RES_BUFFER;
+        b0.gpu_addr.va = 0x120000000ULL; b0.gpu_addr.address_space_generation = kGen;
+        b0.gpu_addr.size_bytes = 32u * 1024u * 1024u; b0.gpu_addr.align_bytes = 4096u;
+        b1 = b0; b1.token.id = 1011ULL; b1.gpu_addr.va = 0x130000000ULL;
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_BLIT_COPY_BUFFER;
+        c.inline_args[0] = b0.gpu_addr.va;
+        c.inline_args[1] = b1.gpu_addr.va;
+        c.inline_args[2] = 32ULL * 1024ULL * 1024ULL;
+        const auto batch = build_batch(kGen, {c}, {b0, b1}, {}, {}, {});
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &res) == NM_EMIT_OK);
+        const ScanStats ss = scan_a830_ib_stream(res.words, res.word_count);
+        assert(ss.cp_blit_count == 1u);
+        assert(ss.wfi_count == 2u); // 1 preamble + 1 post-barrier
+        nm_pm4_a740_result_free(&res);
+    }
+
+    // 3. 1x SYSMEM color clear uses hardware generic clear (CCU_RESOLVE) for RGBA8, while RG8 falls back to A2D CP_BLIT.
+    {
+        auto run_clear = [&](uint16_t fmt) -> ScanStats {
+            NmRenderPassBeginPayload rp{};
+            rp.render_width = 512u; rp.render_height = 512u;
+            rp.sample_count = 1u;
+            rp.color_count = 1u;
+            rp.colors[0].va = 0x140000000ULL;
+            rp.colors[0].size_bytes = 8u * 1024u * 1024u;
+            rp.colors[0].width = 512u; rp.colors[0].height = 512u;
+            rp.colors[0].stride_bytes = 512u * (fmt == NM_FMT_RG8_UNORM ? 2u : 4u);
+            rp.colors[0].pixel_format = fmt;
+            rp.colors[0].layout = NM_LAYOUT_LINEAR;
+            rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            std::vector<uint8_t> pl;
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS; bp.pass_id = 1u;
+            bp.inline_args[0] = 1u;
+            append_payload(pl, &rp, sizeof(rp), &bp.payload_offset, &bp.payload_bytes);
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS; ep.pass_id = 1u; ep.inline_args[0] = 1u;
+            const auto batch = build_batch(kGen, {bp, ep}, {}, {}, {}, pl);
+            NmPm4SegmentedResult res{};
+            assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &res) == NM_EMIT_OK);
+            const ScanStats ss = scan_a830_ib_stream(res.words, res.word_count);
+            nm_pm4_a740_result_free(&res);
+            return ss;
+        };
+        const ScanStats rgba = run_clear(NM_FMT_RGBA8_UNORM);
+        assert(rgba.ccu_resolve_count == 1u && rgba.cp_blit_count == 0u);
+        const ScanStats rg8 = run_clear(NM_FMT_RG8_UNORM);
+        assert(rg8.ccu_resolve_count == 0u && rg8.cp_blit_count == 1u);
+    }
+
+    std::printf("PASS: test_a830_round2_blit_gmem_sync_and_generic_clear\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6353,6 +6515,7 @@ int main(int argc, char **argv) {
     test_a830_vfd_int_to_float_convert();
     test_a830_audit_p0_p1_regressions();
     test_a830_fastsync_and_sds_dyn_cache();
+    test_a830_round2_blit_gmem_sync_and_generic_clear();
     std::printf("PASS: pm4_a830_test (all Phase 2 + Phase 3 + Phase 4A + Phase 4B + Phase 5 + Pre-PR OPT-C/clip/concurrent-resolve/fast-chain Gen8 assertions passed)\n");
     return 0;
 }

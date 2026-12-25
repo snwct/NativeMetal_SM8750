@@ -1672,23 +1672,68 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(
     if (st != NM_EMIT_OK) return st;
 
     // 1. Determine clear path:
-    //    - 1x color/depth/stencil clears use A8XX A2D solid clear (proven bit-exact in Phase 2).
-    //    - MSAA 2x/4x color/depth/stencil clears use A8XX hardware generic clear
-    //      (BLIT_EVENT_CLEAR in CLEAR_MODE_SYSMEM inside RM6_DIRECT_RENDER, Mesa has_generic_clear).
-    const bool use_generic_clear = (samples > 1u);
+    //    - Eligible UBWC/TILED/64B-aligned color & depth/stencil clears (both 1x and MSAA 2x/4x)
+    //      use A8XX hardware generic clear (BLIT_EVENT_CLEAR in CLEAR_MODE_SYSMEM inside
+    //      RM6_DIRECT_RENDER, Mesa has_generic_clear) with UBWC fast-clear and a single resolve
+    //      group for all MRTs + D/S (kill switch: NATIVE_METAL_DISABLE_A750_GENERIC_CLEAR=1).
+    //    - Ineligible formats (RG8_* quirk, RGB9E5, unaligned partial rects) fall back to A2D clear.
+    static const bool sDisableGenericClear = []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_A750_GENERIC_CLEAR");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    auto is_r8g8_fmt = [](uint16_t f) -> bool {
+        return f == NM_FMT_RG8_UNORM || f == NM_FMT_RG8_UNORM_SRGB ||
+               f == NM_FMT_RG8_SNORM || f == NM_FMT_RG8_UINT || f == NM_FMT_RG8_SINT;
+    };
+    auto gen_clear_rect_aligned = [&](const NmRenderPassAttachmentDesc &att) -> bool {
+        const uint32_t cw = (pl.render_width < att.width) ? pl.render_width : att.width;
+        const uint32_t ch = (pl.render_height < att.height) ? pl.render_height : att.height;
+        if (cw == att.width && ch == att.height) return true;
+        if (att.layout == NM_LAYOUT_UBWC_4) {
+            NmA830Ubwc5Layout u{};
+            if (nm_a830_compute_ubwc5_layout(att.width, att.height, att.pixel_format,
+                                             samples, 1u, 1u, &u) != NM_EMIT_OK ||
+                u.block_width == 0u || u.block_height == 0u) {
+                return false;
+            }
+            return (cw % u.block_width) == 0u && (ch % u.block_height) == 0u;
+        }
+        if (att.layout == NM_LAYOUT_TILED_6_3) {
+            return (cw % 16u) == 0u && (ch % 4u) == 0u;
+        }
+        return true;
+    };
+    const bool allow_generic_clear = (samples > 1u) || !sDisableGenericClear;
     const bool will_z_clear =
         pl.has_depth_stencil && !ds_is_s8_only && (pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR);
     const bool will_s_clear =
         pl.has_depth_stencil && ds_has_stencil && (ds_s_load == NM_LOAD_ACTION_CLEAR);
+    bool color_uses_generic_clear[8] = {};
     bool gen_color_clear = false;
+    for (uint32_t i = 0u; i < pl.color_count; ++i) {
+        const auto &att = pl.colors[i];
+        if (att.pixel_format == NM_FMT_NONE || att.load_action != NM_LOAD_ACTION_CLEAR) continue;
+        const bool ok_gen = (samples > 1u) ||
+            (allow_generic_clear &&
+             att.pixel_format != NM_FMT_RGB9E5_FLOAT &&
+             !is_r8g8_fmt(att.pixel_format) &&
+             (att.layout != NM_LAYOUT_LINEAR || (att.stride_bytes & 63u) == 0u) &&
+             gen_clear_rect_aligned(att));
+        if (ok_gen) {
+            color_uses_generic_clear[i] = true;
+            gen_color_clear = true;
+        }
+    }
+    const bool ds_gen_rect_ok = !pl.has_depth_stencil || gen_clear_rect_aligned(pl.depth_stencil);
+    const bool gen_z_clear = will_z_clear && ((samples > 1u) || (allow_generic_clear && ds_gen_rect_ok));
+    const bool gen_s_clear = will_s_clear && ((samples > 1u) || (allow_generic_clear && ds_gen_rect_ok));
     bool emitted_a2d_clear = false;
     bool emitted_a2d_ds_clear = false;
 
     for (uint32_t i = 0u; i < pl.color_count; ++i) {
         const auto &att = pl.colors[i];
         if (att.pixel_format == NM_FMT_NONE || att.load_action != NM_LOAD_ACTION_CLEAR) continue;
-        if (use_generic_clear) {
-            gen_color_clear = true;
+        if (color_uses_generic_clear[i]) {
             continue;
         }
         enum a3xx_color_swap sw{};
@@ -1717,7 +1762,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(
         emitted_a2d_clear = true;
     }
 
-    if (will_z_clear && !use_generic_clear) {
+    if (will_z_clear && !gen_z_clear) {
         const auto &ds = pl.depth_stencil;
         const uint32_t d_w = (pl.render_width < ds.width) ? pl.render_width : ds.width;
         const uint32_t d_h = (pl.render_height < ds.height) ? pl.render_height : ds.height;
@@ -1736,7 +1781,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(
         emitted_a2d_ds_clear = true;
     }
 
-    if (will_s_clear && !use_generic_clear) {
+    if (will_s_clear && !gen_s_clear) {
         const uint32_t d_w = (ds_stencil_w && pl.render_width < ds_stencil_w)
             ? pl.render_width : (ds_stencil_w ? ds_stencil_w : pl.render_width);
         const uint32_t d_h = (ds_stencil_h && pl.render_height < ds_stencil_h)
@@ -1945,11 +1990,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(
     st = writer.emit_event(LRZ_Q_CACHE_INVALIDATE);
     if (st != NM_EMIT_OK) return st;
 
-    // 2.5. Hardware Generic Clear (BLIT_EVENT_CLEAR in CLEAR_MODE_SYSMEM) for MSAA 2x/4x clears.
-    const bool gen_z_clear = use_generic_clear && will_z_clear;
-    const bool gen_s_clear = use_generic_clear && will_s_clear;
+    // 2.5. Hardware Generic Clear (BLIT_EVENT_CLEAR in CLEAR_MODE_SYSMEM) for 1x & MSAA 2x/4x.
     if (gen_color_clear || gen_z_clear || gen_s_clear) {
-        st = writer.emit_barrier(true, true, true, gen_z_clear || gen_s_clear);
+        st = writer.emit_a830_pre_generic_clear_sync(gen_color_clear, gen_z_clear || gen_s_clear);
         if (st != NM_EMIT_OK) return st;
 
         st = writer.emit_reg32(A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(.samples = hw_samples));
@@ -1962,7 +2005,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(
         uint32_t color_buf_id = 0u;
         for (uint32_t i = 0u; i < pl.color_count; ++i) {
             const auto &att = pl.colors[i];
-            if (att.pixel_format == NM_FMT_NONE || att.load_action != NM_LOAD_ACTION_CLEAR) continue;
+            if (att.pixel_format == NM_FMT_NONE || att.load_action != NM_LOAD_ACTION_CLEAR ||
+                !color_uses_generic_clear[i]) continue;
             enum a3xx_color_swap sw{};
             enum adreno_2d_ifmt ifmt{};
             bool srgb = false;
@@ -2110,7 +2154,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(
         }
         st = writer.emit_event(CCU_END_RESOLVE_GROUP);
         if (st != NM_EMIT_OK) return st;
-        st = writer.emit_barrier(true, true, true, gen_z_clear || gen_s_clear);
+        st = writer.emit_a830_post_generic_clear_sync();
         if (st != NM_EMIT_OK) return st;
     }
 
@@ -4034,7 +4078,8 @@ NmEmitStatus emit_oq_end(Gen8IbWriter &writer, uint64_t slot_va) {
 }
 
 NmEmitStatus emit_oq_epilogue(Gen8IbWriter &writer, uint64_t oq_scratch_va, uint64_t vis_buf_va,
-                              bool vis_accumulate, const NmOqSlotDesc *slots, uint32_t slot_count) {
+                              bool vis_accumulate, const NmOqSlotDesc *slots, uint32_t slot_count,
+                              bool defer_trailing_barrier) {
     if (slot_count == 0u) return NM_EMIT_OK;
     if (!slots || oq_scratch_va == 0ULL || (oq_scratch_va & 31ULL) != 0ULL ||
         vis_buf_va == 0ULL || (vis_buf_va & 7ULL) != 0ULL) {
@@ -4126,7 +4171,10 @@ NmEmitStatus emit_oq_epilogue(Gen8IbWriter &writer, uint64_t oq_scratch_va, uint
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0u);
     if (st != NM_EMIT_OK) return st;
-    return writer.emit_barrier(true, true, false, false);
+    if (defer_trailing_barrier) {
+        return NM_EMIT_OK;
+    }
+    return writer.emit_barrier(writer.dirty_uche(), true, false, false);
 }
 
 } // namespace nm::pm4::a830

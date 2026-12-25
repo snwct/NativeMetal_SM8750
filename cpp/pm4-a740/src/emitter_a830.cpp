@@ -861,7 +861,17 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
         s = writer.emit_pkt7(CP_BLIT, &blit_w, 1u);
         if (s != NM_EMIT_OK) return s;
-        return writer.emit_wfi();
+        // Mesa tu_clear_blit.cc:797-823 (r2d_run): A830 has no blit_wfi_quirk and A2D executes
+        // in-order through the 2D engine; explicit hazard barriers and segment close emit the
+        // required CCU clean + WFI. Opt-in kill switch: NM_A830_BLIT_WFI=1.
+        static const bool sBlitWfi = []() {
+            const char *e = std::getenv("NM_A830_BLIT_WFI");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        if (sBlitWfi) {
+            return writer.emit_wfi();
+        }
+        return NM_EMIT_OK;
     };
 
     auto emit_a830_a2d_copy_rect = [&](uint64_t src_va, uint32_t src_w, uint32_t src_h,
@@ -976,7 +986,17 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
         const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
         s = writer.emit_pkt7(CP_BLIT, &blit_w, 1u);
         if (s != NM_EMIT_OK) return s;
-        return writer.emit_wfi();
+        // Mesa tu_clear_blit.cc:797-823 (r2d_run): A830 has no blit_wfi_quirk and A2D executes
+        // in-order through the 2D engine; explicit hazard barriers and segment close emit the
+        // required CCU clean + WFI. Opt-in kill switch: NM_A830_BLIT_WFI=1.
+        static const bool sBlitWfi = []() {
+            const char *e = std::getenv("NM_A830_BLIT_WFI");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        if (sBlitWfi) {
+            return writer.emit_wfi();
+        }
+        return NM_EMIT_OK;
     };
 
     A830PassState pstate{};
@@ -3622,9 +3642,12 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         }
 
                         if (gmem_has_oq) {
+                            // `emit_a830_gmem_pass_epilogue` immediately follows with the pass
+                            // barrier, so defer `emit_oq_epilogue`'s redundant trailing barrier.
                             st = emit_oq_epilogue(writer, limits.oq_scratch_va, pass_oq.vis_buf_va,
                                                   pass_oq.vis_accumulate, pass_oq.slots.data(),
-                                                  static_cast<uint32_t>(pass_oq.slots.size()));
+                                                  static_cast<uint32_t>(pass_oq.slots.size()),
+                                                  /*defer_trailing_barrier=*/true);
                             if (st != NM_EMIT_OK) return st;
                         }
 
@@ -4511,10 +4534,10 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     }
                     while (rem >= 64ULL) {
                         const uint32_t row_bytes =
-                            (rem >= 4096ULL) ? 4096u : static_cast<uint32_t>(rem & ~63ULL);
+                            (rem >= 16384ULL) ? 16384u : static_cast<uint32_t>(rem & ~63ULL);
                         const uint32_t w = row_bytes / 16u;
-                        const uint32_t h = (rem >= 4096ULL)
-                            ? static_cast<uint32_t>(std::min<uint64_t>(rem / 4096ULL, 4096ULL))
+                        const uint32_t h = (rem >= 16384ULL)
+                            ? static_cast<uint32_t>(std::min<uint64_t>(rem / 16384ULL, 4096ULL))
                             : 1u;
                         st = writer.ensure_budget(80u, n_bos + 2u, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
                         if (st != NM_EMIT_OK) return st;
