@@ -6488,6 +6488,86 @@ void test_a830_round2_blit_gmem_sync_and_generic_clear() {
     std::printf("PASS: test_a830_round2_blit_gmem_sync_and_generic_clear\n");
 }
 
+void test_a830_srgb_blit_copy_preserves_raw_bits() {
+    constexpr uint64_t kGen = 0x100001ULL;
+    constexpr uint64_t kSrcVa = 0x120000000ULL;
+    constexpr uint64_t kDstVa = 0x121000000ULL;
+    NmPm4EmitConfig cfg{};
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+
+    const std::pair<uint16_t, uint16_t> pairs[] = {
+        {NM_FMT_BGRA8_UNORM_SRGB, NM_FMT_BGRA8_UNORM},
+        {NM_FMT_BGRA8_UNORM,      NM_FMT_BGRA8_UNORM_SRGB},
+        {NM_FMT_BGRA8_UNORM_SRGB, NM_FMT_BGRA8_UNORM_SRGB},
+        {NM_FMT_RGBA8_UNORM_SRGB, NM_FMT_RGBA8_UNORM},
+    };
+    const uint32_t expected_sp_srgb_bit =
+        static_cast<uint32_t>(SP_A2D_OUTPUT_INFO(A8XX, .srgb = true).value);
+    const uint32_t expected_rb_srgb_bit =
+        static_cast<uint32_t>(A6XX_RB_A2D_DEST_BUFFER_INFO(.srgb = true).value);
+    const uint32_t expected_tpl_srgb_bit =
+        static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_INFO(A8XX, .srgb = true).value);
+    const uint32_t sp_out_reg = SP_A2D_OUTPUT_INFO(A8XX).reg;
+    const uint32_t rb_dst_reg = A6XX_RB_A2D_DEST_BUFFER_INFO().reg;
+    const uint32_t tpl_src_reg = TPL1_A2D_SRC_TEXTURE_INFO(A8XX).reg;
+    const uint32_t rb_blt_reg = A6XX_RB_A2D_BLT_CNTL().reg;
+    const uint32_t srgb_ifmt_bits =
+        static_cast<uint32_t>(A6XX_RB_A2D_BLT_CNTL(.ifmt = R2D_UNORM8_SRGB).value);
+    const uint32_t unorm_ifmt_bits =
+        static_cast<uint32_t>(A6XX_RB_A2D_BLT_CNTL(.ifmt = R2D_UNORM8).value);
+    const uint32_t ifmt_mask = static_cast<uint32_t>(A6XX_RB_A2D_BLT_CNTL(.ifmt = R2D_INT32).value) |
+                               srgb_ifmt_bits | unorm_ifmt_bits;
+
+    for (const auto &[sfmt, dfmt] : pairs) {
+        NmCommandRecord c{};
+        c.opcode = NM_CMD_BLIT_COPY_TEXTURE;
+        c.inline_args[0] = kSrcVa;
+        c.inline_args[1] = kDstVa;
+        c.inline_args[2] = 128ULL | (64ULL << 32u);
+        c.inline_args[3] = (128ULL * 4ULL) | ((128ULL * 4ULL) << 32u);
+        c.inline_args[4] = static_cast<uint64_t>(sfmt) |
+                           (static_cast<uint64_t>(dfmt) << 16u) |
+                           (static_cast<uint64_t>(NM_LAYOUT_LINEAR) << 32u) |
+                           (static_cast<uint64_t>(NM_LAYOUT_LINEAR) << 48u);
+        const auto batch = build_batch(kGen, {c}, {}, {}, {}, {});
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &res) == NM_EMIT_OK);
+        uint32_t seen_sp = 0u, seen_rb = 0u, seen_tpl = 0u, seen_blt = 0u;
+        for (uint32_t i = 0u; i < res.word_count; ) {
+            const uint32_t h = res.words[i];
+            if ((h >> 28u) == 4u) {
+                const uint32_t cnt = h & 0x7Fu;
+                const uint32_t base = (h >> 8u) & 0x3FFFFu;
+                for (uint32_t k = 0u; k < cnt && (i + 1u + k) < res.word_count; ++k) {
+                    const uint32_t reg = base + k;
+                    const uint32_t val = res.words[i + 1u + k];
+                    if (reg == sp_out_reg) {
+                        assert((val & expected_sp_srgb_bit) == 0u);
+                        ++seen_sp;
+                    } else if (reg == rb_dst_reg) {
+                        assert((val & expected_rb_srgb_bit) == 0u);
+                        ++seen_rb;
+                    } else if (reg == tpl_src_reg) {
+                        assert((val & expected_tpl_srgb_bit) == 0u);
+                        ++seen_tpl;
+                    } else if (reg == rb_blt_reg) {
+                        assert((val & ifmt_mask) == unorm_ifmt_bits);
+                        ++seen_blt;
+                    }
+                }
+                i += 1u + cnt;
+            } else if ((h >> 28u) == 7u) {
+                i += 1u + (h & 0x7FFFu);
+            } else {
+                ++i;
+            }
+        }
+        assert(seen_sp == 1u && seen_rb == 1u && seen_tpl == 1u && seen_blt == 1u);
+        nm_pm4_a740_result_free(&res);
+    }
+    std::printf("PASS: test_a830_srgb_blit_copy_preserves_raw_bits\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6516,6 +6596,7 @@ int main(int argc, char **argv) {
     test_a830_audit_p0_p1_regressions();
     test_a830_fastsync_and_sds_dyn_cache();
     test_a830_round2_blit_gmem_sync_and_generic_clear();
+    test_a830_srgb_blit_copy_preserves_raw_bits();
     std::printf("PASS: pm4_a830_test (all Phase 2 + Phase 3 + Phase 4A + Phase 4B + Phase 5 + Pre-PR OPT-C/clip/concurrent-resolve/fast-chain Gen8 assertions passed)\n");
     return 0;
 }

@@ -10181,10 +10181,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                 }
                 // Mesa tu_clear_blit.cc:2289-2294 (#240.4): reinterpret same-format raw SNORM8
-                // texture copies as UNORM8 so hardware does not clamp 0x80 -> 0x81.
+                // texture copies as UNORM8 so hardware does not clamp 0x80 -> 0x81, and strip
+                // sRGB EOTF/OETF so copyFromTexture:toTexture: stays bit-exact across sRGB/Linear.
                 const bool raw_snorm_copy = (raw_src_fmt == raw_dst_fmt);
                 const auto hw_src_fmt = raw_snorm_copy ? map_a2d_raw_copy_fmt(raw_src_fmt) : raw_src_fmt;
                 const auto hw_dst_fmt = raw_snorm_copy ? map_a2d_raw_copy_fmt(raw_dst_fmt) : raw_dst_fmt;
+                if (raw_snorm_copy) {
+                    src_srgb = false;
+                    dst_srgb = false;
+                    if (dst_ifmt == R2D_UNORM8_SRGB) dst_ifmt = R2D_UNORM8;
+                }
                 bool src_ubwc = false, dst_ubwc = false;
                 const auto src_tile = map_tile_mode(src_layout, src_ubwc);
                 const auto dst_tile = map_tile_mode(dst_layout, dst_ubwc);

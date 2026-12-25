@@ -4789,6 +4789,11 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 const bool same_raw = (raw_src_fmt == raw_dst_fmt);
                 const auto hw_src_fmt = same_raw ? map_a830_a2d_raw_copy_fmt(raw_src_fmt) : raw_src_fmt;
                 const auto hw_dst_fmt = same_raw ? map_a830_a2d_raw_copy_fmt(raw_dst_fmt) : raw_dst_fmt;
+                // Metal copyFromTexture:toTexture: is a raw bit-exact copy with no sRGB EOTF/OETF.
+                const bool eff_src_srgb = same_raw ? false : src_srgb;
+                const bool eff_dst_srgb = same_raw ? false : dst_srgb;
+                const enum adreno_2d_ifmt eff_dst_ifmt =
+                    (same_raw && dst_ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : dst_ifmt;
                 const enum a6xx_tile_mode src_tile =
                     (src_layout == NM_LAYOUT_TILED_6_3 || src_is_ubwc) ? TILE6_3 : TILE6_LINEAR;
                 const enum a6xx_tile_mode dst_tile =
@@ -4803,10 +4808,10 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 if (st != NM_EMIT_OK) return st;
                 st = emit_a830_a2d_copy_rect(
                     src_pixel_va, width, height, src_stride, 0u, 0u, width, height,
-                    tpl_src_fmt, eff_src_swap, src_tile, src_srgb,
+                    tpl_src_fmt, eff_src_swap, src_tile, eff_src_srgb,
                     dst_pixel_va, dst_stride, 0u, 0u, dst_w, dst_h,
-                    hw_dst_fmt, dst_swap, dst_tile, dst_srgb,
-                    dst_ifmt, map_a830_a2d_half_precision(dst_fmt),
+                    hw_dst_fmt, dst_swap, dst_tile, eff_dst_srgb,
+                    eff_dst_ifmt, map_a830_a2d_half_precision(dst_fmt),
                     map_a830_a2d_output_ifmt(dst_fmt), false, false,
                     src_is_ubwc, src_flag_va, src_tpl_flag_pitch_reg,
                     dst_is_ubwc, dst_flag_va, dst_flag_pitch_reg, hw_rot);
