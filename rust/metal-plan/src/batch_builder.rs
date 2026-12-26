@@ -8145,6 +8145,14 @@ impl CommandPlan {
                         .va
                         .checked_add(dst_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
+                    if registry.has_pending_ubwc_flag_inits() {
+                        registry.collect_heap_ubwc_inits_covered_by_write(
+                            dst,
+                            dst_va,
+                            size_bytes,
+                            &mut ubwc_flags_initialized,
+                        );
+                    }
                     emit_barrier_if_needed(
                         hazards,
                         &mut commands,
@@ -8208,6 +8216,14 @@ impl CommandPlan {
                         .va
                         .checked_add(dst_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
+                    if registry.has_pending_ubwc_flag_inits() {
+                        registry.collect_heap_ubwc_inits_covered_by_write(
+                            dst,
+                            dst_va,
+                            size_bytes,
+                            &mut ubwc_flags_initialized,
+                        );
+                    }
                     emit_barrier_if_needed(
                         hazards,
                         &mut commands,
@@ -13280,6 +13296,311 @@ mod occlusion_query_tests {
             .iter()
             .any(|c| c.opcode == CommandOpcode::BlitClearTexture as u16));
         assert_eq!(f3.ubwc_flags_initialized, vec![t_odd.id]);
+    }
+
+    #[test]
+    fn placement_heap_buffer_copy_suppresses_ubwc_flag_wipe_on_aliased_texture_read() {
+        use crate::layout::compute_ubwc4_layout;
+
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut vis = ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
+        vis.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND
+            | visibility_flags::GMEM_APPROVED_BY_BACKEND;
+
+        let u256 = compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        let heap = NmResourceToken {
+            id: 600,
+            generation: 1,
+            kind: ResourceKind::Heap as u16,
+            flags: 0,
+        };
+        let heap_va = ADRENO740_VA_START + 0x2000_0000;
+        let heap_size = (u256.total_bo_bytes * 2).max(1 << 20);
+        reg.register_resource(
+            NmResourceDescriptor {
+                token: heap,
+                gpu_addr: NmGpuAddress {
+                    va: heap_va,
+                    address_space_generation: 1,
+                    size_bytes: heap_size,
+                    align_bytes: 4096,
+                    flags: 0,
+                },
+                visibility: vis,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: PixelFormat::None as u16,
+                width: 0,
+                height: 0,
+                stride_bytes: 0,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
+        let src_in = NmResourceToken {
+            id: 601,
+            generation: 1,
+            kind: ResourceKind::Buffer as u16,
+            flags: 0,
+        };
+        let dst_out = NmResourceToken {
+            id: 602,
+            generation: 1,
+            kind: ResourceKind::Buffer as u16,
+            flags: 0,
+        };
+        for (tok, off, sz) in [
+            (src_in, 0x2200_0000u64, u256.total_bo_bytes),
+            (dst_out, 0x2300_0000u64, 256u64 * 256 * 4),
+        ] {
+            reg.register_resource(
+                NmResourceDescriptor {
+                    token: tok,
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + off,
+                        address_space_generation: 1,
+                        size_bytes: sz,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: vis,
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: PixelFormat::None as u16,
+                    width: sz as u32,
+                    height: 1,
+                    stride_bytes: sz as u32,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        }
+
+        let run_snap = |reg: &mut ResourceRegistry, plan: &mut CommandPlan| -> FrozenBatch {
+            let mut scratch = PrepareScratch::default();
+            let mut vecs = PreparedVecs::default();
+            let mut ancestors = Vec::new();
+            scratch.reset(16, 4);
+            vecs.prepare_for_batch(16, 16);
+            plan.pin_and_snapshot_with_scratch(reg, &mut scratch, &mut vecs, &mut ancestors)
+                .unwrap();
+            assert!(scratch.resolved_meta.can_unlock);
+            let prep = plan
+                .prepare_inprocess_unlocked_with_scratch(1, &mut scratch, vecs)
+                .unwrap();
+            let frozen = prep.serialize_inprocess().unwrap();
+            reg.release_leases_on_completion(
+                &frozen.leases,
+                NmFenceToken {
+                    backend_kind: BackendKind::XnuAdreno as u32,
+                    ctx_id: 1,
+                    generation: 1,
+                    value: 1,
+                },
+            );
+            frozen
+        };
+
+        // Case 1 (single CB, Snap unlocked path — matches gop-shot Decompress.m):
+        // Aliased buffer `laid` and UBWC texture `tex` share offset 0 on `heap`.
+        let laid = NmResourceToken {
+            id: 610,
+            generation: 1,
+            kind: ResourceKind::Buffer as u16,
+            flags: 0,
+        };
+        reg.create_heap_subresource(
+            heap,
+            laid,
+            0,
+            u256.total_bo_bytes,
+            4096,
+            ImageLayout::Linear,
+            PixelFormat::None as u16,
+            u256.total_bo_bytes as u32,
+            1,
+            u256.total_bo_bytes as u32,
+        )
+        .unwrap();
+        let tex = NmResourceToken {
+            id: 611,
+            generation: 1,
+            kind: ResourceKind::Texture2D as u16,
+            flags: 0,
+        };
+        reg.create_heap_subresource(
+            heap,
+            tex,
+            0,
+            u256.total_bo_bytes,
+            4096,
+            ImageLayout::Ubwc4,
+            PixelFormat::Bgra8Unorm as u16,
+            256,
+            256,
+            u256.pixel_pitch,
+        )
+        .unwrap();
+
+        let mut p1 = CommandPlan::new(910, BackendKind::XnuAdreno, 0, batch_flags::ALLOW_UBWC);
+        p1.blit_copy_buffer(src_in, 0, laid, 0, u256.total_bo_bytes);
+        p1.blit_copy_texture_to_buffer(
+            tex,
+            0,
+            256,
+            256,
+            u256.pixel_pitch,
+            0,
+            0,
+            256,
+            256,
+            dst_out,
+            0,
+            256 * 4,
+        )
+        .unwrap();
+        let f1 = run_snap(&mut reg, &mut p1);
+        let (cmds1, _) = decode_batch(&f1.batch_bytes);
+        assert!(
+            !cmds1.iter().any(|c| {
+                c.opcode == CommandOpcode::BlitFillBuffer as u16
+                    || c.opcode == CommandOpcode::BlitClearTexture as u16
+            }),
+            "aliased buffer copy already populated UBWC flags; must not wipe before read"
+        );
+        let copy_buf_pos = cmds1
+            .iter()
+            .position(|c| c.opcode == CommandOpcode::BlitCopyBuffer as u16);
+        let copy_t2b_pos = cmds1
+            .iter()
+            .position(|c| c.opcode == CommandOpcode::BlitCopyTextureToBuffer as u16);
+        let barrier_between = cmds1.iter().enumerate().any(|(i, c)| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && i > copy_buf_pos.unwrap()
+                && i < copy_t2b_pos.unwrap()
+        });
+        assert!(copy_buf_pos.is_some() && copy_t2b_pos.is_some() && barrier_between);
+        assert_eq!(f1.ubwc_flags_initialized, vec![tex.id]);
+        reg.clear_needs_ubwc_flag_init(tex.id);
+
+        // Case 2 (two separate CBs, Snap path): CB1 only references `laid2`, yet clears `tex2`
+        // so CB2's read of `tex2` also skips UBWC flag wipe.
+        let off2 = (u256.total_bo_bytes + 4095) & !4095;
+        let laid2 = NmResourceToken {
+            id: 620,
+            generation: 1,
+            kind: ResourceKind::Buffer as u16,
+            flags: 0,
+        };
+        reg.create_heap_subresource(
+            heap,
+            laid2,
+            off2,
+            u256.total_bo_bytes,
+            4096,
+            ImageLayout::Linear,
+            PixelFormat::None as u16,
+            u256.total_bo_bytes as u32,
+            1,
+            u256.total_bo_bytes as u32,
+        )
+        .unwrap();
+        let tex2 = NmResourceToken {
+            id: 621,
+            generation: 1,
+            kind: ResourceKind::Texture2D as u16,
+            flags: 0,
+        };
+        reg.create_heap_subresource(
+            heap,
+            tex2,
+            off2,
+            u256.total_bo_bytes,
+            4096,
+            ImageLayout::Ubwc4,
+            PixelFormat::Bgra8Unorm as u16,
+            256,
+            256,
+            u256.pixel_pitch,
+        )
+        .unwrap();
+
+        let mut p2a = CommandPlan::new(911, BackendKind::XnuAdreno, 0, batch_flags::ALLOW_UBWC);
+        p2a.blit_copy_buffer(src_in, 0, laid2, 0, u256.total_bo_bytes);
+        let f2a = run_snap(&mut reg, &mut p2a);
+        assert_eq!(f2a.ubwc_flags_initialized, vec![tex2.id]);
+        for id in f2a.ubwc_flags_initialized {
+            reg.clear_needs_ubwc_flag_init(id);
+        }
+
+        let mut cache = CacheOwnershipTracker::default();
+        let mut p2b = CommandPlan::new(912, BackendKind::XnuAdreno, 0, batch_flags::ALLOW_UBWC);
+        p2b.blit_copy_texture_to_buffer(
+            tex2,
+            0,
+            256,
+            256,
+            u256.pixel_pitch,
+            0,
+            0,
+            256,
+            256,
+            dst_out,
+            0,
+            256 * 4,
+        )
+        .unwrap();
+        let f2b = p2b.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds2b, _) = decode_batch(&f2b.batch_bytes);
+        assert!(!cmds2b.iter().any(|c| {
+            c.opcode == CommandOpcode::BlitFillBuffer as u16
+                || c.opcode == CommandOpcode::BlitClearTexture as u16
+        }));
+
+        // Case 3 (non-overlapping buffer write must NOT suppress flag init on an unrelated texture).
+        let tex3 = NmResourceToken {
+            id: 631,
+            generation: 1,
+            kind: ResourceKind::Texture2D as u16,
+            flags: 0,
+        };
+        reg.create_heap_subresource(
+            heap,
+            tex3,
+            off2,
+            u256.total_bo_bytes,
+            4096,
+            ImageLayout::Ubwc4,
+            PixelFormat::Bgra8Unorm as u16,
+            256,
+            256,
+            u256.pixel_pitch,
+        )
+        .unwrap();
+        let mut p3 = CommandPlan::new(913, BackendKind::XnuAdreno, 0, batch_flags::ALLOW_UBWC);
+        // Write only to `laid` at offset 0 — does NOT overlap `tex3` at `off2`.
+        p3.blit_copy_buffer(src_in, 0, laid, 0, u256.total_bo_bytes);
+        p3.blit_copy_texture_to_buffer(
+            tex3,
+            0,
+            256,
+            256,
+            u256.pixel_pitch,
+            0,
+            0,
+            256,
+            256,
+            dst_out,
+            0,
+            256 * 4,
+        )
+        .unwrap();
+        let f3 = p3.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds3, _) = decode_batch(&f3.batch_bytes);
+        assert!(cmds3
+            .iter()
+            .any(|c| c.opcode == CommandOpcode::BlitFillBuffer as u16));
     }
 
     #[test]

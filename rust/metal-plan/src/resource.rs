@@ -992,6 +992,49 @@ impl ResourceRegistry {
         !self.pending_ubwc_flag_inits.is_empty()
     }
 
+    /// Collects pending `MTLHeap` UBWC_4 flag-init owners on the same root heap whose flag plane
+    /// `[flag_va, flag_va + flag_bytes)` is completely covered by a raw buffer write to
+    /// `[write_va, write_va + write_size)` on `dst` (e.g. Placement `MTLHeap` aliasing an
+    /// `MTLBuffer` and a `UBWC4` `MTLTexture` at the same offset).
+    pub fn collect_heap_ubwc_inits_covered_by_write(
+        &self,
+        dst: NmResourceToken,
+        write_va: u64,
+        write_size: u64,
+        out_owner_ids: &mut Vec<u64>,
+    ) {
+        if self.pending_ubwc_flag_inits.is_empty() || write_size == 0 {
+            return;
+        }
+        let Some(dst_res) = self.resources.get(&dst.id) else {
+            return;
+        };
+        if !dst_res.root_is_heap
+            && dst_res.descriptor.token.kind != ResourceKind::Heap as u16
+        {
+            return;
+        }
+        let heap_id = dst_res.root_token.id;
+        let write_end = write_va.saturating_add(write_size);
+        for &tok_id in &self.pending_ubwc_flag_inits {
+            let Some(res) = self.resources.get(&tok_id) else {
+                continue;
+            };
+            if !res.root_is_heap || res.root_token.id != heap_id {
+                continue;
+            }
+            if let Some(tgt) = self.ubwc_flag_init_target(tok_id) {
+                let flag_end = tgt.flag_va.saturating_add(tgt.flag_bytes);
+                if tgt.flag_va >= write_va
+                    && flag_end <= write_end
+                    && !out_owner_ids.contains(&tgt.owner_token.id)
+                {
+                    out_owner_ids.push(tgt.owner_token.id);
+                }
+            }
+        }
+    }
+
     pub fn ubwc_flag_init_target(&self, token_id: u64) -> Option<UbwcFlagInitTarget> {
         if self.pending_ubwc_flag_inits.is_empty() {
             return None;
@@ -1727,7 +1770,21 @@ impl ResourceRegistry {
         ancestors.clear();
         if !self.pending_ubwc_flag_inits.is_empty() {
             if let Some(m) = meta.as_deref_mut() {
-                for &(tok, _) in &leases.entries[..orig_len] {
+                let mut written_heaps: Vec<u64> = Vec::new();
+                for &(tok, access) in &leases.entries[..orig_len] {
+                    if (access & crate::sync::ACCESS_WRITE) != 0 {
+                        if let Some(res) = self.resources.get(&tok.id) {
+                            if (res.root_is_heap
+                                && res.descriptor.token.kind == ResourceKind::Buffer as u16)
+                                || res.descriptor.token.kind == ResourceKind::Heap as u16
+                            {
+                                let hid = res.root_token.id;
+                                if !written_heaps.contains(&hid) {
+                                    written_heaps.push(hid);
+                                }
+                            }
+                        }
+                    }
                     if let Some(tgt) = self.ubwc_flag_init_target(tok.id) {
                         m.ubwc_flag_init.insert(tok.id, tgt);
                         if m.lookup_idx(tgt.owner_token).is_none() {
@@ -1747,6 +1804,25 @@ impl ResourceRegistry {
                                 if let Some(ubwc) = owner_res.explicit_ubwc {
                                     m.explicit_ubwc.insert(tgt.owner_token.id, ubwc);
                                 }
+                            }
+                        }
+                    }
+                }
+                if !written_heaps.is_empty() {
+                    for &tok_id in &self.pending_ubwc_flag_inits {
+                        let Some(res) = self.resources.get(&tok_id) else {
+                            continue;
+                        };
+                        if !res.root_is_heap || !written_heaps.contains(&res.root_token.id) {
+                            continue;
+                        }
+                        if let Some(tgt) = self.ubwc_flag_init_target(tok_id) {
+                            if !m
+                                .heap_pending_ubwc_inits
+                                .iter()
+                                .any(|(_, existing)| existing.owner_token.id == tgt.owner_token.id)
+                            {
+                                m.heap_pending_ubwc_inits.push((res.root_token.id, tgt));
                             }
                         }
                     }
@@ -2273,6 +2349,7 @@ pub struct ResolvedBatchMeta {
     pub index_by_tok: FxHashMap<(u64, u32), u32>,
     pub explicit_ubwc: FxHashMap<u64, ExplicitUbwcMeta>,
     pub ubwc_flag_init: FxHashMap<u64, UbwcFlagInitTarget>,
+    pub heap_pending_ubwc_inits: Vec<(u64, UbwcFlagInitTarget)>,
     pub written_view_roots: Vec<(u64, NmResourceToken)>,
 }
 
@@ -2292,6 +2369,7 @@ impl ResolvedBatchMeta {
         if !self.ubwc_flag_init.is_empty() {
             self.ubwc_flag_init.clear();
         }
+        self.heap_pending_ubwc_inits.clear();
         self.written_view_roots.clear();
         if self.alias_domains.capacity() > 8192 {
             self.alias_domains.shrink_to(2048);
@@ -2329,6 +2407,7 @@ impl ResolvedBatchMeta {
         if !self.ubwc_flag_init.is_empty() {
             self.ubwc_flag_init.clear();
         }
+        self.heap_pending_ubwc_inits.clear();
         self.written_view_roots.clear();
     }
 
@@ -2401,7 +2480,49 @@ impl<'a> RegistryView<'a> {
     pub fn has_pending_ubwc_flag_inits(self) -> bool {
         match self {
             Self::Live(r) => r.has_pending_ubwc_flag_inits(),
-            Self::Snap(m) => !m.ubwc_flag_init.is_empty(),
+            Self::Snap(m) => !m.ubwc_flag_init.is_empty() || !m.heap_pending_ubwc_inits.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub fn collect_heap_ubwc_inits_covered_by_write(
+        self,
+        dst: NmResourceToken,
+        write_va: u64,
+        write_size: u64,
+        out_owner_ids: &mut Vec<u64>,
+    ) {
+        match self {
+            Self::Live(r) => {
+                r.collect_heap_ubwc_inits_covered_by_write(dst, write_va, write_size, out_owner_ids)
+            }
+            Self::Snap(m) => {
+                if m.heap_pending_ubwc_inits.is_empty() || write_size == 0 {
+                    return;
+                }
+                let Some(idx) = m.lookup_idx(dst) else {
+                    return;
+                };
+                let heap_id = match m.alias_domains[idx as usize] {
+                    AliasDomain::HeapRange(r) => r.heap_token.id,
+                    AliasDomain::WholeHeap(h) => h.id,
+                    AliasDomain::HeapUnrangedChild { heap_token, .. } => heap_token.id,
+                    AliasDomain::WholeRoot(_) => return,
+                };
+                let write_end = write_va.saturating_add(write_size);
+                for &(entry_heap_id, tgt) in &m.heap_pending_ubwc_inits {
+                    if entry_heap_id != heap_id {
+                        continue;
+                    }
+                    let flag_end = tgt.flag_va.saturating_add(tgt.flag_bytes);
+                    if tgt.flag_va >= write_va
+                        && flag_end <= write_end
+                        && !out_owner_ids.contains(&tgt.owner_token.id)
+                    {
+                        out_owner_ids.push(tgt.owner_token.id);
+                    }
+                }
+            }
         }
     }
 
