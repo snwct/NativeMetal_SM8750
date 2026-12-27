@@ -2660,7 +2660,19 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supports32bpcMSAATextures")));
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsUnalignedVertexFetch")));
     assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsTexture2DMultisampleArray")));
-    assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("isCustomBorderColorSupported")));
+    {
+        MTLSamplerDescriptor *csd = [[MTLSamplerDescriptor alloc] init];
+        csd.sAddressMode = MTLSamplerAddressModeClampToBorderColor;
+        csd.tAddressMode = MTLSamplerAddressModeClampToBorderColor;
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(csd, sel_registerName("setBorderColorSPI:"), 3u);
+        ((void (*)(id, SEL, uint32_t))objc_msgSend)(csd, sel_registerName("setCustomBorderColorValue_0:"), 0x3F000000u);
+        ((void (*)(id, SEL, uint32_t))objc_msgSend)(csd, sel_registerName("setCustomBorderColorValue_1:"), 0x3F800000u);
+        id<MTLSamplerState> cs1 = [dev newSamplerStateWithDescriptor:csd];
+        id<MTLSamplerState> cs2 = [dev newSamplerStateWithDescriptor:csd];
+        assert(cs1 != nil && cs2 != nil);
+    }
 
     // 2. Working set cap is bounded <= 5.5 GiB on <=16 GiB systems, or <= 12 GiB on 20+ GiB xlarge UMA macOS.
     const uint64_t ws = [dev recommendedMaxWorkingSetSize];

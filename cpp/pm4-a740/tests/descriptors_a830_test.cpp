@@ -331,6 +331,25 @@ void test_sampler_descriptor() {
     assert((d[0] & A8XX_TEX_SAMP_0_MIPMAPING_DIS) != 0u);
     assert((d[1] & A8XX_TEX_SAMP_1_MAX_LOD__MASK) == 0u);
     assert((d[1] & A8XX_TEX_SAMP_1_UNNORM_COORDS) != 0u);
+
+    // Custom border color disables FASTBORDERCOLOREN and encodes slot index in BCOLOR.
+    s.border_color = NM_A740_BORDER_CUSTOM;
+    s.border_color_slot = 5u;
+    assert(nm_a830_pack_sampler_descriptor(&s, d) == NM_EMIT_OK);
+    assert((d[2] & A8XX_TEX_SAMP_2_FASTBORDERCOLOREN) == 0u);
+    assert(d[2] == A8XX_TEX_SAMP_2_BCOLOR(5u));
+
+    uint8_t entry[128]{};
+    const float fc[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    uint32_t fb[4]{};
+    std::memcpy(fb, fc, 16u);
+    nm_a830_pack_border_color_entry(fb, 0u, entry);
+    uint32_t out_fp32[4]{};
+    std::memcpy(out_fp32, entry, 16u);
+    assert(std::memcmp(out_fp32, fb, 16u) == 0);
+    uint32_t out_ui8 = 0u;
+    std::memcpy(&out_ui8, entry + 48u, 4u);
+    assert((out_ui8 & 0xFFu) == 64u && ((out_ui8 >> 24u) & 0xFFu) == 255u);
 }
 
 void test_chip_dispatchers() {

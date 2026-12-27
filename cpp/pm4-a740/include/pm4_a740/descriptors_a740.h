@@ -79,6 +79,7 @@ enum NmA740BorderColor {
     NM_A740_BORDER_TRANSPARENT_BLACK = 0,
     NM_A740_BORDER_OPAQUE_BLACK      = 1,
     NM_A740_BORDER_OPAQUE_WHITE      = 2,
+    NM_A740_BORDER_CUSTOM            = 3,
 };
 
 /* Phase 3 Layer 6: Texture swizzle channel selector (maps to A6XX_TEX_MEMOBJ_0_SWIZ_{X,Y,Z,W}). */
@@ -146,7 +147,13 @@ typedef struct NmA740SamplerDescParams {
     float    lod_min_clamp;
     float    lod_max_clamp;
     float    lod_bias;
+    uint32_t border_color_slot;    /* 128B slot index in TPL1_*_BORDER_COLOR_BASE table (when NM_A740_BORDER_CUSTOM) */
 } NmA740SamplerDescParams;
+
+/* Pack a 128-byte Adreno A6XX/A7XX/A8XX hardware bcolor_entry (Mesa tu_util.h:400).
+ * rgba_bits holds 4x float32 bits when is_int == 0, or 4x raw uint32/int32 values when is_int != 0. */
+void nm_a830_pack_border_color_entry(const uint32_t rgba_bits[4], uint32_t is_int,
+                                     uint8_t out_entry[128]);
 
 /* Pack a 64B A740 SSBO buffer descriptor (FMT6_16_UINT + A7XX SSBO emulation words 7/8/11/12
  * for ldib/stib/64b atomics per Mesa tu_descriptor_set.cc:1140-1151 & fd6_view.cc:601-630). */

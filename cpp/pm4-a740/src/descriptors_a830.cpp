@@ -6,10 +6,13 @@
 #include "pm4_a740/descriptors_a830.h"
 #include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/mesa_a740_regs.hpp"
+#include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
 #include "pm4_a740/ubwc_a830.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstring>
 
 namespace {
@@ -1259,11 +1262,153 @@ NmEmitStatus nm_a830_pack_sampler_descriptor(const NmA740SamplerDescParams *para
         (params->chroma_linear ? A8XX_TEX_SAMP_1_CHROMA_LINEAR : 0u) |
         (params->unnormalized_coords ? A8XX_TEX_SAMP_1_UNNORM_COORDS : 0u);
 
-    out_dwords[2] =
-        A8XX_TEX_SAMP_2_FASTBORDERCOLOR(fast_bc) |
-        A8XX_TEX_SAMP_2_FASTBORDERCOLOREN;
+    if (params->border_color == NM_A740_BORDER_CUSTOM) {
+        out_dwords[2] = A8XX_TEX_SAMP_2_BCOLOR(params->border_color_slot);
+    } else {
+        out_dwords[2] =
+            A8XX_TEX_SAMP_2_FASTBORDERCOLOR(fast_bc) |
+            A8XX_TEX_SAMP_2_FASTBORDERCOLOREN;
+    }
     out_dwords[3] = 0u;
     return NM_EMIT_OK;
+}
+
+namespace {
+std::atomic<uint64_t> g_border_color_base_va{0ULL};
+
+inline uint16_t bcolor_f32_to_f16(float f) {
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &f, 4u);
+    const uint32_t sign = (bits >> 16u) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((bits >> 23u) & 0xFFu) - 127;
+    const uint32_t mant = bits & 0x7FFFFFu;
+    if (exp == 128) {
+        return static_cast<uint16_t>(sign | 0x7C00u | (mant ? ((mant >> 13u) | 1u) : 0u));
+    }
+    if (exp > 15) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (exp < -14) {
+        if (exp < -24) return static_cast<uint16_t>(sign);
+        const uint32_t m = (mant | 0x800000u) >> static_cast<uint32_t>(-14 - exp);
+        return static_cast<uint16_t>(sign | ((m + 0x1000u) >> 13u));
+    }
+    const uint32_t h = sign | (static_cast<uint32_t>(exp + 15) << 10u) | ((mant + 0x1000u) >> 13u);
+    return static_cast<uint16_t>(h);
+}
+
+inline uint32_t bcolor_unorm(float f, uint32_t max_v) {
+    if (!(f > 0.0f)) return 0u;
+    if (f >= 1.0f) return max_v;
+    return static_cast<uint32_t>(std::lrintf(f * static_cast<float>(max_v)));
+}
+
+inline int32_t bcolor_snorm(float f, int32_t max_v) {
+    if (std::isnan(f)) return 0;
+    const float c = std::clamp(f, -1.0f, 1.0f);
+    return static_cast<int32_t>(std::lrintf(c * static_cast<float>(max_v)));
+}
+} // namespace
+
+void nm_pm4_set_border_color_base(uint64_t gpu_va) {
+    g_border_color_base_va.store((gpu_va & 0x7FULL) == 0ULL ? gpu_va : 0ULL, std::memory_order_release);
+}
+
+uint64_t nm_pm4_get_border_color_base(void) {
+    return g_border_color_base_va.load(std::memory_order_acquire);
+}
+
+void nm_a830_pack_border_color_entry(const uint32_t rgba_bits[4], uint32_t is_int,
+                                     uint8_t out_entry[128]) {
+    if (!out_entry) return;
+    std::memset(out_entry, 0, 128u);
+    if (!rgba_bits) return;
+    struct BcolorEntry {
+        uint32_t fp32[4];
+        uint64_t ui16;
+        uint64_t si16;
+        uint64_t fp16;
+        uint16_t rgb565;
+        uint16_t rgb5a1;
+        uint16_t rgba4;
+        uint8_t  pad0[2];
+        uint32_t ui8;
+        uint32_t si8;
+        uint32_t rgb10a2;
+        uint32_t z24;
+        uint64_t srgb;
+        uint8_t  pad1[56];
+    };
+    static_assert(sizeof(BcolorEntry) == 128u);
+    BcolorEntry e{};
+    std::memcpy(e.fp32, rgba_bits, 16u);
+    if (is_int != 0u) {
+        const uint64_t p16 =
+            (static_cast<uint64_t>(rgba_bits[0] & 0xFFFFu)) |
+            (static_cast<uint64_t>(rgba_bits[1] & 0xFFFFu) << 16u) |
+            (static_cast<uint64_t>(rgba_bits[2] & 0xFFFFu) << 32u) |
+            (static_cast<uint64_t>(rgba_bits[3] & 0xFFFFu) << 48u);
+        const uint32_t p8 =
+            (rgba_bits[0] & 0xFFu) |
+            ((rgba_bits[1] & 0xFFu) << 8u) |
+            ((rgba_bits[2] & 0xFFu) << 16u) |
+            ((rgba_bits[3] & 0xFFu) << 24u);
+        e.fp16 = p16;
+        e.ui16 = p16;
+        e.si16 = p16;
+        e.ui8 = p8;
+        e.si8 = p8;
+        e.rgb10a2 = (rgba_bits[0] & 0x3FFu) |
+                    ((rgba_bits[1] & 0x3FFu) << 10u) |
+                    ((rgba_bits[2] & 0x3FFu) << 20u) |
+                    ((rgba_bits[3] & 0x3u) << 30u);
+    } else {
+        float f[4]{};
+        std::memcpy(f, rgba_bits, 16u);
+        e.ui16 =
+            static_cast<uint64_t>(bcolor_unorm(f[0], 65535u)) |
+            (static_cast<uint64_t>(bcolor_unorm(f[1], 65535u)) << 16u) |
+            (static_cast<uint64_t>(bcolor_unorm(f[2], 65535u)) << 32u) |
+            (static_cast<uint64_t>(bcolor_unorm(f[3], 65535u)) << 48u);
+        e.si16 =
+            static_cast<uint64_t>(static_cast<uint16_t>(bcolor_snorm(f[0], 32767))) |
+            (static_cast<uint64_t>(static_cast<uint16_t>(bcolor_snorm(f[1], 32767))) << 16u) |
+            (static_cast<uint64_t>(static_cast<uint16_t>(bcolor_snorm(f[2], 32767))) << 32u) |
+            (static_cast<uint64_t>(static_cast<uint16_t>(bcolor_snorm(f[3], 32767))) << 48u);
+        e.fp16 =
+            static_cast<uint64_t>(bcolor_f32_to_f16(f[0])) |
+            (static_cast<uint64_t>(bcolor_f32_to_f16(f[1])) << 16u) |
+            (static_cast<uint64_t>(bcolor_f32_to_f16(f[2])) << 32u) |
+            (static_cast<uint64_t>(bcolor_f32_to_f16(f[3])) << 48u);
+        e.rgb565 = static_cast<uint16_t>(
+            bcolor_unorm(f[0], 31u) | (bcolor_unorm(f[1], 63u) << 5u) | (bcolor_unorm(f[2], 31u) << 11u));
+        e.rgb5a1 = static_cast<uint16_t>(
+            bcolor_unorm(f[0], 31u) | (bcolor_unorm(f[1], 31u) << 5u) |
+            (bcolor_unorm(f[2], 31u) << 10u) | (bcolor_unorm(f[3], 1u) << 15u));
+        e.rgba4 = static_cast<uint16_t>(
+            bcolor_unorm(f[0], 15u) | (bcolor_unorm(f[1], 15u) << 4u) |
+            (bcolor_unorm(f[2], 15u) << 8u) | (bcolor_unorm(f[3], 15u) << 12u));
+        e.ui8 =
+            bcolor_unorm(f[0], 255u) |
+            (bcolor_unorm(f[1], 255u) << 8u) |
+            (bcolor_unorm(f[2], 255u) << 16u) |
+            (bcolor_unorm(f[3], 255u) << 24u);
+        e.si8 =
+            static_cast<uint32_t>(static_cast<uint8_t>(bcolor_snorm(f[0], 127))) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(bcolor_snorm(f[1], 127))) << 8u) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(bcolor_snorm(f[2], 127))) << 16u) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(bcolor_snorm(f[3], 127))) << 24u);
+        e.rgb10a2 =
+            bcolor_unorm(f[0], 1023u) |
+            (bcolor_unorm(f[1], 1023u) << 10u) |
+            (bcolor_unorm(f[2], 1023u) << 20u) |
+            (bcolor_unorm(f[3], 3u) << 30u);
+        e.z24 = bcolor_unorm(f[0], 0xFFFFFFu);
+        e.srgb =
+            static_cast<uint64_t>(bcolor_f32_to_f16(std::clamp(f[0], 0.0f, 1.0f))) |
+            (static_cast<uint64_t>(bcolor_f32_to_f16(std::clamp(f[1], 0.0f, 1.0f))) << 16u) |
+            (static_cast<uint64_t>(bcolor_f32_to_f16(std::clamp(f[2], 0.0f, 1.0f))) << 32u) |
+            (static_cast<uint64_t>(bcolor_f32_to_f16(std::clamp(f[3], 0.0f, 1.0f))) << 48u);
+    }
+    std::memcpy(out_entry, &e, 128u);
 }
 
 NmEmitStatus nm_pack_buffer_descriptor_for_chip(uint32_t chip_id, uint64_t gpu_va,

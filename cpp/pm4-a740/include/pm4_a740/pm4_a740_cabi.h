@@ -247,6 +247,11 @@ void nm_pm4_a740_linear_fb_adapt_arm(const uint64_t *promote_sigs, uint32_t prom
 uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, uint32_t max_probes,
                                           uint32_t *out_saw_candidate);
 
+/* Process-wide 128B-aligned GPU VA of the hardware TPL1 custom border color table
+ * (programmed to TPL1_GFX_BORDER_COLOR_BASE and TPL1_CS_BORDER_COLOR_BASE when non-zero). */
+void nm_pm4_set_border_color_base(uint64_t gpu_va);
+uint64_t nm_pm4_get_border_color_base(void);
+
 #ifdef __cplusplus
 }
 #endif

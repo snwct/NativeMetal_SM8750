@@ -162,6 +162,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NMV2IOCommandQueue.h"
 #include "NMV2FunctionLinking.h"
 #include "NMV2IndirectCommandBuffer.h"
+#include "NMV2BorderColorTable.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #if __has_include("air_to_nir/le_codec.hpp")
@@ -10266,6 +10267,7 @@ nmv2_ios_root_unlocked:
 }
 
 - (void)dealloc {
+    nmv2_border_color_release_owner((__bridge const void *)self);
     if (_rtCompletionExecutor) {
         _rtCompletionExecutor->stop();
         _rtCompletionExecutor.reset();
@@ -12377,6 +12379,7 @@ static constexpr uint32_t kNMV2SamplerLodCacheSize = 4u;
     uint32_t _lodCacheCount;
     uint32_t _lodCacheNext;
     uint32_t _tier2SmpSlot;
+    id<MTLBuffer> _borderColorBuf;
     NSString *_label;
     BOOL _needsVftSpec;
     MTLRenderPipelineDescriptor *_vftTemplateDescriptor;
@@ -12425,6 +12428,7 @@ static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, f
     o->_device = src->_device;
     o->_params = sp;
     o->_hasParams = YES;
+    o->_borderColorBuf = src->_borderColorBuf;
     o->_label = src->_label;
     NMV2_LOCK_RAW(src->_lodCacheLock) {
         const uint32_t n = src->_lodCacheCount;
@@ -38248,6 +38252,7 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
         }
 
         uint32_t sm = (uint32_t)activeSamp;
+        BOOL pinnedBcBuf = NO;
         while (sm != 0u) {
             const uint32_t s = (uint32_t)__builtin_ctz(sm);
             sm &= (sm - 1u);
@@ -38255,6 +38260,26 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
             if (samp) {
                 memcpy(slotPtr(_pipeline->_sampDescSlots[s]), samp->_a740Descriptor,
                        NM_A740_BINDLESS_DESC_BYTES);
+                if (!pinnedBcBuf && samp->_borderColorBuf) {
+                    NMV2Buffer *bcb = nm_v2_as_buffer(samp->_borderColorBuf);
+                    if (bcb && bcb->_res.token_id != 0) {
+                        nm_v2_cb_retain_fast(_cmdBuf, bcb);
+                        pushRef(bcb->_res, 0u);
+                        pinnedBcBuf = YES;
+                    }
+                }
+            }
+        }
+        if (!pinnedBcBuf && _pipeline->_argbufTpPtrCount > 0u) {
+            NMV2DeviceState *bcSt = _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
+            id<MTLBuffer> devBc = nmv2_border_color_get_buffer((__bridge const void *)bcSt);
+            if (devBc) {
+                NMV2Buffer *bcb = nm_v2_as_buffer(devBc);
+                if (bcb && bcb->_res.token_id != 0) {
+                    nm_v2_cb_retain_fast(_cmdBuf, bcb);
+                    pushRef(bcb->_res, 0u);
+                    pinnedBcBuf = YES;
+                }
             }
         }
         for (uint32_t i = 0; i < _pipeline->_inlineSamplerCount && i < kNMV2MaxInlineSamplers; ++i) {
@@ -40663,6 +40688,7 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
                 if (!processTexSlot(t)) return NO;
             }
             uint32_t sm = (uint32_t)activeSampMask;
+            BOOL pinnedBcBuf = NO;
             while (sm != 0u) {
                 const uint32_t s = (uint32_t)__builtin_ctz(sm);
                 sm &= (sm - 1u);
@@ -40673,6 +40699,26 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
                     memcpy(slotPtr(sdSlot), samp->_a740Descriptor,
                            NM_A740_BINDLESS_DESC_BYTES);
                     markWritten(sdSlot);
+                    if (!pinnedBcBuf && samp->_borderColorBuf) {
+                        NMV2Buffer *bcb = nm_v2_as_buffer(samp->_borderColorBuf);
+                        if (bcb && bcb->_res.token_id != 0) {
+                            nm_v2_cb_retain_fast(_cmdBuf, bcb);
+                            pushRef(bcb->_res, 0u);
+                            pinnedBcBuf = YES;
+                        }
+                    }
+                }
+            }
+            if (!pinnedBcBuf && argbufTpPtrs && argbufTpPtrCount > 0u) {
+                NMV2DeviceState *bcSt = nm_v2_cb_device_state(_cmdBuf);
+                id<MTLBuffer> devBc = nmv2_border_color_get_buffer((__bridge const void *)bcSt);
+                if (devBc) {
+                    NMV2Buffer *bcb = nm_v2_as_buffer(devBc);
+                    if (bcb && bcb->_res.token_id != 0) {
+                        nm_v2_cb_retain_fast(_cmdBuf, bcb);
+                        pushRef(bcb->_res, 0u);
+                        pinnedBcBuf = YES;
+                    }
                 }
             }
             for (uint32_t i = 0; i < inlineSampCount && i < kNMV2MaxInlineSamplers; ++i) {
@@ -43248,6 +43294,12 @@ static id<MTLBuffer> nmv2_icb_pack_parent_tex_samp_slice(
         const uint32_t sl = sampSlot(s);
         if (samps[s] && sl < slotCount) {
             memcpy(base + (size_t)sl * 64u, samps[s]->_a740Descriptor, 64u);
+            if (samps[s]->_borderColorBuf) {
+                NMV2Buffer *bcb = nm_v2_as_buffer(samps[s]->_borderColorBuf);
+                if (bcb && bcb->_res.token_id != 0ULL) {
+                    nmv2_icb_snap_push_res(extraRes, extraWr, extraCnt, bcb->_res, 0u);
+                }
+            }
         }
     }
     for (uint32_t i = 0u; i < inlineSampCount && i < kNMV2MaxInlineSamplers; ++i) {
@@ -43943,7 +43995,8 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsMirrorClampToEdgeSamplerMode { return YES; }
 - (BOOL)supports32bpcMSAATextures { return YES; }
 - (BOOL)supportsTexture2DMultisampleArray { return NO; }
-- (BOOL)supportsCustomBorderColor { return NO; }
+- (BOOL)supportsCustomBorderColor { return YES; }
+- (BOOL)isCustomBorderColorSupported { return YES; }
 - (BOOL)supportsSamplerAddressModeClampToHalfBorder { return NO; }
 - (BOOL)supportsForceSeamsOnCubemaps { return NO; }
 - (BOOL)supportsUnalignedVertexFetch { return YES; }
@@ -52157,6 +52210,19 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         sp.unnormalized_coords = descriptor.normalizedCoordinates ? 0u : 1u;
         sp.border_color = nm_v2_map_sampler_border(descriptor.borderColor);
+        NMV2DeviceState *bcSt = nm_v2_state(self);
+        id<MTLBuffer> bcBuf = nmv2_border_color_configure_sampler(
+            (__bridge const void *)bcSt, (id<MTLDevice>)self, descriptor, &sp);
+        s->_borderColorBuf = bcBuf;
+        if (bcBuf && bcSt && bcSt->_dev) {
+            NMV2Buffer *bcb = nm_v2_as_buffer(bcBuf);
+            if (bcb && bcb->_res.token_id != 0) {
+                nm_v2_resource_mark_cpu_written(bcSt->_dev, bcb->_res.token_id,
+                                                bcb->_res.token_generation,
+                                                bcb->_res.token_kind,
+                                                bcb->_res.token_flags);
+            }
+        }
         sp.lod_min_clamp = descriptor.lodMinClamp;
         sp.lod_max_clamp = descriptor.lodMaxClamp;
         s->_label = [descriptor.label copy];

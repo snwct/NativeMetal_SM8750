@@ -6877,6 +6877,49 @@ void test_a830_depth_bounds_testing() {
     std::printf("PASS: test_a830_depth_bounds_testing\n");
 }
 
+void test_a830_custom_border_color_base() {
+    constexpr uint64_t kGen = 1ULL;
+    constexpr uint64_t kBcolorVa = 0x176000000ULL;
+    NmPm4EmitConfig cfg{};
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+    cfg.max_dwords_per_ib = 16384u;
+    cfg.max_bo_refs_per_ib = 256u;
+    cfg.max_relocs_per_ib = 1024u;
+
+    NmCommandRecord barrier{};
+    barrier.opcode = NM_CMD_BARRIER;
+    barrier.inline_args[0] = 0xFFFFFFFFULL;
+    const auto batch = build_batch(kGen, {barrier}, {}, {}, {}, {});
+
+    nm_pm4_set_border_color_base(kBcolorVa);
+    NmPm4SegmentedResult out{};
+    assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &out) == NM_EMIT_OK);
+    nm_pm4_set_border_color_base(0ULL);
+
+    uint32_t gfx_hit = 0u, cs_hit = 0u;
+    for (uint32_t i = 0u; i < out.word_count;) {
+        const uint32_t h = out.words[i];
+        if ((h >> 28u) == 4u) {
+            const uint32_t cnt = h & 0x7Fu;
+            const uint32_t reg = (h >> 8u) & 0x3FFFFu;
+            if (cnt == 2u && i + 2u < out.word_count) {
+                const uint64_t va = static_cast<uint64_t>(out.words[i + 1u]) |
+                                    (static_cast<uint64_t>(out.words[i + 2u]) << 32u);
+                if (reg == REG_A6XX_TPL1_GFX_BORDER_COLOR_BASE && va == kBcolorVa) ++gfx_hit;
+                if (reg == REG_A6XX_TPL1_CS_BORDER_COLOR_BASE && va == kBcolorVa) ++cs_hit;
+            }
+            i += 1u + cnt;
+        } else if ((h >> 28u) == 7u) {
+            i += 1u + (h & 0x7FFFu);
+        } else {
+            ++i;
+        }
+    }
+    assert(gfx_hit == 1u && cs_hit == 1u);
+    nm_pm4_a740_result_free(&out);
+    std::printf("PASS: test_a830_custom_border_color_base\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6909,6 +6952,7 @@ int main(int argc, char **argv) {
     test_a830_icb_execute_indirect_ib2_and_templates();
     test_a830_programmable_sample_positions();
     test_a830_depth_bounds_testing();
+    test_a830_custom_border_color_base();
     std::printf("PASS: pm4_a830_test (all Phase 2 + Phase 3 + Phase 4A + Phase 4B + Phase 5 + Pre-PR OPT-C/clip/concurrent-resolve/fast-chain Gen8 assertions passed)\n");
     return 0;
 }

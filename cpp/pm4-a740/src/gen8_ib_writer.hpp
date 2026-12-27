@@ -33,7 +33,7 @@ inline constexpr uint32_t kSysmemVpcPosBufOffset = 0x00AB0000u;
 inline constexpr uint32_t kSysmemVpcBvPosBufSize = 0x00008000u;  // 32 KiB
 inline constexpr uint32_t kSysmemVpcBvPosBufOffset = 0x00BD0000u;
 
-inline constexpr uint32_t kA830PreambleDwords = 64u;
+inline constexpr uint32_t kA830PreambleDwords = 72u;
 inline constexpr uint32_t kA830PostBarrierReserveDwords = 28u;
 inline constexpr uint32_t kA8303dStaticInitDwords = 140u;
 
@@ -1556,6 +1556,14 @@ private:
         };
         st = emit_context_reg_bunch(init_regs, 11u);
         if (st != NM_EMIT_OK) return st;
+
+        const uint64_t bcolor_va = nm_pm4_get_border_color_base();
+        if (bcolor_va != 0ULL && (bcolor_va & 0x7FULL) == 0ULL) {
+            st = emit_reg64(fd_reg_pair{.reg = REG_A6XX_TPL1_GFX_BORDER_COLOR_BASE, .value = 0ULL}, bcolor_va);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_reg64(fd_reg_pair{.reg = REG_A6XX_TPL1_CS_BORDER_COLOR_BASE, .value = 0ULL}, bcolor_va);
+            if (st != NM_EMIT_OK) return st;
+        }
 
         st = emit_disable_all_draw_states();
         if (st != NM_EMIT_OK) return st;
