@@ -110,7 +110,9 @@ bool nmba_deserialize_entry_payload(const uint8_t *data,
     if (!rd.get_lstr(outRev, 256u)) return false;
     uint32_t stageCount = 0u;
     if (!rd.get_u32(stageCount)) return false;
-    if (entryKind == kNMV2ArchiveEntryCompute) {
+    if (entryKind == kNMV2ArchiveEntryCompute ||
+        entryKind == kNMV2ArchiveEntryFunction ||
+        entryKind == kNMV2ArchiveEntryStitchedLibrary) {
         if (stageCount != 1u) return false;
     } else if (entryKind == kNMV2ArchiveEntryRender) {
         if (stageCount < 1u || stageCount > 3u) return false;
@@ -127,8 +129,10 @@ bool nmba_deserialize_entry_payload(const uint8_t *data,
             !rd.get_bytes(rec.stage_key.data(), 32u) || !rd.get_u32(blobLen)) {
             return false;
         }
-        if (rec.role < kNMV2ArchiveStageCompute || rec.role > kNMV2ArchiveStageBinningVs) return false;
-        if (rec.codec != kNMV2ArchiveCodecAirCacheNmac && rec.codec != kNMV2ArchiveCodecSynthetic) return false;
+        if (rec.role < kNMV2ArchiveStageCompute || rec.role > kNMV2ArchiveStageStitched) return false;
+        if (rec.codec != kNMV2ArchiveCodecAirCacheNmac &&
+            rec.codec != kNMV2ArchiveCodecSynthetic &&
+            rec.codec != kNMV2ArchiveCodecAirBitcode) return false;
         const uint32_t rbit = (1u << rec.role);
         if ((seenRoleMask & rbit) != 0u) return false;
         seenRoleMask |= rbit;
@@ -140,6 +144,12 @@ bool nmba_deserialize_entry_payload(const uint8_t *data,
     if (rd.pos != len) return false;
     if (entryKind == kNMV2ArchiveEntryCompute) {
         return seenRoleMask == (1u << kNMV2ArchiveStageCompute);
+    }
+    if (entryKind == kNMV2ArchiveEntryFunction) {
+        return seenRoleMask == (1u << kNMV2ArchiveStageFunction);
+    }
+    if (entryKind == kNMV2ArchiveEntryStitchedLibrary) {
+        return seenRoleMask == (1u << kNMV2ArchiveStageStitched);
     }
     constexpr uint32_t kRenderAllowedMask =
         (1u << kNMV2ArchiveStageVertex) |
@@ -337,7 +347,11 @@ bool nmba_deserialize_archive_bytes(const uint8_t *raw,
               idxRd.get_bytes(pSha, 32u))) {
             return fail("binary archive index entry is truncated");
         }
-        if (rsv0 != 0u || (ent.entry_kind != kNMV2ArchiveEntryCompute && ent.entry_kind != kNMV2ArchiveEntryRender)) {
+        if (rsv0 != 0u ||
+            (ent.entry_kind != kNMV2ArchiveEntryCompute &&
+             ent.entry_kind != kNMV2ArchiveEntryRender &&
+             ent.entry_kind != kNMV2ArchiveEntryFunction &&
+             ent.entry_kind != kNMV2ArchiveEntryStitchedLibrary)) {
             return fail("binary archive index entry has invalid kind or reserved bits");
         }
         if (pLen == 0u || pOff != expectedOff || pLen > payloadTotal - pOff) {

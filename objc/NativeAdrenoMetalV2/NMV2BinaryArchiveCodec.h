@@ -38,8 +38,10 @@ inline constexpr uint8_t kNmsbMagic[8] = {'N', 'M', 'S', 'B', '0', '0', '0', '1'
 #endif
 
 enum NMV2BinaryArchiveEntryKind : uint32_t {
-    kNMV2ArchiveEntryCompute = 1u,
-    kNMV2ArchiveEntryRender  = 2u,
+    kNMV2ArchiveEntryCompute         = 1u,
+    kNMV2ArchiveEntryRender          = 2u,
+    kNMV2ArchiveEntryFunction        = 3u,
+    kNMV2ArchiveEntryStitchedLibrary = 4u,
 };
 
 enum NMV2BinaryArchiveStageRole : uint32_t {
@@ -47,11 +49,14 @@ enum NMV2BinaryArchiveStageRole : uint32_t {
     kNMV2ArchiveStageVertex    = 2u,
     kNMV2ArchiveStageFragment  = 3u,
     kNMV2ArchiveStageBinningVs = 4u,
+    kNMV2ArchiveStageFunction  = 5u,
+    kNMV2ArchiveStageStitched  = 6u,
 };
 
 enum NMV2BinaryArchiveStageCodec : uint32_t {
     kNMV2ArchiveCodecAirCacheNmac = 1u,
     kNMV2ArchiveCodecSynthetic    = 2u,
+    kNMV2ArchiveCodecAirBitcode   = 3u,
 };
 
 struct NMV2BinaryArchiveStageRecord {

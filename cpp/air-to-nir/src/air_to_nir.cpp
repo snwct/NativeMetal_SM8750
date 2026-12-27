@@ -5195,18 +5195,24 @@ private:
                 out.ptr = build_selected_ptr_tree_rec(elems, 0u, elems.size(), elem_idx, nir_imm_int(&b_, 0), ptid);
                 return true;
             }
-            if (!opts_.tier2_argbuf && ptr.kind == PtrKind::ArgumentBuffer && ptr.argbuf_fields && !ptr.argbuf_fields->empty()) {
+            if (ptr.kind == PtrKind::ArgumentBuffer && ptr.argbuf_fields && !ptr.argbuf_fields->empty()) {
                 nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
                 uint64_t bo = 0;
                 if (eval_const_u64(off, bo)) {
                     PointerRef resolved;
-                    if (resolve_argbuf_ptr_field(ptr, static_cast<uint32_t>(bo), res_tid, resolved, true)) {
-                        out.is_ptr = true;
-                        out.ptr = std::move(resolved);
-                        return true;
+                    if (resolve_argbuf_ptr_field(ptr, static_cast<uint32_t>(bo), res_tid, resolved, false)) {
+                        if (!opts_.tier2_argbuf || resolved.kind == PtrKind::VisibleFuncTable) {
+                            if (!resolve_argbuf_ptr_field(ptr, static_cast<uint32_t>(bo), res_tid, resolved, true)) {
+                                if (status_ != NM_AIR_OK) return false;
+                            } else {
+                                out.is_ptr = true;
+                                out.ptr = std::move(resolved);
+                                return true;
+                            }
+                        }
                     }
                     if (status_ != NM_AIR_OK) return false;
-                } else {
+                } else if (!opts_.tier2_argbuf) {
                     const uint32_t ptid = cur_mod_->types[res_tid].elem_type;
                     std::vector<std::pair<uint64_t, PointerRef>> cands;
                     for (const auto &f : *ptr.argbuf_fields) {

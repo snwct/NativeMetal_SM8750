@@ -32,6 +32,7 @@
 #include "NativeMetalV2FFI.h"
 #import "../NativeMetalColorHelpers.h"
 #import "../NMV2CounterSampleBuffer.h"
+#import "../NMV2FunctionLinking.h"
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
@@ -366,6 +367,10 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     // Metal 3 shader barycentric coordinates and pull-model interpolation are lowered in air-to-nir.
     NMV2_CAP_CHECK(getBool("areRasterOrderGroupsSupported"));
     NMV2_CAP_CHECK(getBool("supportsRasterOrderGroups"));
+    NMV2_CAP_CHECK(getBool("supportsDynamicLibraries"));
+    NMV2_CAP_CHECK(getBool("supportsRenderDynamicLibraries"));
+    NMV2_CAP_CHECK(getBool("supportsFunctionPointers"));
+    NMV2_CAP_CHECK(getBool("supportsFunctionPointersFromRender"));
     NMV2_CAP_CHECK(getBool("areBarycentricCoordsSupported"));
     NMV2_CAP_CHECK(getBool("supportsShaderBarycentricCoordinates"));
     NMV2_CAP_CHECK(getBool("supportsPullModelInterpolation"));
@@ -7221,6 +7226,50 @@ static void test_metal3_io_command_queue_and_compression(id<MTLDevice> dev) {
     printf("PASS: test_metal3_io_command_queue_and_compression\n");
 }
 
+static void test_metal3_function_linking_and_vft(id<MTLDevice> dev) {
+    @autoreleasepool {
+        assert([dev supportsDynamicLibraries] == YES);
+        assert([dev supportsRenderDynamicLibraries] == YES);
+        assert([dev supportsFunctionPointers] == YES);
+        assert([dev supportsFunctionPointersFromRender] == YES);
+
+        // 1. VFT cache key determinism & argument buffer VFT side-table.
+        MTLVisibleFunctionTableDescriptor *vd = [[MTLVisibleFunctionTableDescriptor alloc] init];
+        vd.functionCount = 2;
+        id<MTLVisibleFunctionTable> vft =
+            ((id<MTLVisibleFunctionTable> (*)(id, SEL, id))objc_msgSend)(
+                dev, @selector(newVisibleFunctionTableWithDescriptor:), vd);
+        assert(vft != nil);
+        NMV2VftBindingList b1;
+        nm_v2_vft_merge_slot(3u, vft, b1);
+        NSString *kEmpty = nm_v2_vft_compute_cache_key(b1);
+        assert(kEmpty != nil && kEmpty.length == 64u);
+
+        id<MTLBuffer> ab = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        assert(ab != nil);
+        nm_v2_argbuf_vft_record(ab, 0ULL, 0u, vft);
+        NMV2VftBindingList collected;
+        nm_v2_argbuf_vft_collect(ab, 0ULL, collected);
+        assert(collected.size() == 1u && collected[0].locationIndex == 0u && collected[0].vft == vft);
+        nm_v2_argbuf_vft_record(ab, 0ULL, 0u, nil);
+        collected.clear();
+        nm_v2_argbuf_vft_collect(ab, 0ULL, collected);
+        assert(collected.empty());
+
+        // 2. BinaryArchive Metal 3 standalone function key determinism.
+        uint8_t bcH[32]{};
+        uint8_t fcH[32]{};
+        bcH[0] = 0xAAu;
+        fcH[0] = 0x55u;
+        uint8_t kA[32]{}, kB[32]{};
+        nmba_compute_standalone_function_key(NM_ADRENO830_CHIP_ID, 1u, "rev1", @"fnA", @"fnA_spec", 3u, bcH, fcH, kA);
+        nmba_compute_standalone_function_key(NM_ADRENO830_CHIP_ID, 1u, "rev1", @"fnB", @"fnB_spec", 3u, bcH, fcH, kB);
+        assert(memcmp(kA, kB, 32u) != 0);
+
+        printf("PASS: test_metal3_function_linking_and_vft\n");
+    }
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -7293,6 +7342,7 @@ int main() {
         NMV2_RUN_TEST(test_ycbcr_color_helpers_and_raw_swizzle, dev);
         NMV2_RUN_TEST(test_counter_sample_buffer_and_timestamps, dev);
         NMV2_RUN_TEST(test_metal3_io_command_queue_and_compression, dev);
+        NMV2_RUN_TEST(test_metal3_function_linking_and_vft, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
