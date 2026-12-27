@@ -16,12 +16,14 @@
 //! 9. WindowServer cross-process lifecycle & `GopFramebuffer` 3048x2032@120Hz scanout (`layout`)
 
 pub mod batch_builder;
+pub mod icb;
 pub mod layout;
 pub mod render_pass;
 pub mod resource;
 pub mod sync;
 
 pub use batch_builder::*;
+pub use icb::*;
 pub use layout::*;
 pub use render_pass::*;
 pub use resource::*;

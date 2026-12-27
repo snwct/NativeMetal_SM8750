@@ -52,7 +52,12 @@ pub enum CommandOpcode {
     DrawIndexedPrimitivesIndirect = 53,
     SetDepthBias = 54,
     SetVisibilityResult = 55,
+    ExecuteIndirectIb2 = 56,
 }
+
+/// Inline flag bits packed into high 32 bits of `NM_CMD_EXECUTE_INDIRECT_IB2` `inline_args[1]`.
+pub const NM_EXEC_IB2_FLAG_COMPUTE: u32 = 1 << 0;
+pub const NM_EXEC_IB2_FLAG_DISABLE_SDS: u32 = 1 << 1;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -1059,6 +1059,10 @@ uint32_t parse_mtl_data_type_name(const std::string &raw) {
     }
     trim(s);
     if (s.empty()) return kMtlDataNone;
+    if (s.find("depth_stencil_state") != std::string::npos) return 132u; // MTLDataTypeDepthStencilState
+    if (s.find("command_buffer") != std::string::npos) return 80u;       // MTLDataTypeIndirectCommandBuffer
+    if (s.find("render_pipeline_state") != std::string::npos) return 79u;// MTLDataTypeRenderPipeline
+    if (s.find("compute_pipeline_state") != std::string::npos) return 78u;// MTLDataTypeComputePipeline
     if (s.find("texture") != std::string::npos || s.find("depth") != std::string::npos) return kMtlDataTexture;
     if (s == "sampler") return kMtlDataSampler;
     if (s.find("visible_function_table") != std::string::npos) return kMtlDataVft;
@@ -1619,7 +1623,12 @@ struct ArgBufLayoutBuilder {
                             kind = NM_AIR_ARGBUF_TEXTURE; have_kind = true;
                         } else if (ik == "air.sampler") {
                             kind = NM_AIR_ARGBUF_SAMPLER; have_kind = true;
-                        } else if (ik == "air.visible_function_table") {
+                        } else if (ik == "air.visible_function_table" ||
+                                   ik == "air.command_buffer" ||
+                                   ik == "air.render_pipeline_state" ||
+                                   ik == "air.compute_pipeline_state" ||
+                                   ik == "air.depth_stencil_state" ||
+                                   ik == "air.intersection_function_table") {
                             kind = NM_AIR_ARGBUF_VFT; have_kind = true;
                         } else if (ik == "air.indirect_constant") {
                             kind = NM_AIR_ARGBUF_CONSTANT; have_kind = true;

@@ -157,7 +157,7 @@ impl Default for ComputePipelineReflectionPayload {
 
 /// Index range into one of a `CommandPlan`'s side arenas (`PlanArenas`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ArenaRange {
+pub(crate) struct ArenaRange {
     start: u32,
     len: u32,
 }
@@ -177,7 +177,7 @@ impl ArenaRange {
 
 /// Appends `items` to `arena` and returns the range they occupy.
 #[inline]
-fn push_range<T: Copy>(arena: &mut Vec<T>, items: &[T]) -> ArenaRange {
+pub(crate) fn push_range<T: Copy>(arena: &mut Vec<T>, items: &[T]) -> ArenaRange {
     let start = arena.len() as u32;
     arena.extend_from_slice(items);
     ArenaRange { start, len: items.len() as u32 }
@@ -259,7 +259,7 @@ struct PlannedComputePipeline {
 /// index or `ArenaRange`, so recording an op never allocates once a pooled plan is warm, and
 /// `reset_for_reuse` keeps every capacity for the next command buffer.
 #[derive(Debug, Default)]
-struct PlanArenas {
+pub(crate) struct PlanArenas {
     pass_descs: Vec<RenderPassDescriptor>,
     /// Color-attachment vectors of reset pass descriptors, reused by `begin_render_pass_from_parts`.
     spare_color_vecs: Vec<Vec<RenderPassAttachment>>,
@@ -271,7 +271,7 @@ struct PlanArenas {
     vb_sizes: Vec<u64>,
     vb_attrs: Vec<VertexAttributeSpec>,
     bytes: Vec<u8>,
-    resource_refs: Vec<(NmResourceToken, u32)>,
+    pub(crate) resource_refs: Vec<(NmResourceToken, u32)>,
     tokens: Vec<NmResourceToken>,
     /// Scratch for GMEM pass fusion, which rebuilds the op list into it.
     spare_ops: Vec<PlannedOp>,
@@ -365,7 +365,7 @@ impl PlanArenas {
 /// One recorded encoder command. `Copy` and small: variable-length or large payloads live in the
 /// owning plan's `PlanArenas` and are referenced by index / `ArenaRange`.
 #[derive(Debug, Clone, Copy)]
-enum PlannedOp {
+pub(crate) enum PlannedOp {
     BeginPass {
         pass_id: u32,
         unsplittable: bool,
@@ -610,6 +610,14 @@ enum PlannedOp {
     SetComputeConcurrent {
         concurrent: bool,
     },
+    ExecuteIndirectIb2 {
+        ib2_buffer: NmResourceToken,
+        ib2_offset: u64,
+        ib2_word_count: u32,
+        is_compute: bool,
+        disable_sds: bool,
+        extra_resources: ArenaRange,
+    },
 }
 
 /// Per-command-buffer arena plan built on the encoding thread with ZERO per-draw FFI (Contract 4).
@@ -619,13 +627,13 @@ pub struct CommandPlan {
     backend_kind: BackendKind,
     feature_bits: u64,
     batch_flags: u32,
-    active_pass_id: u32,
+    pub(crate) active_pass_id: u32,
     next_pass_id: u32,
     /// `PlanArenas::pass_descs` index of the open pass's descriptor, if it has one.
-    active_pass_desc: Option<u32>,
-    ops: Vec<PlannedOp>,
-    arenas: PlanArenas,
-    explicit_leases: ResourceLeaseSet,
+    pub(crate) active_pass_desc: Option<u32>,
+    pub(crate) ops: Vec<PlannedOp>,
+    pub(crate) arenas: PlanArenas,
+    pub(crate) explicit_leases: ResourceLeaseSet,
     /// Per-render-pass `useResource:` / `useHeap:` declarations (#250.2) for exact self-feedback,
     /// UAV-write, and resolve-WAR hazard tracking across GMEM pass fusion.
     pass_use_resources: BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
@@ -638,14 +646,17 @@ pub struct CommandPlan {
     /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
     oq_scratch: Option<(NmResourceToken, u64, u32)>,
     /// Commit-time patchable direct ST6_UBO entries: `(patch_id, ops_index)`.
-    ubo_patch_entries: Vec<(u32, usize)>,
+    pub(crate) ubo_patch_entries: Vec<(u32, usize)>,
+    /// Active pre-pass hoist state (`saved_pass_id`, `saved_pass_desc`, `hoist_start_op_idx`)
+    /// for GPU ICB-to-IB2 translation dispatches spliced before the currently open `BeginPass`.
+    pub(crate) pre_pass_hoist: Option<(u32, Option<u32>, usize)>,
     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
     /// `pm4-a740` `IbLimits` (#250.1). Defaults match `IbLimits::default()` (`16384 / 256 / 1024`).
     max_ib_dwords: u32,
     max_ib_bo_refs: u32,
     max_ib_relocs: u32,
     chip_id: u32,
-    committed: bool,
+    pub(crate) committed: bool,
 }
 
 /// Optional stage-hint bits packed into high bits of `pass_use_resources` / `UseResource` access masks.
@@ -736,6 +747,7 @@ impl CommandPlan {
             pass_separate_stencil: Vec::new(),
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
+            pre_pass_hoist: None,
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
@@ -768,6 +780,7 @@ impl CommandPlan {
             pass_separate_stencil: Vec::new(),
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
+            pre_pass_hoist: None,
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
@@ -822,6 +835,7 @@ impl CommandPlan {
         self.pass_separate_stencil.clear();
         self.oq_scratch = None;
         self.ubo_patch_entries.clear();
+        self.pre_pass_hoist = None;
         self.committed = false;
     }
 
@@ -1168,6 +1182,21 @@ impl CommandPlan {
                     bound_resources: shift_range(bound_resources, mark.resource_refs),
                     push_constants: shift_range(push_constants, mark.bytes),
                     scratch_buffer,
+                },
+                PlannedOp::ExecuteIndirectIb2 {
+                    ib2_buffer,
+                    ib2_offset,
+                    ib2_word_count,
+                    is_compute,
+                    disable_sds,
+                    extra_resources,
+                } => PlannedOp::ExecuteIndirectIb2 {
+                    ib2_buffer,
+                    ib2_offset,
+                    ib2_word_count,
+                    is_compute,
+                    disable_sds,
+                    extra_resources: shift_range(extra_resources, mark.resource_refs),
                 },
                 // Ops with no arena references and no pass_id:
                 op @ (PlannedOp::SetViewportScissor { .. }
@@ -5235,6 +5264,20 @@ impl CommandPlan {
                                     } => {
                                         add_hoist(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
                                         add_hoist(*indirect_buffer, stage_mask::ALL_COMMANDS, ACCESS_READ);
+                                    }
+                                    PlannedOp::ExecuteIndirectIb2 {
+                                        ib2_buffer,
+                                        extra_resources,
+                                        ..
+                                    } => {
+                                        // CP_INDIRECT_BUFFER reads IB2 words via CP PFP/ME directly
+                                        // from DDR (bypassing L2 UCHE), requiring ALL_COMMANDS flush.
+                                        add_hoist(*ib2_buffer, stage_mask::ALL_COMMANDS, ACCESS_READ);
+                                        for &(tok, acc) in extra_resources.of(&arenas.resource_refs) {
+                                            if tok.id != 0 {
+                                                add_hoist(tok, stage_mask::ALL_COMMANDS, acc);
+                                            }
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -9321,6 +9364,107 @@ impl CommandPlan {
                         reserved: 0,
                     });
                 }
+                PlannedOp::ExecuteIndirectIb2 {
+                    ib2_buffer,
+                    ib2_offset,
+                    ib2_word_count,
+                    is_compute,
+                    disable_sds,
+                    extra_resources,
+                } => {
+                    if (ib2_offset & 3) != 0
+                        || ib2_word_count == 0
+                        || ib2_word_count > crate::icb::NM_ICB_MAX_IB2_WORDS
+                    {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
+                    let ib2_idx = ensure_res(ib2_buffer, &mut resources, res_index_by_id)?;
+                    let ib2_desc = resources[ib2_idx as usize];
+                    let ib2_bytes = u64::from(ib2_word_count) * 4u64;
+                    let ib2_end = ib2_offset
+                        .checked_add(ib2_bytes)
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    if ib2_end > ib2_desc.gpu_addr.size_bytes {
+                        return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    let ib2_va = ib2_desc
+                        .gpu_addr
+                        .va
+                        .checked_add(ib2_offset)
+                        .ok_or(EmitStatus::BoundsOverflow)?;
+                    // CP_INDIRECT_BUFFER reads IB2 from DDR via CP PFP/ME, bypassing GPU L2 UCHE.
+                    emit_barrier_if_needed(
+                        hazards,
+                        &mut commands,
+                        cur_pass_id,
+                        cur_pass_unsplittable,
+                        ib2_buffer,
+                        stage_mask::ALL_COMMANDS,
+                        ACCESS_READ,
+                    );
+                    let mut extra_relocs: Vec<(u32, u64, u32)> = Vec::new();
+                    for &(tok, acc) in extra_resources.of(&arenas.resource_refs) {
+                        if tok.id == 0 {
+                            continue;
+                        }
+                        let r_idx = ensure_res(tok, &mut resources, res_index_by_id)?;
+                        let r_va = resources[r_idx as usize].gpu_addr.va;
+                        let eff_acc = if (acc & ACCESS_WRITE) != 0 {
+                            ACCESS_READ | ACCESS_WRITE
+                        } else {
+                            ACCESS_READ
+                        };
+                        emit_barrier_if_needed(
+                            hazards,
+                            &mut commands,
+                            cur_pass_id,
+                            cur_pass_unsplittable,
+                            tok,
+                            stage_mask::ALL_COMMANDS,
+                            eff_acc,
+                        );
+                        extra_relocs.push((r_idx, r_va, eff_acc));
+                    }
+                    let cmd_idx = commands.len() as u32;
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::ExecuteIndirectIb2 as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: 0,
+                        resource_count: 0,
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [
+                            ib2_va,
+                            crate::icb::pack_execute_ib2_arg1(
+                                ib2_word_count,
+                                is_compute,
+                                disable_sds,
+                            ),
+                            0,
+                            0,
+                            0,
+                        ],
+                    });
+                    relocs.push(NmRelocEntry {
+                        command_index: cmd_idx,
+                        resource_index: ib2_idx,
+                        offset_in_resource: ib2_offset,
+                        expected_va: ib2_va,
+                        access_flags: ACCESS_READ,
+                        reserved: 0,
+                    });
+                    for (r_idx, r_va, eff_acc) in extra_relocs {
+                        relocs.push(NmRelocEntry {
+                            command_index: cmd_idx,
+                            resource_index: r_idx,
+                            offset_in_resource: 0,
+                            expected_va: r_va,
+                            access_flags: eff_acc,
+                            reserved: 0,
+                        });
+                    }
+                }
                 PlannedOp::FenceDep(dep) => {
                     validate_fence_dependency(&dep, self.backend_kind as u32, min_fence_generation)
                         .map_err(PlanError::InvalidFence)?;
@@ -10685,6 +10829,7 @@ fn pass_has_sync_or_non_render_op(ops: &[PlannedOp]) -> bool {
                 | PlannedOp::SignalEvent { .. }
                 | PlannedOp::WaitEvent { .. }
                 | PlannedOp::WriteTimestamp { .. }
+                | PlannedOp::ExecuteIndirectIb2 { .. }
                 | PlannedOp::FenceDep(_)
         )
     })

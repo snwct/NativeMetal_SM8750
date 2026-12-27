@@ -605,11 +605,14 @@ public:
                                 if (!cf->is_declaration) {
                                     if (cg_seen.insert(cf).second) cg_worklist.push_back(cf);
                                 } else if (cf->name.find("atomic") != std::string::npos ||
+                                           is_icb_intrinsic(cf->name) ||
                                            starts_with(cf->name, "llvm.memcpy") ||
                                            starts_with(cf->name, "llvm.memmove") ||
                                            starts_with(cf->name, "llvm.memset")) {
                                     // Only count memcpy/memset if dst pointer is addrspace(1) (not local alloca!).
-                                    bool is_dev_intrinsic = (cf->name.find("atomic") != std::string::npos);
+                                    bool is_dev_intrinsic = (cf->name.find("atomic") != std::string::npos) ||
+                                                            (is_icb_intrinsic(cf->name) &&
+                                                             cf->name != "air.get_size_command_buffer");
                                     if (!is_dev_intrinsic && !mi.operands.empty()) {
                                         if (const AirValueRef *vr = cur_mod_->lookup_value(mfn, mi.operands[0])) {
                                             if (vr->type_id < cur_mod_->types.size() &&
@@ -1300,7 +1303,10 @@ private:
                 argbuf_ubo_slot_base_ = 200u;
             }
         }
-        if (!can_promote_argbuf_tp_in_stage() || fn.blocks.empty()) return;
+        if (!can_promote_argbuf_tp_in_stage() || fn.blocks.empty() ||
+            opts_.global_addr_buffer_mask == 0x7FFFFFFFu) {
+            return;
+        }
 
         // Collect read-only stage buffer parameters (constant as=2 AND read-only device as=1,
         // e.g. MoltenVK `device const uint* spvDynamicOffsets [[buffer(19)]]`) so dynamic UBO offsets
@@ -1682,6 +1688,7 @@ private:
                         const std::string &oname = cur_mod_->types[lt.elem_type].name;
                         const bool is_tex_type =
                             (oname.find("texture") != std::string::npos || oname.find("depth") != std::string::npos) &&
+                            oname.find("depth_stencil_state") == std::string::npos &&
                             oname.find("visible_function_table") == std::string::npos &&
                             oname.find("intersection_function_table") == std::string::npos;
                         const bool is_smp_type = (!is_tex_type && oname.find("sampler") != std::string::npos);
@@ -2243,7 +2250,8 @@ private:
         if (etid >= cur_mod_->types.size()) return true;
         const AirType &et = cur_mod_->types[etid];
         if (et.kind == TypeKind::Opaque) {
-            if (et.name.find("texture") != std::string::npos || et.name.find("depth") != std::string::npos) {
+            if ((et.name.find("texture") != std::string::npos || et.name.find("depth") != std::string::npos) &&
+                et.name.find("depth_stencil_state") == std::string::npos) {
                 return base.kind == PtrKind::Texture;
             }
             if (et.name.find("sampler") != std::string::npos) {
@@ -3493,6 +3501,26 @@ private:
                     }
                     meta_.uses_shared_mem = true;
                     record_binding(NM_AIR_BIND_BUFFER_THREADGROUP, arg, arg.location_index);
+                } else if (opts_.bindless && arg.location_index < 31u &&
+                           ((opts_.global_addr_buffer_mask & (1u << arg.location_index)) != 0u)) {
+                    // Metal 3 ICB / large-buffer 64-bit global VA mode: materialize base VA from
+                    // NM_A740_SLOT_BUF_VA_TABLE (slot 31) across VS/FS/CS for both device and
+                    // constant buffers so GPU-encoded ICB buffer VAs work with zero size metadata.
+                    av.ptr.argbuf_name = arg.arg_name;
+                    PointerRef tmp{};
+                    tmp.kind = PtrKind::DeviceBuffer;
+                    tmp.metal_index = arg.location_index;
+                    tmp.desc_slot = arg.location_index;
+                    nir_def *va = materialize_buffer_va(tmp);
+                    if (!va) return false;
+                    av.ptr.kind = PtrKind::GlobalAddr;
+                    av.ptr.metal_index = arg.location_index;
+                    av.ptr.desc_slot = arg.location_index;
+                    av.ptr.global_va = va;
+                    av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                    av.ptr.is_constant_space = (arg.address_space == 2u);
+                    mark_compact_slot_used(arg.location_index);
+                    record_binding(NM_AIR_BIND_BUFFER_DEVICE, arg, arg.location_index);
                 } else if (((arg.address_space == 2 && !(arg.access & NM_AIR_ACCESS_WRITE) &&
                              arg.buffer_size > 0u && arg.buffer_size <= 65536u) ||
                             (arg.arg_name == "spvDynamicOffsets" && !(arg.access & NM_AIR_ACCESS_WRITE) &&
@@ -3515,26 +3543,10 @@ private:
                     }
                 } else {
                     av.ptr.argbuf_name = arg.arg_name;
-                    if (entry_.stage == AirStage::Compute && opts_.bindless &&
-                        arg.location_index < 31u &&
-                        ((opts_.global_addr_buffer_mask & (1u << arg.location_index)) != 0u)) {
-                        PointerRef tmp{};
-                        tmp.kind = PtrKind::DeviceBuffer;
-                        tmp.metal_index = arg.location_index;
-                        tmp.desc_slot = arg.location_index;
-                        nir_def *va = materialize_buffer_va(tmp);
-                        if (!va) return false;
-                        av.ptr.kind = PtrKind::GlobalAddr;
-                        av.ptr.metal_index = arg.location_index;
-                        av.ptr.desc_slot = arg.location_index;
-                        av.ptr.global_va = va;
-                        av.ptr.byte_offset = nir_imm_int(&b_, 0);
-                    } else {
-                        av.ptr.kind = PtrKind::DeviceBuffer;
-                        if (!opts_.bindless) {
-                            b_.shader->info.num_ssbos = std::max(b_.shader->info.num_ssbos,
-                                                                 static_cast<uint8_t>(arg.location_index + 1));
-                        }
+                    av.ptr.kind = PtrKind::DeviceBuffer;
+                    if (!opts_.bindless) {
+                        b_.shader->info.num_ssbos = std::max(b_.shader->info.num_ssbos,
+                                                             static_cast<uint8_t>(arg.location_index + 1));
                     }
                     mark_compact_slot_used(arg.location_index);
                     record_binding(NM_AIR_BIND_BUFFER_DEVICE, arg, arg.location_index);
@@ -3597,6 +3609,21 @@ private:
                 av.ptr.argbuf_fields = std::make_shared<std::vector<AirArgBufField>>(arg.argbuf_fields);
                 av.ptr.argbuf_name = arg.arg_name;
                 av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                if (opts_.bindless && opts_.tier2_argbuf && arg.location_index < 31u &&
+                    ((opts_.global_addr_buffer_mask & (1u << arg.location_index)) != 0u)) {
+                    PointerRef tmp{};
+                    tmp.kind = PtrKind::ArgumentBuffer;
+                    tmp.metal_index = arg.location_index;
+                    tmp.desc_slot = arg.location_index;
+                    nir_def *va = materialize_buffer_va(tmp);
+                    if (!va) return false;
+                    av.ptr.kind = PtrKind::GlobalAddr;
+                    av.ptr.global_va = va;
+                    av.ptr.is_constant_space = (arg.address_space == 2u);
+                    mark_compact_slot_used(arg.location_index);
+                    record_binding(NM_AIR_BIND_ARGUMENT_BUFFER, arg, arg.location_index);
+                    break;
+                }
                 const uint32_t direct_ubo_idx =
                     (opts_.tier2_argbuf && arg.buffer_size <= 524272u) ? alloc_direct_st6_ubo_idx() : UINT32_MAX;
                 if (direct_ubo_idx < NM_AIR_MAX_DIRECT_UBOS) {
@@ -7509,6 +7536,7 @@ private:
 
 #include "air_imageblock.inc"
 #include "air_barycentric.inc"
+#include "air_icb.inc"
 
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
@@ -7539,6 +7567,9 @@ private:
         if (starts_with(name,"air.imageblock_") || starts_with(name,"air.get_imageblock_") ||
             starts_with(name,"air.write_imageblock_") || starts_with(name,"air.read_imageblock_"))
             return lower_imageblock_call(name,inst,args,out);
+
+        if (is_icb_intrinsic(name))
+            return lower_icb_call(name, inst, args, out);
 
         // No-op LLVM metadata/lifetime/hint intrinsics
         if (starts_with(name, "llvm.lifetime.") || starts_with(name, "llvm.dbg.") ||

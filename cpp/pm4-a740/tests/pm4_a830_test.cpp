@@ -6568,6 +6568,143 @@ void test_a830_srgb_blit_copy_preserves_raw_bits() {
     std::printf("PASS: test_a830_srgb_blit_copy_preserves_raw_bits\n");
 }
 
+void test_a830_icb_execute_indirect_ib2_and_templates() {
+    // 1. Verify NmA830IcbPm4Template fills real A8XX headers and barrier words.
+    NmA830IcbPm4Template tpl{};
+    assert(nm_pm4_a830_fill_icb_pm4_template(&tpl) == NM_EMIT_OK);
+    assert(tpl.pkt7_nop_prefix != 0u);
+    assert(tpl.pkt7_exec_cs_hdr == pm4_pkt7_hdr(static_cast<uint8_t>(CP_EXEC_CS), 4u));
+    assert(tpl.pkt7_draw_auto_hdr == pm4_pkt7_hdr(static_cast<uint8_t>(CP_DRAW_INDX_OFFSET), 3u));
+    assert(tpl.pkt7_draw_idx_hdr == pm4_pkt7_hdr(static_cast<uint8_t>(CP_DRAW_INDX_OFFSET), 7u));
+    assert(tpl.ubo1_size_384 != 0u);
+    assert(tpl.cs_barrier_word_count >= 4u && tpl.cs_barrier_word_count <= 16u);
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        assert(tpl.draw_w0_auto[i] != 0u);
+        assert(tpl.draw_w0_idx16[i] != 0u);
+        assert(tpl.draw_w0_idx32[i] != 0u);
+    }
+
+    // 2. Pre-compile compute PSO and render PSO IB2 streams.
+    NmA830ComputePsoIb2Desc cdesc{};
+    cdesc.shader_va = 0x170000000ULL;
+    cdesc.constlen_vec4s = 8u;
+    cdesc.full_regs = 4u;
+    cdesc.half_regs = 0u;
+    cdesc.branchstack = 1u;
+    cdesc.instrlen = 2u;
+    cdesc.shared_size_bytes = 2048u;
+    cdesc.threadsize_mode = 1u;
+    cdesc.reflect_flags = nm::pm4::NM_CS_REFLECT_BINDLESS_UAV | nm::pm4::NM_CS_REFLECT_BINDLESS_UBO;
+    cdesc.local_id_regid = 0u;
+    cdesc.linear_local_id_regid = 0xFCu;
+    cdesc.wgid_constid = 0xFCu;
+    cdesc.wgsize_constid = 0xFCu;
+    cdesc.wgoffset_constid = 0xFCu;
+    cdesc.consts_ubo_idx = -1;
+    uint32_t cwords[256]{};
+    uint32_t cwcnt = 0u;
+    assert(nm_pm4_a830_compile_compute_pso_ib2(&cdesc, cwords, 256u, &cwcnt) == NM_EMIT_OK);
+    assert(cwcnt > 0u && cwcnt < 256u);
+
+    NmRenderPipelinePayload rpl{};
+    rpl.vs_va = 0x170010000ULL;
+    rpl.fs_va = 0x170020000ULL;
+    rpl.vs_instrlen = 1u;
+    rpl.fs_instrlen = 1u;
+    rpl.vs_out_count = 1u;
+    rpl.vpc_stride = 4u;
+    rpl.vfd_vertex_regid = 0u;
+    rpl.vfd_instance_regid = 0xFCu;
+    rpl.ps_ij_persp_pixel_regid = 0xFCu;
+    rpl.ps_output_regid = 0u;
+    rpl.mrt0_format = NM_FMT_BGRA8_UNORM;
+    rpl.color_write_mask = 0xFu;
+    rpl.sample_count = 1u;
+    uint32_t rwords[512]{};
+    uint32_t rwcnt = 0u;
+    assert(nm_pm4_a830_compile_render_pso_full_ib2(
+               &rpl, nullptr, nullptr, nullptr,
+               -1, 0ULL, 0ULL, nullptr, 0u, 0u,
+               -1, 0ULL, 0ULL, nullptr, 0u, 0u,
+               rwords, 512u, &rwcnt) == NM_EMIT_OK);
+    assert(rwcnt > 0u && rwcnt < 512u);
+
+    // 3. Emit NM_CMD_EXECUTE_INDIRECT_IB2 in Compute and Render passes and verify CP_INDIRECT_BUFFER.
+    constexpr uint64_t kGen = 1ULL;
+    NmPm4EmitConfig cfg{};
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+    cfg.max_dwords_per_ib = 16384u;
+    cfg.max_bo_refs_per_ib = 256u;
+    cfg.max_relocs_per_ib = 1024u;
+
+    std::vector<NmResourceDescriptor> res_list;
+    res_list.push_back(make_res(1001ULL, NM_RES_BUFFER, 0x171000000ULL, 16384u, kGen));
+    res_list.push_back(make_res(1002ULL, NM_RES_TEXTURE_2D, 0x172000000ULL, 64u * 64u * 4u, kGen));
+
+    NmCommandRecord exec_cs{};
+    exec_cs.opcode = NM_CMD_EXECUTE_INDIRECT_IB2;
+    exec_cs.pass_id = 0u;
+    exec_cs.inline_args[0] = 0x171000000ULL;
+    exec_cs.inline_args[1] = 128ULL | (static_cast<uint64_t>(NM_EXEC_IB2_FLAG_COMPUTE) << 32u);
+    exec_cs.resource_start = 0u;
+    exec_cs.resource_count = 1u;
+
+    NmRenderPassBeginPayload rp{};
+    rp.render_mode = NM_RENDER_MODE_GMEM;
+    rp.render_width = 64u;
+    rp.render_height = 64u;
+    rp.color_count = 1u;
+    rp.sample_count = 1u;
+    rp.colors[0].va = 0x172000000ULL;
+    rp.colors[0].size_bytes = 64u * 64u * 4u;
+    rp.colors[0].width = 64u;
+    rp.colors[0].height = 64u;
+    rp.colors[0].stride_bytes = 64u * 4u;
+    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    rp.colors[0].layout = NM_LAYOUT_LINEAR;
+    rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+    rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+
+    std::vector<uint8_t> pl;
+    NmCommandRecord bp{}, exec_gfx{}, ep{};
+    bp.opcode = NM_CMD_BEGIN_PASS; bp.pass_id = 1u; bp.inline_args[0] = 1u;
+    bp.resource_start = 1u; bp.resource_count = 1u;
+    append_payload(pl, &rp, sizeof(rp), &bp.payload_offset, &bp.payload_bytes);
+    exec_gfx.opcode = NM_CMD_EXECUTE_INDIRECT_IB2; exec_gfx.pass_id = 1u;
+    exec_gfx.inline_args[0] = 0x171000400ULL;
+    exec_gfx.inline_args[1] = 64ULL | (static_cast<uint64_t>(NM_EXEC_IB2_FLAG_DISABLE_SDS) << 32u);
+    exec_gfx.resource_start = 0u; exec_gfx.resource_count = 1u;
+    ep.opcode = NM_CMD_END_PASS; ep.pass_id = 1u; ep.inline_args[0] = 1u;
+
+    const auto batch = build_batch(kGen, {exec_cs, bp, exec_gfx, ep}, res_list, {}, {}, pl);
+    NmPm4SegmentedResult out{};
+    assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &out) == NM_EMIT_OK);
+    uint32_t ib2_hits = 0u;
+    for (uint32_t i = 0u; i < out.word_count;) {
+        const uint32_t h = out.words[i];
+        if ((h >> 28u) == 4u) {
+            i += 1u + (h & 0x7Fu);
+        } else if ((h >> 28u) == 7u) {
+            const uint32_t op = (h >> 16u) & 0x7Fu;
+            const uint32_t cnt = h & 0x7FFFu;
+            if (op == CP_INDIRECT_BUFFER && cnt == 3u && i + 3u < out.word_count) {
+                const uint64_t va = static_cast<uint64_t>(out.words[i + 1u]) |
+                                    (static_cast<uint64_t>(out.words[i + 2u]) << 32u);
+                if ((va == 0x171000000ULL && out.words[i + 3u] == 128u) ||
+                    (va == 0x171000400ULL && out.words[i + 3u] == 64u)) {
+                    ++ib2_hits;
+                }
+            }
+            i += 1u + cnt;
+        } else {
+            ++i;
+        }
+    }
+    assert(ib2_hits == 2u);
+    nm_pm4_a740_result_free(&out);
+    std::printf("PASS: test_a830_icb_execute_indirect_ib2_and_templates\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6597,6 +6734,7 @@ int main(int argc, char **argv) {
     test_a830_fastsync_and_sds_dyn_cache();
     test_a830_round2_blit_gmem_sync_and_generic_clear();
     test_a830_srgb_blit_copy_preserves_raw_bits();
+    test_a830_icb_execute_indirect_ib2_and_templates();
     std::printf("PASS: pm4_a830_test (all Phase 2 + Phase 3 + Phase 4A + Phase 4B + Phase 5 + Pre-PR OPT-C/clip/concurrent-resolve/fast-chain Gen8 assertions passed)\n");
     return 0;
 }

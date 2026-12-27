@@ -62,7 +62,8 @@
         "DRAW_PRIMITIVES_INDIRECT": 52,
         "DRAW_INDEXED_PRIMITIVES_INDIRECT": 53,
         "SET_DEPTH_BIAS": 54,
-        "SET_VISIBILITY_RESULT": 55
+        "SET_VISIBILITY_RESULT": 55,
+        "EXECUTE_INDIRECT_IB2": 56
       }
     },
     "NmVisibilityResultMode": {

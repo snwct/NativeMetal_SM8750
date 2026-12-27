@@ -709,6 +709,15 @@ int32_t nm_v2_batch_signal_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32
 /* Write the GPU CP_ALWAYS_ON_COUNTER (64-bit, 19.2 MHz) to dst + dst_offset (8-byte aligned). */
 int32_t nm_v2_batch_write_timestamp(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
                                     uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset);
+/* Metal 3 ICB: hoist GPU ICB->IB2 translation dispatches before the active BeginPass, and execute an external IB2. */
+int32_t nm_v2_batch_begin_pre_pass_hoist(NmV2CommandBatch *batch);
+int32_t nm_v2_batch_end_pre_pass_hoist(NmV2CommandBatch *batch);
+int32_t nm_v2_batch_execute_indirect_ib2(
+    NmV2CommandBatch *batch, uint64_t ib2_id, uint32_t ib2_gen, uint16_t ib2_kind,
+    uint16_t ib2_flags, uint64_t ib2_offset, uint32_t ib2_word_count, uint32_t is_compute,
+    uint32_t disable_sds, const uint64_t *extra_ids, const uint32_t *extra_gens,
+    const uint16_t *extra_kinds, const uint16_t *extra_flags, const uint8_t *extra_is_write,
+    uint32_t extra_count);
 int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,
                                uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
                                uint64_t value, uint32_t gpu_poll);
@@ -1056,6 +1065,26 @@ int32_t nm_v2_compile_pso_draw_state_binning(NmV2Device *dev,
                                              uint32_t *out_dwords,
                                              uint32_t max_dwords,
                                              uint32_t *out_written_dwords);
+int32_t nm_v2_compile_render_pso_full_ib2(NmV2Device *dev,
+                                          const NmV2RenderPipelineDesc *desc,
+                                          const NmV2RenderPipelineMrtExt *mrt_ext,
+                                          const NmV2RenderPipelineLinkageExt *linkage_ext,
+                                          const NmV2RenderPipelineExt2 *ext2,
+                                          int32_t vs_consts_ubo_idx,
+                                          uint64_t vs_consts_va,
+                                          uint64_t vs_consts_bytes,
+                                          const uint8_t *vs_imm_bytes,
+                                          uint32_t vs_imm_len,
+                                          uint32_t vs_imm_dst_vec4,
+                                          int32_t fs_consts_ubo_idx,
+                                          uint64_t fs_consts_va,
+                                          uint64_t fs_consts_bytes,
+                                          const uint8_t *fs_imm_bytes,
+                                          uint32_t fs_imm_len,
+                                          uint32_t fs_imm_dst_vec4,
+                                          uint32_t *out_dwords,
+                                          uint32_t max_dwords,
+                                          uint32_t *out_written_dwords);
 enum {
     NM_V2_COMPUTE_BUNDLE_BINDLESS   = 1u << 0,
     NM_V2_COMPUTE_BUNDLE_CONSTS_UBO = 1u << 1,

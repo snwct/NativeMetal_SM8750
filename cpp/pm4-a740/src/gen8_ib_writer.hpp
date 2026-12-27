@@ -367,6 +367,20 @@ public:
         }
     }
 
+    void mark_external_ib2_executed() {
+        compute_state_.valid = false;
+        for (uint32_t s = 0u; s < 8u; ++s) {
+            compute_state_.bindless_va[s] = 0ULL;
+            compute_state_.bindless_tokens[s] = NmResourceToken{};
+        }
+        dirty_ccu_ = true;
+        dirty_ccu_depth_ = true;
+        dirty_uche_ = true;
+        stale_ccu_color_read_ = true;
+        stale_ccu_depth_read_ = true;
+        stale_uche_read_ = true;
+    }
+
     NmEmitStatus begin_pass(uint32_t pass_id, bool unsplittable) {
         if (pass_id == 0u || active_pass_id_ != 0u) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;

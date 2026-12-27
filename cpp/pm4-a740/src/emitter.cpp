@@ -8003,6 +8003,36 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 break;
             }
 
+            case NM_CMD_EXECUTE_INDIRECT_IB2: {
+                const uint64_t ib2_va = cmd.inline_args[0];
+                const uint32_t ib2_words = static_cast<uint32_t>(cmd.inline_args[1] & 0xFFFFFFFFu);
+                const uint32_t ib2_flags = static_cast<uint32_t>(cmd.inline_args[1] >> 32u);
+                if (ib2_va == 0ULL || (ib2_va & 3ULL) != 0ULL ||
+                    ib2_words == 0u || ib2_words > 0xFFFFFu) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
+                const uint32_t seg_flag = ((ib2_flags & NM_EXEC_IB2_FLAG_COMPUTE) != 0u)
+                    ? NM_IB_SEG_CONTAINS_COMPUTE : NM_IB_SEG_CONTAINS_RENDER_PASS;
+                st = writer.ensure_budget(16u, n_bos + 1u, n_relocs, seg_flag);
+                if (st != NM_EMIT_OK) return st;
+                st = attach_cmd_refs();
+                if (st != NM_EMIT_OK) return st;
+                st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0u);
+                if (st != NM_EMIT_OK) return st;
+                if ((ib2_flags & NM_EXEC_IB2_FLAG_DISABLE_SDS) != 0u) {
+                    st = writer.emit_disable_all_draw_states();
+                    if (st != NM_EMIT_OK) return st;
+                }
+                const uint32_t ib2_pkt[3] = {
+                    static_cast<uint32_t>(ib2_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((ib2_va >> 32u) & 0xFFFFFFFFu),
+                    ib2_words,
+                };
+                st = writer.emit_pkt7(CP_INDIRECT_BUFFER, ib2_pkt, 3u);
+                if (st != NM_EMIT_OK) return st;
+                break;
+            }
+
             case NM_CMD_SET_COMPUTE_BINDLESS: {
                 const uint32_t slot = static_cast<uint32_t>(cmd.inline_args[0]);
                 const uint64_t bl_va = cmd.inline_args[1];

@@ -275,6 +275,27 @@ unsafe extern "C" {
         out_capacity_words: u32,
         out_word_count: *mut u32,
     ) -> i32;
+    fn nm_pm4_a830_compile_render_pso_full_ib2(
+        pl: *const native_metal_schema::NmRenderPipelinePayload,
+        mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
+        link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
+        ext2: *const native_metal_schema::NmRenderPipelineExt2Payload,
+        vs_consts_ubo_idx: i32,
+        vs_consts_va: u64,
+        vs_consts_bytes: u64,
+        vs_imm_bytes: *const u8,
+        vs_imm_len: u32,
+        vs_imm_dst_vec4: u32,
+        fs_consts_ubo_idx: i32,
+        fs_consts_va: u64,
+        fs_consts_bytes: u64,
+        fs_imm_bytes: *const u8,
+        fs_imm_len: u32,
+        fs_imm_dst_vec4: u32,
+        out_words: *mut u32,
+        out_capacity_words: u32,
+        out_word_count: *mut u32,
+    ) -> i32;
     fn nm_pm4_a740_profile_arm(ts_bo_va: u64, max_slots: u32);
     fn nm_pm4_a740_profile_take(
         out_entries: *mut NmPm4PassProfileEntry,
@@ -5158,6 +5179,141 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
     })
 }
 
+/// Pre-compile full A830 render PSO PM4 stream (for Metal 3 Indirect Command Buffer PSO arena),
+/// reusing `build_render_pipeline_args` directly so struct conversion is never duplicated.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_compile_render_pso_full_ib2(
+    dev: *mut NmV2Device,
+    desc: *const NmV2RenderPipelineDesc,
+    mrt_ext: *const NmV2RenderPipelineMrtExt,
+    linkage_ext: *const NmV2RenderPipelineLinkageExt,
+    ext2: *const NmV2RenderPipelineExt2,
+    vs_consts_ubo_idx: i32,
+    vs_consts_va: u64,
+    vs_consts_bytes: u64,
+    vs_imm_bytes: *const u8,
+    vs_imm_len: u32,
+    vs_imm_dst_vec4: u32,
+    fs_consts_ubo_idx: i32,
+    fs_consts_va: u64,
+    fs_consts_bytes: u64,
+    fs_imm_bytes: *const u8,
+    fs_imm_len: u32,
+    fs_imm_dst_vec4: u32,
+    out_dwords: *mut u32,
+    max_dwords: u32,
+    out_written_dwords: *mut u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null()
+            || desc.is_null()
+            || out_dwords.is_null()
+            || max_dwords == 0
+            || out_written_dwords.is_null()
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        unsafe {
+            *out_written_dwords = 0;
+        }
+        let (pso, ext, link, ext2_opt, _ext2_bos) = match build_render_pipeline_args(
+            desc, mrt_ext, linkage_ext, ext2, 0, 0, 0, 0, 0, 0, 0, 0,
+        ) {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let d = unsafe { &*dev };
+        if !d.profile.supports_pm4_emit() || !d.profile.supports_gmem_plan() {
+            return NM_V2_ERR_UNSUPPORTED;
+        }
+        let Ok(g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let cur_gen = g.backend.address_space_generation();
+        let vs_desc = match g.registry.get_live(pso.vs_shader) {
+            Ok(r) if r.descriptor.gpu_addr.address_space_generation == cur_gen => r.descriptor,
+            _ => return NM_V2_ERR_PLAN,
+        };
+        let fs_desc = match g.registry.get_live(pso.fs_shader) {
+            Ok(r) if r.descriptor.gpu_addr.address_space_generation == cur_gen => r.descriptor,
+            _ => return NM_V2_ERR_PLAN,
+        };
+        let vs_va = vs_desc.gpu_addr.va;
+        let fs_va = fs_desc.gpu_addr.va;
+        let pso_pl = pso.to_payload(vs_va, fs_va);
+        let mrt_pl = ext.map(|e| e.to_payload());
+        drop(g);
+
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        {
+            if d.profile.gpu_gen != native_metal_schema::GpuGen::A8xx as u32 {
+                return NM_V2_ERR_UNSUPPORTED;
+            }
+            let st = unsafe {
+                nm_pm4_a830_compile_render_pso_full_ib2(
+                    &pso_pl,
+                    mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
+                    link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
+                    ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
+                    vs_consts_ubo_idx,
+                    vs_consts_va,
+                    vs_consts_bytes,
+                    vs_imm_bytes,
+                    vs_imm_len,
+                    vs_imm_dst_vec4,
+                    fs_consts_ubo_idx,
+                    fs_consts_va,
+                    fs_consts_bytes,
+                    fs_imm_bytes,
+                    fs_imm_len,
+                    fs_imm_dst_vec4,
+                    out_dwords,
+                    max_dwords,
+                    out_written_dwords,
+                )
+            };
+            if st == 0 {
+                NM_V2_OK
+            } else {
+                NM_V2_ERR_EMIT
+            }
+        }
+        #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
+        {
+            let _ = (
+                &pso_pl,
+                &mrt_pl,
+                &link,
+                &ext2_opt,
+                vs_consts_ubo_idx,
+                vs_consts_va,
+                vs_consts_bytes,
+                vs_imm_bytes,
+                vs_imm_len,
+                vs_imm_dst_vec4,
+                fs_consts_ubo_idx,
+                fs_consts_va,
+                fs_consts_bytes,
+                fs_imm_bytes,
+                fs_imm_len,
+                fs_imm_dst_vec4,
+            );
+            if max_dwords < 4 {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            unsafe {
+                *out_dwords.add(0) = 0x7010_0001;
+                *out_dwords.add(1) = vs_va as u32;
+                *out_dwords.add(2) = fs_va as u32;
+                *out_dwords.add(3) = 0x0000_A830;
+                *out_written_dwords = 4;
+            }
+            NM_V2_OK
+        }
+    })
+}
+
 /// Pre-compile immutable VS-only A740/A750 PSO state for HW-VSC BINNING_PASS (`CP_SET_DRAW_STATE` group 0).
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -8863,6 +9019,113 @@ pub extern "C" fn nm_v2_batch_write_timestamp(
         };
         p.write_timestamp(token_from_raw(dst_id, dst_gen, dst_kind, dst_flags), dst_offset);
         NM_V2_OK
+    })
+}
+
+/// Begin hoisting subsequent outside-pass compute ops right before the currently active `BeginPass`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_begin_pre_pass_hoist(batch: *mut NmV2CommandBatch) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.begin_pre_pass_hoist() {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+/// Finish hoisting and splice captured ops immediately before the active `BeginPass`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_end_pre_pass_hoist(batch: *mut NmV2CommandBatch) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.end_pre_pass_hoist() {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+/// Execute an external PM4 IB2 command stream (`CP_INDIRECT_BUFFER`) generated for an ICB.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_execute_indirect_ib2(
+    batch: *mut NmV2CommandBatch,
+    ib2_id: u64,
+    ib2_gen: u32,
+    ib2_kind: u16,
+    ib2_flags: u16,
+    ib2_offset: u64,
+    ib2_word_count: u32,
+    is_compute: u32,
+    disable_sds: u32,
+    extra_ids: *const u64,
+    extra_gens: *const u32,
+    extra_kinds: *const u16,
+    extra_flags: *const u16,
+    extra_is_write: *const u8,
+    extra_count: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || ib2_id == 0 || (ib2_offset & 3) != 0 || ib2_word_count == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if extra_count > 0
+            && (extra_ids.is_null()
+                || extra_gens.is_null()
+                || extra_kinds.is_null()
+                || extra_flags.is_null()
+                || extra_is_write.is_null())
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let mut extras: Vec<(NmResourceToken, u32)> = Vec::with_capacity(extra_count as usize);
+        for i in 0..(extra_count as usize) {
+            let id = unsafe { *extra_ids.add(i) };
+            if id == 0 {
+                continue;
+            }
+            let tok = token_from_raw(
+                id,
+                unsafe { *extra_gens.add(i) },
+                unsafe { *extra_kinds.add(i) },
+                unsafe { *extra_flags.add(i) },
+            );
+            let acc = if unsafe { *extra_is_write.add(i) } != 0 {
+                ACCESS_READ | ACCESS_WRITE
+            } else {
+                ACCESS_READ
+            };
+            extras.push((tok, acc));
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let ib2_tok = token_from_raw(ib2_id, ib2_gen, ib2_kind, ib2_flags);
+        match p.execute_indirect_ib2(
+            ib2_tok,
+            ib2_offset,
+            ib2_word_count,
+            is_compute != 0,
+            disable_sds != 0,
+            &extras,
+        ) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
     })
 }
 

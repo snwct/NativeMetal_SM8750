@@ -33,6 +33,7 @@
 #import "../NativeMetalColorHelpers.h"
 #import "../NMV2CounterSampleBuffer.h"
 #import "../NMV2FunctionLinking.h"
+#import "../NMV2IndirectCommandBuffer.h"
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
@@ -349,9 +350,8 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     // QuartzCore takes the bufferless client-storage path when this says YES; it is not implemented.
     NMV2_CAP_CHECK(!getBool("supportsBufferlessClientStorageTexture"));
     const char *const unsupported[] = {
-        "supportsTessellation", "supportsIndirectTessellation", "supportsGFXIndirectCommandBuffers",
-        "supportsCMPIndirectCommandBuffers", "supportsRaytracing", "supportsMeshShaders", "supportsSparseTextures",
-        "supportsSparseHeaps", "supportsPlacementSparse",
+        "supportsTessellation", "supportsIndirectTessellation", "supportsRaytracing", "supportsMeshShaders",
+        "supportsSparseTextures", "supportsSparseHeaps", "supportsPlacementSparse",
         "areProgrammableSamplePositionsSupported",
     };
     for (const char *name : unsupported) {
@@ -374,6 +374,8 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     NMV2_CAP_CHECK(getBool("areBarycentricCoordsSupported"));
     NMV2_CAP_CHECK(getBool("supportsShaderBarycentricCoordinates"));
     NMV2_CAP_CHECK(getBool("supportsPullModelInterpolation"));
+    NMV2_CAP_CHECK(getBool("supportsGFXIndirectCommandBuffers"));
+    NMV2_CAP_CHECK(getBool("supportsCMPIndirectCommandBuffers"));
     NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == 2048);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceTextureAlignmentBytes")) == 16);
@@ -7270,6 +7272,133 @@ static void test_metal3_function_linking_and_vft(id<MTLDevice> dev) {
     }
 }
 
+static void test_metal3_indirect_command_buffers(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. Descriptor validation: nil, commandTypes==0, mixed render+compute -> nil; maxCount==0 -> valid empty ICB.
+        MTLIndirectCommandBufferDescriptor *nilDesc = nil;
+        assert([dev newIndirectCommandBufferWithDescriptor:nilDesc maxCommandCount:4 options:MTLResourceStorageModeShared] == nil);
+        MTLIndirectCommandBufferDescriptor *badDesc = [[MTLIndirectCommandBufferDescriptor alloc] init];
+        badDesc.commandTypes = 0;
+        assert([dev newIndirectCommandBufferWithDescriptor:badDesc maxCommandCount:4 options:MTLResourceStorageModeShared] == nil);
+        badDesc.commandTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeConcurrentDispatch;
+        assert([dev newIndirectCommandBufferWithDescriptor:badDesc maxCommandCount:4 options:MTLResourceStorageModeShared] == nil);
+
+        MTLIndirectCommandBufferDescriptor *zeroDesc = [[MTLIndirectCommandBufferDescriptor alloc] init];
+        zeroDesc.commandTypes = MTLIndirectCommandTypeDraw;
+        id<MTLIndirectCommandBuffer> zeroIcb =
+            [dev newIndirectCommandBufferWithDescriptor:zeroDesc maxCommandCount:0 options:MTLResourceStorageModeShared];
+        assert(zeroIcb != nil);
+        assert(zeroIcb.size == 0);
+        assert(zeroIcb.gpuResourceID._impl != 0ULL);
+
+        // 2. Render ICB creation, CPU encoding, resetWithRange:, ArgBuf handle encoding, and Blit copy/reset/optimize.
+        MTLIndirectCommandBufferDescriptor *rdesc = [[MTLIndirectCommandBufferDescriptor alloc] init];
+        rdesc.commandTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+        rdesc.inheritPipelineState = YES;
+        rdesc.inheritBuffers = NO;
+        rdesc.maxVertexBufferBindCount = 4;
+        rdesc.maxFragmentBufferBindCount = 4;
+        id<MTLIndirectCommandBuffer> ricb =
+            [dev newIndirectCommandBufferWithDescriptor:rdesc maxCommandCount:4 options:MTLResourceStorageModeShared];
+        assert(ricb != nil && ricb.size == 4 && ricb.gpuResourceID._impl != 0ULL);
+        id<MTLIndirectCommandBuffer> ricbDst =
+            [dev newIndirectCommandBufferWithDescriptor:rdesc maxCommandCount:4 options:MTLResourceStorageModeShared];
+        assert(ricbDst != nil);
+
+        id<MTLBuffer> vbuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> ibuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        assert(vbuf != nil && ibuf != nil);
+
+        id<MTLIndirectRenderCommand> r0 = [ricb indirectRenderCommandAtIndex:0];
+        assert(r0 != nil);
+        [r0 setVertexBuffer:vbuf offset:16 atIndex:0];
+        [r0 setFragmentBuffer:vbuf offset:32 atIndex:1];
+        [r0 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:0];
+
+        id<MTLIndirectRenderCommand> r1 = [ricb indirectRenderCommandAtIndex:1];
+        assert(r1 != nil);
+        [r1 setVertexBuffer:vbuf offset:0 atIndex:0];
+        [r1 drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                       indexCount:3
+                        indexType:MTLIndexTypeUInt16
+                      indexBuffer:ibuf
+                indexBufferOffset:0
+                    instanceCount:1
+                       baseVertex:0
+                     baseInstance:0];
+
+        // Verify canonical backing slot layout written by CPU encoder.
+        NMV2IndirectCommandBuffer *nricb = (NMV2IndirectCommandBuffer *)ricb;
+        const uint8_t *rbytes = (const uint8_t *)nricb.backingBuffer.contents;
+        assert(rbytes != nullptr);
+        NMV2IcbHeader rhdr{};
+        memcpy(&rhdr, rbytes, sizeof(rhdr));
+        assert(rhdr.magic == kNMV2IcbMagic && rhdr.max_commands == 4u && (rhdr.flags & kNMV2IcbHdrIsCompute) == 0u);
+        NMV2IcbRenderSlot rs0{}, rs1{};
+        memcpy(&rs0, rbytes + kNMV2IcbHeaderBytes, sizeof(rs0));
+        memcpy(&rs1, rbytes + kNMV2IcbHeaderBytes + kNMV2IcbSlotStride, sizeof(rs1));
+        assert(rs0.cmd_kind == kNMV2IcbCmdDraw && rs0.v_or_idx_count == 3u && rs0.vbuf_va[0] == vbuf.gpuAddress + 16u);
+        assert(rs1.cmd_kind == kNMV2IcbCmdDrawIndexed && rs1.index_buffer_va == ibuf.gpuAddress);
+
+        [ricb resetWithRange:NSMakeRange(1, 1)];
+        memcpy(&rs1, rbytes + kNMV2IcbHeaderBytes + kNMV2IcbSlotStride, sizeof(rs1));
+        assert(rs1.cmd_kind == kNMV2IcbCmdEmpty);
+
+        // 3. Compute ICB creation, CPU encoding, barrier/threadgroupMemoryLength, and ArgumentEncoder slot encoding.
+        MTLIndirectCommandBufferDescriptor *cdesc = [[MTLIndirectCommandBufferDescriptor alloc] init];
+        cdesc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
+        cdesc.inheritPipelineState = YES;
+        cdesc.inheritBuffers = NO;
+        cdesc.maxKernelBufferBindCount = 4;
+        cdesc.maxKernelThreadgroupMemoryBindCount = 2;
+        id<MTLIndirectCommandBuffer> cicb =
+            [dev newIndirectCommandBufferWithDescriptor:cdesc maxCommandCount:4 options:MTLResourceStorageModeShared];
+        assert(cicb != nil && cicb.size == 4 && cicb.gpuResourceID._impl != 0ULL);
+
+        id<MTLIndirectComputeCommand> c0 = [cicb indirectComputeCommandAtIndex:0];
+        assert(c0 != nil);
+        [c0 setKernelBuffer:vbuf offset:64 atIndex:0];
+        [c0 setThreadgroupMemoryLength:256 atIndex:0];
+        [c0 setBarrier];
+        [c0 concurrentDispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        NMV2IndirectCommandBuffer *ncicb = (NMV2IndirectCommandBuffer *)cicb;
+        const uint8_t *cbytes = (const uint8_t *)ncicb.backingBuffer.contents;
+        NMV2IcbComputeSlot cs0{};
+        memcpy(&cs0, cbytes + kNMV2IcbHeaderBytes, sizeof(cs0));
+        assert(cs0.cmd_kind == kNMV2IcbCmdDispatchThreadgroups && (cs0.flags & 2u) != 0u);
+        assert(cs0.kbuf_va[0] == vbuf.gpuAddress + 64u && cs0.ktg_len[0] == 256u);
+
+        // 4. ArgumentEncoder encodes real ICB gpuResourceID (not 0).
+        MTLArgumentDescriptor *ad = [MTLArgumentDescriptor argumentDescriptor];
+        ad.dataType = MTLDataTypeIndirectCommandBuffer;
+        ad.index = 0;
+        ad.access = MTLBindingAccessReadWrite;
+        id<MTLArgumentEncoder> ae = [dev newArgumentEncoderWithArguments:@[ad]];
+        assert(ae != nil && ae.encodedLength >= 8);
+        id<MTLBuffer> abuf = [dev newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared];
+        [ae setArgumentBuffer:abuf offset:0];
+        [ae setIndirectCommandBuffer:cicb atIndex:0];
+        uint64_t encodedHandle = 0ULL;
+        memcpy(&encodedHandle, abuf.contents, sizeof(encodedHandle));
+        assert(encodedHandle == cicb.gpuResourceID._impl && encodedHandle != 0ULL);
+
+        // 5. Blit encoder reset / copy / optimize ICB + empty-range compute/render execution submit cleanly.
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyIndirectCommandBuffer:ricb sourceRange:NSMakeRange(0, 2) destination:ricbDst destinationIndex:0];
+        [blit optimizeIndirectCommandBuffer:ricbDst withRange:NSMakeRange(0, 2)];
+        [blit resetCommandsInBuffer:ricbDst withRange:NSMakeRange(1, 1)];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+        printf("PASS: test_metal3_indirect_command_buffers\n");
+    }
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -7343,6 +7472,7 @@ int main() {
         NMV2_RUN_TEST(test_counter_sample_buffer_and_timestamps, dev);
         NMV2_RUN_TEST(test_metal3_io_command_queue_and_compression, dev);
         NMV2_RUN_TEST(test_metal3_function_linking_and_vft, dev);
+        NMV2_RUN_TEST(test_metal3_indirect_command_buffers, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
