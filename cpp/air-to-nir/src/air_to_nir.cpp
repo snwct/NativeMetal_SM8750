@@ -697,10 +697,9 @@ public:
             vb.desc_set = stage_desc_set();
             vb.desc_slot = 31u;
             vb.address_space = 2u;
-            // The imageblock dispatch metadata follows the buffer addresses
-            // and dynamic threadgroup offsets. Non-imageblock kernels keep
-            // the original 384-byte constant layout.
-            vb.buffer_size = imageblock_stride_ ? 400u : 384u;
+            // The imageblock (Compute) / vertexAmp (Graphics) metadata follows the buffer
+            // addresses and dynamic threadgroup offsets.
+            vb.buffer_size = (imageblock_stride_ || uses_va_table_ext_) ? 400u : 384u;
             vb.type_size = imageblock_stride_;
             std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_buf_va_table");
             meta_.bindings.push_back(vb);
@@ -731,6 +730,7 @@ private:
     const LoweringOptions &opts_;
     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
     bool uses_buffer_va_table_ = false;
+    bool uses_va_table_ext_ = false;
     uint32_t imageblock_stride_ = 0;
     int32_t mip_write_tex_index_ = -1;
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
@@ -3669,16 +3669,37 @@ private:
                     return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
                                 "air.amplification_id is not valid in compute shaders");
                 }
-                // NativeAdrenoMetalV2 exposes maxVertexAmplificationCount = 1 (single view).
-                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), tid);
+                if (opts_.vertex_amplification) {
+                    uses_buffer_va_table_ = true;
+                    uses_va_table_ext_ = true;
+                    nir_def *tbl = make_bindless_handle(stage_desc_set(), 31u);
+                    struct _nir_load_ubo_indices uidx{};
+                    uidx.align_mul = 4u;
+                    uidx.align_offset = 0u;
+                    nir_def *aid = _nir_build_load_ubo(&b_, 1, 32, tbl, nir_imm_int(&b_, 384), uidx);
+                    av.ssa = cast_sysval_to_type(aid, tid);
+                } else {
+                    av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), tid);
+                }
                 break;
             case AirArgKind::AmplificationCount:
                 if (entry_.stage == AirStage::Compute) {
                     return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
                                 "air.amplification_count is not valid in compute shaders");
                 }
-                // NativeAdrenoMetalV2 exposes maxVertexAmplificationCount = 1 (single view).
-                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 1), tid);
+                if (opts_.vertex_amplification) {
+                    uses_buffer_va_table_ = true;
+                    uses_va_table_ext_ = true;
+                    nir_def *tbl = make_bindless_handle(stage_desc_set(), 31u);
+                    struct _nir_load_ubo_indices uidx{};
+                    uidx.align_mul = 4u;
+                    uidx.align_offset = 0u;
+                    nir_def *raw = _nir_build_load_ubo(&b_, 1, 32, tbl, nir_imm_int(&b_, 388), uidx);
+                    nir_def *cnt = nir_umax(&b_, raw, nir_imm_int(&b_, 1));
+                    av.ssa = cast_sysval_to_type(cnt, tid);
+                } else {
+                    av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 1), tid);
+                }
                 break;
             case AirArgKind::Position:
                 av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
@@ -9588,6 +9609,17 @@ private:
         std::vector<nir_def *> clip_dists;
         std::vector<nir_def *> psize_vals;
         uint32_t psize_tid = 0;
+        bool wrote_layer = false;
+        bool wrote_viewport = false;
+        auto load_amp_meta = [&](int byte_off) -> nir_def * {
+            uses_buffer_va_table_ = true;
+            uses_va_table_ext_ = true;
+            nir_def *tbl = make_bindless_handle(stage_desc_set(), 31u);
+            struct _nir_load_ubo_indices uidx{};
+            uidx.align_mul = 4u;
+            uidx.align_offset = 0u;
+            return _nir_build_load_ubo(&b_, 1, 32, tbl, nir_imm_int(&b_, byte_off), uidx);
+        };
 
         auto emit_one = [&](const AirOutputMeta &raw_om, const AirVal &val) -> bool {
             AirOutputMeta om = raw_om;
@@ -9673,8 +9705,18 @@ private:
                     if (om.kind == AirOutputKind::PointSize) {
                         idx.io_semantics.location = VARYING_SLOT_PSIZ;
                     } else if (om.kind == AirOutputKind::Layer) {
+                        wrote_layer = true;
+                        if (opts_.vertex_amplification) {
+                            v = nir_iadd(&b_, v, load_amp_meta(396));
+                            idx.src_type = nir_type_uint32;
+                        }
                         idx.io_semantics.location = VARYING_SLOT_LAYER;
                     } else if (om.kind == AirOutputKind::ViewportIndex) {
+                        wrote_viewport = true;
+                        if (opts_.vertex_amplification) {
+                            v = nir_iadd(&b_, v, load_amp_meta(392));
+                            idx.src_type = nir_type_uint32;
+                        }
                         idx.io_semantics.location = VARYING_SLOT_VIEWPORT;
                     } else {
                         uint32_t vloc = 0;
@@ -9741,6 +9783,35 @@ private:
             }
         } else if (!outputs_list.empty()) {
             if (!emit_one(outputs_list[0], ret_val)) return false;
+        }
+
+        if (entry_.stage == AirStage::Vertex && opts_.vertex_amplification) {
+            if (!wrote_viewport) {
+                struct _nir_store_output_indices idx{};
+                idx.base = static_cast<int>(next_vout++);
+                idx.range = 1;
+                idx.write_mask = 0x1u;
+                idx.component = 0;
+                idx.src_type = nir_type_uint32;
+                idx.io_semantics.location = VARYING_SLOT_VIEWPORT;
+                idx.io_semantics.num_slots = 1;
+                meta_.output_compmask_by_slot[VARYING_SLOT_VIEWPORT] = 0x1u;
+                _nir_build_store_output(&b_, load_amp_meta(392), nir_imm_int(&b_, 0), idx);
+                b_.shader->num_outputs = std::max(b_.shader->num_outputs, static_cast<unsigned>(idx.base + 1));
+            }
+            if (!wrote_layer) {
+                struct _nir_store_output_indices idx{};
+                idx.base = static_cast<int>(next_vout++);
+                idx.range = 1;
+                idx.write_mask = 0x1u;
+                idx.component = 0;
+                idx.src_type = nir_type_uint32;
+                idx.io_semantics.location = VARYING_SLOT_LAYER;
+                idx.io_semantics.num_slots = 1;
+                meta_.output_compmask_by_slot[VARYING_SLOT_LAYER] = 0x1u;
+                _nir_build_store_output(&b_, load_amp_meta(396), nir_imm_int(&b_, 0), idx);
+                b_.shader->num_outputs = std::max(b_.shader->num_outputs, static_cast<unsigned>(idx.base + 1));
+            }
         }
 
         if (entry_.stage == AirStage::Vertex && !psize_vals.empty()) {

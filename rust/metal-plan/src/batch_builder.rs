@@ -6109,6 +6109,7 @@ impl CommandPlan {
                                             has_fb_fetch_barrier,
                                         );
                                     if (tiles > 1 && has_uav_write)
+                                        || (array_len > 1 && !sysmem_illegal_ds)
                                         || ((has_midpass_barrier || fb_fetch_gmem_unsupported)
                                             && !sysmem_illegal_ds)
                                         || zero_draw_clear_sysmem
@@ -6116,6 +6117,8 @@ impl CommandPlan {
                                     {
                                         sysmem_reason = if tiles > 1 && has_uav_write {
                                             "gmem downgraded: several bins with storage writes"
+                                        } else if array_len > 1 && !sysmem_illegal_ds {
+                                            "gmem downgraded: layered rendering requires sysmem"
                                         } else if fb_fetch_gmem_unsupported {
                                             "gmem downgraded: msaa or depth-only fb-fetch"
                                         } else if has_midpass_barrier && !sysmem_illegal_ds {

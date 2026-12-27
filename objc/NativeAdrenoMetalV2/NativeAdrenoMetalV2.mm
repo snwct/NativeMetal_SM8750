@@ -12349,6 +12349,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     NMV2Lock _vftLock;
     BOOL _supportIndirectCommandBuffers;
     uint64_t _icbPsoHandle;
+    uint32_t _maxVertexAmplificationCount;
 }
 @property(readonly, nullable) NSString *label;
 @end
@@ -13690,6 +13691,11 @@ struct NMV2LinearSrgbMsaaResolve {
     NMV2IoSurfaceRoot *_a830PendingRedrawRoot0;
     BOOL _a830PendingRedrawFullClear0;
     BOOL _a830PendingRedrawStoreValid0;
+    uint32_t _vertexAmpCount;
+    uint32_t _currentAmpId;
+    uint32_t _currentAmpVpOffset;
+    uint32_t _currentAmpRtOffset;
+    MTLVertexAmplificationViewMapping _vertexAmpMappings[4];
     NSMutableArray *_endCounterSamples;
 }
 @property(copy, nullable) NSString *label;
@@ -21043,7 +21049,8 @@ static BOOL nm_v2_build_air_compile_request(NMV2DeviceState *st,
                                             NmAirCompileRequest &outReq,
                                             uint32_t *outClampedUboSpec,
                                             NSError **error,
-                                            const NMV2VftBindingList *vftBindings = nullptr) {
+                                            const NMV2VftBindingList *vftBindings = nullptr,
+                                            BOOL vertexAmplification = NO) {
     outFcBuf.clear();
     if (hasBitcode) {
         if (!nm_v2_extract_fc_values(fn, effectiveCV, outFcBuf, outFcHash, error)) {
@@ -21103,6 +21110,9 @@ static BOOL nm_v2_build_air_compile_request(NMV2DeviceState *st,
     if (binningPass) {
         outReq.flags |= NM_AIR_FLAG_BINNING_PASS;
     }
+    if (vertexAmplification) {
+        outReq.flags |= NM_AIR_FLAG_VERTEX_AMPLIFICATION;
+    }
     outReq.global_addr_buffer_mask = globalAddrBufferMask;
     const uint32_t clampedUboSpec =
         (uboSpecCount > 0u && uboSpecSlots && uboSpecOffsets && uboSpecValues)
@@ -21146,7 +21156,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                           const uint32_t *uboSpecSlots = nullptr,
                                           const uint32_t *uboSpecOffsets = nullptr,
                                           const uint32_t *uboSpecValues = nullptr,
-                                          const NMV2VftBindingList *vftBindings = nullptr) {
+                                          const NMV2VftBindingList *vftBindings = nullptr,
+                                          BOOL vertexAmplification = NO) {
     if (outDeferred) *outDeferred = NO;
     if (fn && ![fn _ensureGlirCompiled:error]) {
         return NO;
@@ -21184,7 +21195,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
         // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
         if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u && !hasLocalOverride &&
-            !binningPass && globalAddrBufferMask == 0u && uboSpecCount == 0u &&
+            !binningPass && !vertexAmplification && globalAddrBufferMask == 0u && uboSpecCount == 0u &&
             (!vftBindings || vftBindings->empty()) &&
             fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
             return YES;
@@ -21203,7 +21214,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 hasLocalOverride ? localSizeOverride : nullptr,
                 binningPass, globalAddrBufferMask,
                 uboSpecCount, uboSpecSlots, uboSpecOffsets, uboSpecValues,
-                fcBuf, localFcHash, bundle, req, &clampedUboSpec, error, vftBindings)) {
+                fcBuf, localFcHash, bundle, req, &clampedUboSpec, error, vftBindings, vertexAmplification)) {
             return NO;
         }
 
@@ -33478,6 +33489,11 @@ static inline uint32_t nm_v2_pack_sample_positions(const MTLSamplePosition *posi
     }
     enc->_renderWidth = derivedWidth;
     enc->_renderHeight = derivedHeight;
+    enc->_vertexAmpCount = 1u;
+    enc->_currentAmpId = 0u;
+    enc->_currentAmpVpOffset = 0u;
+    enc->_currentAmpRtOffset = 0u;
+    memset(enc->_vertexAmpMappings, 0, sizeof(enc->_vertexAmpMappings));
     enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
     enc->_slots->scissors[0] = MTLScissorRect{0, 0, derivedWidth, derivedHeight};
     enc->_viewportCount = 1u;
@@ -39161,7 +39177,30 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
 }
 - (void)setAlphaTestReferenceValue:(float)value { (void)value; }
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
-    (void)count; (void)viewMappings;
+    if (_ended) return;
+    if (count < 1u || count > 4u) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"vertex amplification count must be in 1..4"];
+        return;
+    }
+    if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+    _vertexAmpCount = (uint32_t)count;
+    memset(_vertexAmpMappings, 0, sizeof(_vertexAmpMappings));
+    if (viewMappings) {
+        for (NSUInteger i = 0u; i < count; ++i) _vertexAmpMappings[i] = viewMappings[i];
+    }
+    _currentAmpId = 0u;
+    _currentAmpVpOffset = _vertexAmpMappings[0].viewportArrayIndexOffset;
+    _currentAmpRtOffset = _vertexAmpMappings[0].renderTargetArrayIndexOffset;
+    _vsBindlessDirty = YES;
+    _fsBindlessDirty = YES;
+}
+- (void)_selectVertexAmpIteration:(uint32_t)ampIdx {
+    const uint32_t idx = (ampIdx < 4u) ? ampIdx : 0u;
+    _currentAmpId = idx;
+    _currentAmpVpOffset = _vertexAmpMappings[idx].viewportArrayIndexOffset;
+    _currentAmpRtOffset = _vertexAmpMappings[idx].renderTargetArrayIndexOffset;
+    if (_pipeline && _pipeline->_vsUsesBufferVaTable) _vsBindlessDirty = YES;
+    if (_pipeline && _pipeline->_fsUsesBufferVaTable) _fsBindlessDirty = YES;
 }
 - (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value { (void)mode; (void)value; }
 - (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index stages:(MTLRenderStages)stages {
@@ -40520,9 +40559,14 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
                 struct {
                     uint64_t slotVAs[32];
                     uint32_t dynTgBases[32];
+                    uint32_t vertexAmp[4];
                 } vaTable = {};
-                static_assert(sizeof(vaTable) == 384u);
+                static_assert(sizeof(vaTable) == 400u);
                 memcpy(vaTable.slotVAs, slotVAs, sizeof(slotVAs));
+                vaTable.vertexAmp[0] = _currentAmpId;
+                vaTable.vertexAmp[1] = _vertexAmpCount ? _vertexAmpCount : 1u;
+                vaTable.vertexAmp[2] = _currentAmpVpOffset;
+                vaTable.vertexAmp[3] = _currentAmpRtOffset;
                 uint64_t vaOff = 0ULL;
                 NMV2TransientBO *vaBo = [_cmdBuf _allocDataArenaSlice:&vaTable
                                                               byteLen:sizeof(vaTable)
@@ -41317,10 +41361,14 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
     drawTail.draw_count = (uint32_t)vertexCount;
     drawTail.draw_instance_count = (uint32_t)instanceCount;
     drawTail.draw_base_instance = (uint32_t)baseInstance;
-    if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
-    _hasDrawnInPass = YES;
-    _cmdBuf->_diagDrawCount += 1u;
-    _cmdBuf->_hasGpuCommands = YES;
+    const uint32_t ampN = (_vertexAmpCount > 1u) ? _vertexAmpCount : 1u;
+    for (uint32_t ai = 0u; ai < ampN; ++ai) {
+        if (ampN > 1u) [self _selectVertexAmpIteration:ai];
+        if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
+        _hasDrawnInPass = YES;
+        _cmdBuf->_diagDrawCount += 1u;
+        _cmdBuf->_hasGpuCommands = YES;
+    }
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
@@ -41429,6 +41477,7 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
         _pipeline->_fsInlineSamplerCount == 0u && _pipeline->_fsArgbufTpPtrCount == 0u &&
         _pipeline->_fsFbFetchMask == 0u;
     if (!nm_v2_disable_multi_draw() && _hasDrawnInPass && !_ended && _slots && _cmdBuf && _cmdBuf->_batch && _pipeline &&
+        _vertexAmpCount <= 1u &&
         _pipeline->_vsRes.token_id != 0 && _pipeline->_fsRes.token_id != 0 &&
         !_pipelineStateDirty && !_viewportScissorDirty && !_blendColorDirty &&
         !_depthBiasDirty && !_depthStencilDirty &&
@@ -41527,10 +41576,14 @@ regularIndexed:
     drawTail.draw_idx_offset = (uint64_t)indexBufferOffset;
     drawTail.draw_prim_restart_flags = prFlags;
     drawTail.draw_prim_restart_index = _primitiveRestartIndex;
-    if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
-    _hasDrawnInPass = YES;
-    _cmdBuf->_diagDrawCount += 1u;
-    _cmdBuf->_hasGpuCommands = YES;
+    const uint32_t ampN = (_vertexAmpCount > 1u) ? _vertexAmpCount : 1u;
+    for (uint32_t ai = 0u; ai < ampN; ++ai) {
+        if (ampN > 1u) [self _selectVertexAmpIteration:ai];
+        if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
+        _hasDrawnInPass = YES;
+        _cmdBuf->_diagDrawCount += 1u;
+        _cmdBuf->_hasGpuCommands = YES;
+    }
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -41567,7 +41620,6 @@ regularIndexed:
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
         indirectBuffer:(id<MTLBuffer>)indirectBuffer
   indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    if (![self _flushDrawState]) return;
     __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
     if (!ind) {
         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indirectBuffer is not a NativeAdrenoMetalV2 buffer"];
@@ -41590,17 +41642,22 @@ regularIndexed:
         if (![_cmdBuf _recordCommandAccesses:_slots->scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
     }
     nm_v2_cb_retain_fast(_cmdBuf, ind);
-    const int32_t rc = nm_v2_batch_draw_primitives_indirect(
-        _cmdBuf->_batch, pt,
-        ind->_res.token_id, ind->_res.token_generation, ind->_res.token_kind, ind->_res.token_flags,
-        (uint64_t)indirectBufferOffset, 1u, 16u);
-    if (rc != NM_V2_OK) {
-        [self _recordError:rc message:@"nm_v2_batch_draw_primitives_indirect failed"];
-        return;
+    const uint32_t ampN = (_vertexAmpCount > 1u) ? _vertexAmpCount : 1u;
+    for (uint32_t ai = 0u; ai < ampN; ++ai) {
+        if (ampN > 1u) [self _selectVertexAmpIteration:ai];
+        if (![self _flushDrawState]) return;
+        const int32_t rc = nm_v2_batch_draw_primitives_indirect(
+            _cmdBuf->_batch, pt,
+            ind->_res.token_id, ind->_res.token_generation, ind->_res.token_kind, ind->_res.token_flags,
+            (uint64_t)indirectBufferOffset, 1u, 16u);
+        if (rc != NM_V2_OK) {
+            [self _recordError:rc message:@"nm_v2_batch_draw_primitives_indirect failed"];
+            return;
+        }
+        _hasDrawnInPass = YES;
+        _cmdBuf->_diagDrawCount += 1u;
+        _cmdBuf->_hasGpuCommands = YES;
     }
-    _hasDrawnInPass = YES;
-    _cmdBuf->_diagDrawCount += 1u;
-    _cmdBuf->_hasGpuCommands = YES;
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -41609,7 +41666,6 @@ regularIndexed:
             indexBufferOffset:(NSUInteger)indexBufferOffset
                indirectBuffer:(id<MTLBuffer>)indirectBuffer
          indirectBufferOffset:(NSUInteger)indirectBufferOffset {
-    if (![self _flushDrawState]) return;
     __unsafe_unretained NMV2Buffer *ib = nm_v2_as_buffer(indexBuffer);
     __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
     if (!ib || !ind) {
@@ -41650,20 +41706,25 @@ regularIndexed:
     uint32_t prFlags = 0u;
     if (!_primitiveRestartEnabled) prFlags |= NM_PRIM_RESTART_FLAG_DISABLE;
     if (_hasCustomPrimitiveRestartIndex) prFlags |= NM_PRIM_RESTART_FLAG_CUSTOM_INDEX;
-    const int32_t rc = nm_v2_batch_draw_indexed_primitives_indirect_ex(
-        _cmdBuf->_batch, pt,
-        ib->_res.token_id, ib->_res.token_generation, ib->_res.token_kind, ib->_res.token_flags,
-        (uint64_t)indexBufferOffset, it,
-        ind->_res.token_id, ind->_res.token_generation, ind->_res.token_kind, ind->_res.token_flags,
-        (uint64_t)indirectBufferOffset, 1u, 20u,
-        prFlags, _primitiveRestartIndex);
-    if (rc != NM_V2_OK) {
-        [self _recordError:rc message:@"nm_v2_batch_draw_indexed_primitives_indirect failed"];
-        return;
+    const uint32_t ampN = (_vertexAmpCount > 1u) ? _vertexAmpCount : 1u;
+    for (uint32_t ai = 0u; ai < ampN; ++ai) {
+        if (ampN > 1u) [self _selectVertexAmpIteration:ai];
+        if (![self _flushDrawState]) return;
+        const int32_t rc = nm_v2_batch_draw_indexed_primitives_indirect_ex(
+            _cmdBuf->_batch, pt,
+            ib->_res.token_id, ib->_res.token_generation, ib->_res.token_kind, ib->_res.token_flags,
+            (uint64_t)indexBufferOffset, it,
+            ind->_res.token_id, ind->_res.token_generation, ind->_res.token_kind, ind->_res.token_flags,
+            (uint64_t)indirectBufferOffset, 1u, 20u,
+            prFlags, _primitiveRestartIndex);
+        if (rc != NM_V2_OK) {
+            [self _recordError:rc message:@"nm_v2_batch_draw_indexed_primitives_indirect failed"];
+            return;
+        }
+        _hasDrawnInPass = YES;
+        _cmdBuf->_diagDrawCount += 1u;
+        _cmdBuf->_hasGpuCommands = YES;
     }
-    _hasDrawnInPass = YES;
-    _cmdBuf->_diagDrawCount += 1u;
-    _cmdBuf->_hasGpuCommands = YES;
 }
 
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
@@ -42449,7 +42510,14 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 }
 - (void)setAlphaTestReferenceValue:(float)value { (void)value; }
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
-    (void)count; (void)viewMappings;
+    struct { MTLVertexAmplificationViewMapping m[4]; } copy{};
+    const BOOL hasMap = (viewMappings != NULL && count > 0u && count <= 4u);
+    if (hasMap) {
+        for (NSUInteger i = 0u; i < count; ++i) copy.m[i] = viewMappings[i];
+    }
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e setVertexAmplificationCount:count viewMappings:(hasMap ? copy.m : NULL)];
+    }];
 }
 - (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value { (void)mode; (void)value; }
 - (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index stages:(MTLRenderStages)stages {
@@ -43554,8 +43622,8 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsBackgroundAppRole { return YES; }
 - (BOOL)isSlotted { return NO; }
 - (BOOL)supportsResourceDetachBacking { return NO; }
-- (BOOL)supportsVertexAmplification { return NO; }
-- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
+- (BOOL)supportsVertexAmplification { return YES; }
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return (count >= 1 && count <= 4); }
 - (uint64_t)maxTransferRate { return 0; }
 - (uint64_t)location { return 0; }
 - (uint64_t)locationNumber { return 0; }
@@ -43729,8 +43797,8 @@ static inline Class nm_v2_device_superclass(void) {
 - (NSUInteger)maxComputeThreadgroupMemoryAlignmentBytes { return 16; }
 - (NSUInteger)maxConstantBufferArguments { return kNMV2MaxComputeBufferSlots; }
 - (NSUInteger)maxFunctionConstantIndices { return 65536; }
-- (NSUInteger)maxVertexAmplificationCount { return 1; }
-- (NSUInteger)maxVertexAmplificationFactor { return 1; }
+- (NSUInteger)maxVertexAmplificationCount { return 4; }
+- (NSUInteger)maxVertexAmplificationFactor { return 4; }
 - (NSUInteger)maxTessellationFactor { return 0; }
 - (NSUInteger)maxCustomSamplePositions { return 4; }
 - (float)maxLineWidth { return 1.0f; }
@@ -50517,6 +50585,16 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                          nm_v2_effective_preloaded_libraries(fsPreloaded, fsFn));
     uint32_t missingLinked = vsMissingLinked + fsMissingLinked;
 
+    const NSUInteger maxAmpCount = descriptor.maxVertexAmplificationCount ? descriptor.maxVertexAmplificationCount : 1u;
+    if (maxAmpCount > 4u) {
+        if (error) {
+            *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                   @"maxVertexAmplificationCount exceeds hardware limit (4)");
+        }
+        return nil;
+    }
+    const BOOL vertexAmp = (maxAmpCount > 1u);
+    (void)vertexAmp;
 #if NM_V2_HAS_AIR_COMPILER
     const BOOL hasVsVft = (vsVftBindings != nullptr && !vsVftBindings->empty());
     const BOOL hasFsVft = (fsVftBindings != nullptr && !fsVftBindings->empty());
@@ -50529,12 +50607,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     const uint32_t icbGaMask = icbSupported ? 0x7FFFFFFFu : 0u;
     const BOOL vsHasAirSource = nm_v2_fn_has_air_source(vsFn);
     if (!renderArchiveHit) {
-        if ((hasVsVft || icbSupported || (vsResolvedLinked.count > 0 && vsMissingLinked == 0)) && vsHasAirSource) {
+        if ((hasVsVft || icbSupported || vertexAmp || (vsResolvedLinked.count > 0 && vsMissingLinked == 0)) && vsHasAirSource) {
             NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
             if (!nm_v2_compile_air_function_ex(st, linkedVs, nil, descriptor.vertexLinkedFunctions,
                                                allowVftDefer, NO, &vsDeferredForVft, error, 1u, nullptr,
-                                               vsPreloaded, NO, icbGaMask, 0u, nullptr, nullptr, nullptr, vsVftBindings)) {
-                nm_v2_diag_logf("newRenderPipelineState -> nil (vs linked/icb compile failed vs=%s err=%s)",
+                                               vsPreloaded, NO, icbGaMask, 0u, nullptr, nullptr, nullptr, vsVftBindings, vertexAmp)) {
+                nm_v2_diag_logf("newRenderPipelineState -> nil (vs linked/icb/amp compile failed vs=%s err=%s)",
                                 vsFn->_name.UTF8String ?: "",
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
                 return nil;
@@ -50581,7 +50659,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 NSError *binErr = nil;
                 const BOOL compiledOk = nm_v2_compile_air_function_ex(
                     st, cand, nil, descriptor.vertexLinkedFunctions,
-                    NO, NO, nullptr, &binErr, 1u, nullptr, vsPreloaded, YES);
+                    NO, NO, nullptr, &binErr, 1u, nullptr, vsPreloaded, YES,
+                    0u, 0u, nullptr, nullptr, nullptr, nullptr, vertexAmp);
                 if (compiledOk && cand->_hasAirCompiled && cand->_ir3Bytecode &&
                     cand->_ir3Bytecode.length > 0 &&
                     cand->_ir3Bytecode.length < vsFn->_ir3Bytecode.length &&
@@ -50616,12 +50695,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const BOOL fsHasAirSource = nm_v2_fn_has_air_source(fsFn);
         const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount, nm_v2_state_chip_id(st));
         const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
-        if ((hasFsVft || icbSupported || (fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
+        if ((hasFsVft || icbSupported || vertexAmp || (fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
             if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
                                                allowVftDefer, YES, &fsDeferredForVft, error, pipelineSamples, nullptr,
-                                               fsPreloaded, NO, icbGaMask, 0u, nullptr, nullptr, nullptr, fsVftBindings)) {
-                nm_v2_diag_logf("newRenderPipelineState -> nil (fs linked/msaa/icb compile failed fs=%s samp=%u err=%s)",
+                                               fsPreloaded, NO, icbGaMask, 0u, nullptr, nullptr, nullptr, fsVftBindings, vertexAmp)) {
+                nm_v2_diag_logf("newRenderPipelineState -> nil (fs linked/msaa/icb/amp compile failed fs=%s samp=%u err=%s)",
                                 fsFn->_name.UTF8String ?: "", pipelineSamples,
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
                 return nil;
@@ -51076,7 +51155,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         (1ULL << 32) | (fsFn->_usesDescSet1 ? (1ULL << 33) : 0ULL) |
         (logicOpEnabled ? ((1ULL << 34) | ((uint64_t)(logicOpCode & 0xFu) << 35)) : 0ULL) |
         (openGLModeEnabled ? (1ULL << 39) : 0ULL) |
-        (descriptor.supportIndirectCommandBuffers ? (1ULL << 40) : 0ULL);
+        (descriptor.supportIndirectCommandBuffers ? (1ULL << 40) : 0ULL) |
+        ((uint64_t)(maxAmpCount & 0xFu) << 41);
     const uint32_t linkedHashCount = (uint32_t)(linkedHashes.size() / 32u);
     const int32_t krc = nm_v2_pipeline_cache_key_digest_ex(
         nm_v2_compiler_rev_str(), 2u, combinedShaderHash, combinedFcHash,
@@ -51608,7 +51688,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             NSError *binErr = nil;
             const BOOL compiledOk = nm_v2_compile_air_function_ex(
                 st, cand, nil, descriptor.vertexLinkedFunctions,
-                NO, NO, nullptr, &binErr, 1u, nullptr, vsPreloaded, YES);
+                NO, NO, nullptr, &binErr, 1u, nullptr, vsPreloaded, YES,
+                0u, 0u, nullptr, nullptr, nullptr, nullptr, vertexAmp);
             const BOOL eligible = compiledOk && nm_v2_vsc_binning_vs_eligible(vsFn, cand);
             if (eligible) {
                 binVs = cand;
@@ -51952,6 +52033,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         pso->_rustCachedPsoEpoch = pso->_sdsSlab ? pso->_sdsEpoch : (hasBinOverride ? pso->_binningSdsEpoch : 0ULL);
     }
     pso->_supportIndirectCommandBuffers = descriptor.supportIndirectCommandBuffers;
+    pso->_maxVertexAmplificationCount = (uint32_t)maxAmpCount;
     if (pso->_supportIndirectCommandBuffers && nm_v2_state_chip_id(st) == NM_ADRENO830_CHIP_ID) {
         NMV2IcbRenderPsoMeta meta{};
         meta.desc = pso->_descTemplate;

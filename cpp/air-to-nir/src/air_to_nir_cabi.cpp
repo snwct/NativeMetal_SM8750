@@ -2180,6 +2180,7 @@ static NmAirStatus nm_air_compile_impl(NmAirCompiler *compiler,
     lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
     lopts.binning_pass = (req->flags & NM_AIR_FLAG_BINNING_PASS) != 0;
+    lopts.vertex_amplification = (req->flags & NM_AIR_FLAG_VERTEX_AMPLIFICATION) != 0;
     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
     lopts.raster_sample_count = lopts.single_sample

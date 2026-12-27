@@ -169,6 +169,7 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
     NM_AIR_FLAG_BINNING_PASS     = 1u << 10, /* Compile position-only VSC binning VS variant (ir3 v->binning) */
+    NM_AIR_FLAG_VERTEX_AMPLIFICATION = 1u << 11, /* Enable dynamic vertex amplification (vaTable[384..399] + VS layer/viewport offset) */
 };
 
 enum NmAirReflectionFlags {

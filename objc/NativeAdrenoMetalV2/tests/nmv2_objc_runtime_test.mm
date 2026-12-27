@@ -378,6 +378,12 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     NMV2_CAP_CHECK(getBool("areProgrammableSamplePositionsSupported"));
     NMV2_CAP_CHECK(getBool("supportsProgrammableSamplePositions"));
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("maxCustomSamplePositions")) == 4);
+    NMV2_CAP_CHECK(getBool("supportsVertexAmplification"));
+    NMV2_CAP_CHECK([dev supportsVertexAmplificationCount:1]);
+    NMV2_CAP_CHECK([dev supportsVertexAmplificationCount:2]);
+    NMV2_CAP_CHECK([dev supportsVertexAmplificationCount:4]);
+    NMV2_CAP_CHECK(![dev supportsVertexAmplificationCount:5]);
+    NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("maxVertexAmplificationCount")) == 4);
     NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == 2048);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceTextureAlignmentBytes")) == 16);
