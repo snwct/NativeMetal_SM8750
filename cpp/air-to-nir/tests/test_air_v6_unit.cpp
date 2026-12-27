@@ -8253,6 +8253,114 @@ static bool test_v122_vs_vertex_input_float_vs_int_reflection(ir3_compiler *ir3)
     return true;
 }
 
+bool test_m3_p1_3_bf16_convert_and_tex_cmpxchg_ptr(struct ir3_compiler *ir3) {
+    LoweringOptions opts{};
+    opts.bindless = true;
+    // (a) BF16 <-> FP16 air.convert.* lowering
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tbf16 = static_cast<uint32_t>(mb.mod.types.size());
+        { AirType t{}; t.kind = TypeKind::BFloat16; t.bit_width = 16; mb.mod.types.push_back(t); }
+        const uint32_t tp_bf = mb.t_ptr(tbf16, 1);
+        const uint32_t tp_f16 = mb.t_ptr(tf16, 1);
+        const uint32_t c_b2h_t = mb.t_fn(tf16, {tbf16});
+        const uint32_t c_h2b_t = mb.t_fn(tbf16, {tf16});
+        const uint32_t c_b2h_f = mb.add_func("air.convert.f.f16.f.bf16", c_b2h_t, true);
+        const uint32_t c_h2b_f = mb.add_func("air.convert.f.bf16.f.f16", c_h2b_t, true);
+        const uint32_t k_t = mb.t_fn(tv, {tp_bf, tp_f16, ti32});
+        const uint32_t k_f = mb.add_func("m3_bf16_f16_conv_cs", k_t, false);
+        mb.begin_func_body(k_f, 1);
+        const auto &ka = mb.mod.functions[k_f].arg_value_ids;
+        AirInst gp0{}; gp0.kind = InstKind::Gep; gp0.type_id = tp_bf; gp0.aux_type_id = tbf16; gp0.operands = {ka[0], ka[2]};
+        const uint32_t pbf = mb.emit(k_f, 0, gp0);
+        AirInst gp1{}; gp1.kind = InstKind::Gep; gp1.type_id = tp_f16; gp1.aux_type_id = tf16; gp1.operands = {ka[1], ka[2]};
+        const uint32_t pf16 = mb.emit(k_f, 0, gp1);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tbf16; ld.operands = {pbf}; ld.alignment = 2;
+        const uint32_t bval = mb.emit(k_f, 0, ld);
+        AirInst c1{}; c1.kind = InstKind::Call; c1.type_id = tf16;
+        c1.callee_val_id = mb.mod.functions[c_b2h_f].value_id; c1.operands = {bval};
+        const uint32_t hval = mb.emit(k_f, 0, c1);
+        AirInst st1{}; st1.kind = InstKind::Store; st1.type_id = tv; st1.operands = {pf16, hval}; st1.alignment = 2;
+        mb.emit(k_f, 0, st1, false);
+        AirInst c2{}; c2.kind = InstKind::Call; c2.type_id = tbf16;
+        c2.callee_val_id = mb.mod.functions[c_h2b_f].value_id; c2.operands = {hval};
+        const uint32_t b2 = mb.emit(k_f, 0, c2);
+        AirInst st2{}; st2.kind = InstKind::Store; st2.type_id = tv; st2.operands = {pbf, b2}; st2.alignment = 2;
+        mb.emit(k_f, 0, st2, false);
+        AirInst rt{}; rt.kind = InstKind::Ret; rt.type_id = tv;
+        mb.emit(k_f, 0, rt, false);
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[k_f].value_id;
+        ep.func_name = "m3_bf16_f16_conv_cs";
+        ep.inputs = {make_buf_arg(0, 0, 1), make_buf_arg(1, 1, 1), make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] m3_p1_3 bf16<->f16 air.convert failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+    }
+    // (b) Texture 2D atomic_compare_exchange_weak with spatial offset + expected ptr -> i1
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tv2i32 = mb.t_vec(ti32, 2);
+        const uint32_t tv4i32 = mb.t_vec(ti32, 4);
+        const uint32_t tp_local_v4 = mb.t_ptr(tv4i32, 0);
+        const uint32_t tp_out = mb.t_ptr(ti32, 1);
+        const uint32_t t_tex_s = mb.t_struct({}, "struct._texture_2d_t");
+        const uint32_t t_tex_p = mb.t_ptr(t_tex_s, 1);
+        const uint32_t cas_t = mb.t_fn(ti1, {t_tex_p, tv2i32, tv2i32, tp_local_v4, tv4i32, ti32, ti32, ti32});
+        const uint32_t cas_f = mb.add_func("air.atomic_compare_exchange_weak_explicit_texture_2d.u.v4i32", cas_t, true);
+        const uint32_t k_t = mb.t_fn(tv, {t_tex_p, tp_out});
+        const uint32_t k_f = mb.add_func("m3_tex2d_cmpxchg_cs", k_t, false);
+        mb.begin_func_body(k_f, 1);
+        const auto &ka = mb.mod.functions[k_f].arg_value_ids;
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c42 = mb.add_const_int(ti32, 42);
+        const uint32_t c99 = mb.add_const_int(ti32, 99);
+        const uint32_t vcoord = mb.add_const_agg(tv2i32, {c0, c0});
+        const uint32_t voff = mb.add_const_agg(tv2i32, {c0, c0});
+        const uint32_t vexp = mb.add_const_agg(tv4i32, {c42, c0, c0, c0});
+        const uint32_t vdes = mb.add_const_agg(tv4i32, {c99, c0, c0, c0});
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_local_v4; al.aux_type_id = tv4i32; al.alignment = 16;
+        const uint32_t pexp = mb.emit(k_f, 0, al);
+        AirInst ste{}; ste.kind = InstKind::Store; ste.type_id = tv; ste.operands = {pexp, vexp}; ste.alignment = 16;
+        mb.emit(k_f, 0, ste, false);
+        AirInst cas{}; cas.kind = InstKind::Call; cas.type_id = ti1;
+        cas.callee_val_id = mb.mod.functions[cas_f].value_id;
+        cas.operands = {ka[0], vcoord, voff, pexp, vdes, c0, c0, c0};
+        const uint32_t ok_i1 = mb.emit(k_f, 0, cas);
+        AirInst zx{}; zx.kind = InstKind::Cast; zx.opcode = 38; zx.type_id = ti32; zx.operands = {ok_i1}; // ZExt
+        const uint32_t ok_i32 = mb.emit(k_f, 0, zx);
+        AirInst st0{}; st0.kind = InstKind::Store; st0.type_id = tv; st0.operands = {ka[1], ok_i32}; st0.alignment = 4;
+        mb.emit(k_f, 0, st0, false);
+        AirInst rt{}; rt.kind = InstKind::Ret; rt.type_id = tv;
+        mb.emit(k_f, 0, rt, false);
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[k_f].value_id;
+        ep.func_name = "m3_tex2d_cmpxchg_cs";
+        AirArgMeta ta{};
+        ta.arg_index = 0; ta.kind = AirArgKind::Texture; ta.location_index = 0; ta.has_location_index = true; ta.tex_dim = 2; ta.access = 3;
+        ep.inputs = {ta, make_buf_arg(1, 0, 1)};
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] m3_p1_3 tex2d cmpxchg ptr failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+    }
+    std::printf("[PASS] m3_p1_3 bf16<->f16 air.convert and tex2d atomic_compare_exchange_weak ptr lowering\n");
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
@@ -8604,6 +8712,7 @@ int main() {
     if (!test_v39_tier2_bindless_slot_bounds_clamp(ir3)) ++failures;
     if (!test_v118_fp16_ftz_div_widening(ir3)) ++failures;
     if (!test_v122_vs_vertex_input_float_vs_int_reflection(ir3)) ++failures;
+    if (!test_m3_p1_3_bf16_convert_and_tex_cmpxchg_ptr(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

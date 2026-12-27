@@ -6373,6 +6373,9 @@ private:
         const std::string &dcls = parts[2];
         const std::string &dty = parts[3];
         const std::string &scls = parts[4];
+        const std::string &sty = parts[5];
+        const bool src_is_bf16 = contains(sty, "bf16");
+        const bool dst_is_bf16 = contains(dty, "bf16");
         bool sat = false;
         enum class RoundMode { None, Rte, Rtp, Rtn, Rtz } rmode = RoundMode::None;
         for (size_t i = 6; i < parts.size(); ++i) {
@@ -6402,19 +6405,20 @@ private:
             if (ty[p] == 'f' && bw == 16 && !opts_.allow_fp16) return 32;
             return bw;
         };
-        const uint32_t dbs = parse_bits(dty);
-        nir_def *x = src;
+        const uint32_t dbs = dst_is_bf16 ? 32u : parse_bits(dty);
+        nir_def *x = src_is_bf16 ? bf16_to_f32(src) : src;
 
         if (dcls == "f") {
+            nir_def *fp_res = nullptr;
             if (scls == "f") {
-                return (x->bit_size == dbs) ? x : nir_f2fN(&b_, x, dbs);
+                fp_res = (x->bit_size == dbs) ? x : nir_f2fN(&b_, x, dbs);
+            } else if (scls == "u") {
+                fp_res = (x->bit_size == 1) ? nir_b2fN(&b_, x, dbs) : nir_u2fN(&b_, x, dbs);
+            } else if (scls == "s") {
+                fp_res = (x->bit_size == 1) ? nir_fneg(&b_, nir_b2fN(&b_, x, dbs)) : nir_i2fN(&b_, x, dbs);
             }
-            if (scls == "u") {
-                return (x->bit_size == 1) ? nir_b2fN(&b_, x, dbs) : nir_u2fN(&b_, x, dbs);
-            }
-            if (scls == "s") {
-                return (x->bit_size == 1) ? nir_fneg(&b_, nir_b2fN(&b_, x, dbs)) : nir_i2fN(&b_, x, dbs);
-            }
+            if (!fp_res) return nullptr;
+            return dst_is_bf16 ? f32_to_bf16(fp_res) : fp_res;
         } else if (dcls == "u") {
             if (dbs == 1) {
                 if (x->bit_size == 1) return x;
@@ -7014,11 +7018,17 @@ private:
             // AIR 2.x texture atomics (e.g. air.atomic_fetch_max_explicit_texture_2d.i16.u.v4i32)
             // pass an optional spatial texel-offset vector (matching coord's spatial component count,
             // often 16-bit) before the <4 x i32>/<4 x i64> data vector.
-            if (data_idx + 1u < args.size() && args[data_idx].ssa && args[data_idx + 1u].ssa &&
+            const bool next_is_atomic_data =
+                (data_idx + 1u < args.size() && args[data_idx + 1u].ssa &&
+                 args[data_idx + 1u].ssa->num_components == 4 &&
+                 args[data_idx + 1u].ssa->bit_size >= 32) ||
+                (is_cmpxchg && data_idx + 2u < args.size() && args[data_idx + 1u].is_ptr &&
+                 args[data_idx + 2u].ssa &&
+                 args[data_idx + 2u].ssa->num_components == 4 &&
+                 args[data_idx + 2u].ssa->bit_size >= 32);
+            if (data_idx + 1u < args.size() && args[data_idx].ssa && next_is_atomic_data &&
                 !is_fp_type(args[data_idx].type_id) &&
-                args[data_idx].ssa->num_components == spatial_c &&
-                args[data_idx + 1u].ssa->num_components == 4 &&
-                args[data_idx + 1u].ssa->bit_size >= 32) {
+                args[data_idx].ssa->num_components == spatial_c) {
                 nir_def *off_i32 = as_i32_sext(args[data_idx].ssa);
                 const uint32_t ncomp = std::min<uint32_t>(coord->num_components, 4u);
                 nir_def *lanes[4]{};
@@ -7070,10 +7080,23 @@ private:
             };
             nir_def *old_scalar = nullptr;
             if (is_cmpxchg) {
-                if (data_idx + 1u >= args.size() || !args[data_idx].ssa || !args[data_idx + 1u].ssa) {
+                if (data_idx + 1u >= args.size() || !args[data_idx + 1u].ssa ||
+                    (!args[data_idx].ssa && !args[data_idx].is_ptr)) {
                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing cmpxchg operands");
                 }
-                nir_def *cmp_s = nir_channel(&b_, args[data_idx].ssa, 0);
+                nir_def *cmp_vec = args[data_idx].ssa;
+                const bool exp_is_ptr = (!cmp_vec && args[data_idx].is_ptr);
+                const uint32_t val_tid = args[data_idx + 1u].type_id;
+                const uint32_t align = (args[data_idx + 1u].ssa->bit_size == 64u) ? 8u : 4u;
+                if (exp_is_ptr) {
+                    AirVal exp_val;
+                    if (!lower_load(args[data_idx].ptr, val_tid, align, exp_val) || !exp_val.ssa) {
+                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                    name + " failed to load expected pointer");
+                    }
+                    cmp_vec = exp_val.ssa;
+                }
+                nir_def *cmp_s = nir_channel(&b_, cmp_vec, 0);
                 nir_def *val_s = nir_channel(&b_, args[data_idx + 1u].ssa, 0);
                 const enum pipe_format afmt = atomic_pipe_format(cmp_s->bit_size);
                 if (afmt == PIPE_FORMAT_NONE || cmp_s->bit_size != val_s->bit_size) {
@@ -7093,6 +7116,25 @@ private:
                     aidx.format = afmt;
                     aidx.atomic_op = nir_atomic_op_cmpxchg;
                     old_scalar = _nir_build_image_atomic_swap(&b_, cmp_s->bit_size, h, coord, sample0, cmp_s, val_s, aidx);
+                }
+                if (exp_is_ptr) {
+                    nir_def *z = nir_imm_intN_t(&b_, 0, old_scalar->bit_size);
+                    nir_def *old_lanes[4] = {old_scalar, z, z, z};
+                    AirVal old_val;
+                    old_val.type_id = val_tid;
+                    old_val.ssa = (cmp_vec->num_components > 1u)
+                        ? nir_vec(&b_, old_lanes, std::min<uint32_t>(cmp_vec->num_components, 4u))
+                        : old_scalar;
+                    if (!lower_store(args[data_idx].ptr, old_val, align)) {
+                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                    name + " failed to store expected pointer");
+                    }
+                    const bool ret_i1 = (inst.type_id < cur_mod_->types.size() &&
+                                         cur_mod_->types[inst.type_id].kind == TypeKind::Integer &&
+                                         cur_mod_->types[inst.type_id].bit_width == 1u);
+                    out.type_id = inst.type_id;
+                    out.ssa = ret_i1 ? nir_ieq(&b_, old_scalar, cmp_s) : old_val.ssa;
+                    return true;
                 }
             } else {
                 if (data_idx >= args.size() || !args[data_idx].ssa) {
@@ -7577,6 +7619,7 @@ private:
                     starts_with(name, "air.alias") ||
                     starts_with(name, "llvm.memcpy.") || starts_with(name, "llvm.memmove.") ||
                     starts_with(name, "llvm.memset.") ||
+                    starts_with(name, "air.convert.") ||
                     starts_with(name, "air.simdgroup_matrix_8x8_") ||
                     starts_with(name, "air.simdgroup_async_copy_");
                 if (!bf16_aware) {
