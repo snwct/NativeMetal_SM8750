@@ -1231,6 +1231,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
                 case NM_CMD_SET_DEPTH_BIAS:
                 case NM_CMD_SET_SAMPLE_POSITIONS:
+                case NM_CMD_SET_DEPTH_BOUNDS:
                 case NM_CMD_SET_VISIBILITY_RESULT:
                     is_3d_op = true;
                     break;
@@ -2141,6 +2142,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_SET_DEPTH_STENCIL_STATE: return 24u;
             case NM_CMD_SET_DEPTH_BIAS: return 16u;
             case NM_CMD_SET_SAMPLE_POSITIONS: return 20u;
+            case NM_CMD_SET_DEPTH_BOUNDS: return 8u;
             case NM_CMD_SET_VISIBILITY_RESULT: return 16u;
             case NM_CMD_SET_BLEND_COLOR: return 8u;
             case NM_CMD_SET_GRAPHICS_CONSTANTS:
@@ -2988,6 +2990,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 rs = dst_writer.emit_reg32(TPL1_PROGRAMMABLE_MSAA_POS_0(A7XX, .dword = sp_packed));
                 if (rs != NM_EMIT_OK) return rs;
                 return dst_writer.emit_reg32(TPL1_PROGRAMMABLE_MSAA_POS_1(A7XX, .dword = 0u));
+            }
+            case NM_CMD_SET_DEPTH_BOUNDS: {
+                if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                const bool en = ((c.inline_args[0] & 0xFFFFFFFFu) != 0u);
+                const uint32_t min_bits = static_cast<uint32_t>(c.inline_args[0] >> 32u);
+                const uint32_t max_bits = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+                if (!record_only) {
+                    rs = dst_writer.ensure_budget(8, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    if (rs != NM_EMIT_OK) return rs;
+                }
+                const uint32_t bounds[2] = { en ? min_bits : 0u, en ? max_bits : 0x3F800000u };
+                return dst_writer.emit_pkt4(REG_A6XX_RB_DEPTH_BOUND_MIN, bounds, 2u);
             }
             case NM_CMD_SET_VISIBILITY_RESULT: {
                 if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;

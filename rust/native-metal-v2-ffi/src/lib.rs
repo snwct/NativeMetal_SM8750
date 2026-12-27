@@ -11086,6 +11086,28 @@ pub extern "C" fn nm_v2_batch_set_sample_positions(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_depth_bounds(
+    batch: *mut NmV2CommandBatch,
+    enable: u32,
+    min_bound: f32,
+    max_bound: f32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_depth_bounds(enable != 0, min_bound, max_bound) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn nm_v2_batch_blit_copy_buffer_to_texture(
     batch: *mut NmV2CommandBatch,

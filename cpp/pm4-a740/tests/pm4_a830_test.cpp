@@ -6783,6 +6783,100 @@ void test_a830_programmable_sample_positions() {
     std::printf("PASS: test_a830_programmable_sample_positions\n");
 }
 
+void test_a830_depth_bounds_testing() {
+    constexpr uint64_t kGen = 1ULL;
+    NmPm4EmitConfig cfg{};
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+    cfg.max_dwords_per_ib = 16384u;
+    cfg.max_bo_refs_per_ib = 256u;
+    cfg.max_relocs_per_ib = 1024u;
+
+    NmA740Tiled63Layout dlay{};
+    assert(nm_a740_compute_tiled63_layout(64u, 64u, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &dlay) == NM_EMIT_OK);
+    std::vector<NmResourceDescriptor> res_list;
+    res_list.push_back(make_res(2101ULL, NM_RES_TEXTURE_2D, 0x174000000ULL, 64u * 64u * 4u, kGen));
+    res_list.push_back(make_res(2102ULL, NM_RES_TEXTURE_2D, 0x175000000ULL, dlay.total_bo_bytes, kGen,
+                                NM_FMT_DEPTH32_FLOAT, 64u, 64u, dlay.pixel_pitch, NM_LAYOUT_TILED_6_3));
+
+    NmRenderPassBeginPayload rp{};
+    rp.render_mode = NM_RENDER_MODE_SYSMEM;
+    rp.render_width = 64u;
+    rp.render_height = 64u;
+    rp.color_count = 1u;
+    rp.has_depth_stencil = 1u;
+    rp.sample_count = 1u;
+    rp.colors[0].va = 0x174000000ULL;
+    rp.colors[0].size_bytes = 64u * 64u * 4u;
+    rp.colors[0].width = 64u;
+    rp.colors[0].height = 64u;
+    rp.colors[0].stride_bytes = 64u * 4u;
+    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    rp.colors[0].layout = NM_LAYOUT_LINEAR;
+    rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+    rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+    rp.depth_stencil.va = 0x175000000ULL;
+    rp.depth_stencil.size_bytes = dlay.total_bo_bytes;
+    rp.depth_stencil.width = 64u;
+    rp.depth_stencil.height = 64u;
+    rp.depth_stencil.stride_bytes = dlay.pixel_pitch;
+    rp.depth_stencil.array_pitch_bytes = dlay.layer_size;
+    rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+    rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+    rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+    rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+
+    std::vector<uint8_t> pl;
+    NmCommandRecord bp{}, db_on{}, db_off{}, ep{};
+    bp.opcode = NM_CMD_BEGIN_PASS; bp.pass_id = 1u; bp.inline_args[0] = 1u;
+    bp.resource_start = 0u; bp.resource_count = 2u;
+    append_payload(pl, &rp, sizeof(rp), &bp.payload_offset, &bp.payload_bytes);
+
+    constexpr uint32_t kMinBits = 0x3E800000u; // 0.25f
+    constexpr uint32_t kMaxBits = 0x3F400000u; // 0.75f
+    db_on.opcode = NM_CMD_SET_DEPTH_BOUNDS; db_on.pass_id = 1u;
+    db_on.inline_args[0] = 1ULL | (static_cast<uint64_t>(kMinBits) << 32u);
+    db_on.inline_args[1] = kMaxBits;
+
+    db_off.opcode = NM_CMD_SET_DEPTH_BOUNDS; db_off.pass_id = 1u;
+    db_off.inline_args[0] = 0ULL;
+    db_off.inline_args[1] = 0x3F800000u;
+
+    ep.opcode = NM_CMD_END_PASS; ep.pass_id = 1u; ep.inline_args[0] = 1u;
+
+    const auto batch = build_batch(kGen, {bp, db_on, db_off, ep}, res_list, {}, {}, pl);
+    NmPm4SegmentedResult out{};
+    assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &out) == NM_EMIT_OK);
+
+    uint32_t min_hit = 0u, max_hit = 0u, zbounds_quirk_hit = 0u;
+    for (uint32_t i = 0u; i < out.word_count;) {
+        const uint32_t h = out.words[i];
+        if ((h >> 28u) == 4u) {
+            const uint32_t cnt = h & 0x7Fu;
+            const uint32_t reg = (h >> 8u) & 0x3FFFFu;
+            for (uint32_t k = 0u; k < cnt && (i + 1u + k) < out.word_count; ++k) {
+                const uint32_t r = reg + k;
+                const uint32_t v = out.words[i + 1u + k];
+                if (r == REG_A6XX_RB_DEPTH_BOUND_MIN && v == kMinBits) ++min_hit;
+                if (r == REG_A6XX_RB_DEPTH_BOUND_MAX && v == kMaxBits) ++max_hit;
+                if (r == REG_A6XX_RB_DEPTH_CNTL &&
+                    (v & A6XX_RB_DEPTH_CNTL_Z_BOUNDS_ENABLE) != 0u &&
+                    (v & A6XX_RB_DEPTH_CNTL_Z_TEST_ENABLE) != 0u &&
+                    (v & A6XX_RB_DEPTH_CNTL_Z_READ_ENABLE) != 0u) {
+                    ++zbounds_quirk_hit;
+                }
+            }
+            i += 1u + cnt;
+        } else if ((h >> 28u) == 7u) {
+            i += 1u + (h & 0x7FFFu);
+        } else {
+            ++i;
+        }
+    }
+    assert(min_hit == 1u && max_hit == 1u && zbounds_quirk_hit >= 1u);
+    nm_pm4_a740_result_free(&out);
+    std::printf("PASS: test_a830_depth_bounds_testing\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6814,6 +6908,7 @@ int main(int argc, char **argv) {
     test_a830_srgb_blit_copy_preserves_raw_bits();
     test_a830_icb_execute_indirect_ib2_and_templates();
     test_a830_programmable_sample_positions();
+    test_a830_depth_bounds_testing();
     std::printf("PASS: pm4_a830_test (all Phase 2 + Phase 3 + Phase 4A + Phase 4B + Phase 5 + Pre-PR OPT-C/clip/concurrent-resolve/fast-chain Gen8 assertions passed)\n");
     return 0;
 }

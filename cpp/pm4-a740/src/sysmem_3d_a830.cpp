@@ -3289,18 +3289,25 @@ NmEmitStatus emit_vertex_input_buffers_only(Gen8IbWriter &writer, const NmVertex
     return NM_EMIT_OK;
 }
 
-NmEmitStatus emit_depth_stencil_state(Gen8IbWriter &writer, const NmDepthStencilPayload &pl) {
-    const bool ztest = pl.depth_test_enable != 0u;
-    const bool zwrite = pl.depth_write_enable != 0u;
+NmEmitStatus emit_depth_stencil_state(Gen8IbWriter &writer, const NmDepthStencilPayload &pl,
+                                      bool z_bounds_enable) {
+    const bool orig_ztest = pl.depth_test_enable != 0u;
+    // Mesa 6faf5977 tu_pipeline.cc:3784 (depth_bounds_require_depth_test_quirk):
+    // Adreno requires z_test_enable=true (with FUNC_ALWAYS if depth test was off) for Z-bounds.
+    const bool ztest = orig_ztest || z_bounds_enable;
+    const bool zwrite = orig_ztest && (pl.depth_write_enable != 0u);
     const bool sten = pl.stencil_enable != 0u;
+    const enum adreno_compare_func zfunc =
+        orig_ztest ? a830_map_compare_func(pl.depth_compare_func) : FUNC_ALWAYS;
 
     // Mesa 6faf5977 tu_pipeline.cc:3800: A8XX sets o_depth_01_clamp_en = true on RB_DEPTH_CNTL.
     const auto rb_dc = A6XX_RB_DEPTH_CNTL(
         .z_test_enable = ztest,
         .z_write_enable = zwrite,
-        .zfunc = a830_map_compare_func(pl.depth_compare_func),
+        .zfunc = zfunc,
         .z_clamp_enable = true,
-        .z_read_enable = ztest,
+        .z_read_enable = ztest || z_bounds_enable,
+        .z_bounds_enable = z_bounds_enable,
         .o_depth_01_clamp_en = true,
     );
     const auto gras_dc = GRAS_SU_DEPTH_CNTL(A8XX, .z_test_enable = ztest);
@@ -3440,6 +3447,15 @@ NmEmitStatus emit_sample_positions_state(Gen8IbWriter &writer, uint32_t count, u
     return writer.emit_reg32(A6XX_RB_PROGRAMMABLE_MSAA_POS_1(.dword = 0u));
 }
 
+NmEmitStatus emit_depth_bounds_state(Gen8IbWriter &writer, bool enable,
+                                     uint32_t min_bits, uint32_t max_bits) {
+    const uint32_t bounds[2] = {
+        enable ? min_bits : 0u,
+        enable ? max_bits : 0x3F800000u,
+    };
+    return writer.emit_pkt4(REG_A6XX_RB_DEPTH_BOUND_MIN, bounds, 2u);
+}
+
 NmEmitStatus emit_metal_default_dynamic_state(Gen8IbWriter &writer, uint32_t render_w,
                                               uint32_t render_h, uint32_t reset_mask) {
     NmEmitStatus st = NM_EMIT_OK;
@@ -3447,7 +3463,9 @@ NmEmitStatus emit_metal_default_dynamic_state(Gen8IbWriter &writer, uint32_t ren
         NmDepthStencilPayload def_ds{};
         def_ds.depth_compare_func = NM_COMPARE_ALWAYS;
         def_ds.stencil_read_write_mask = 0xFFFFFFFFu;
-        st = emit_depth_stencil_state(writer, def_ds);
+        st = emit_depth_stencil_state(writer, def_ds, false);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_depth_bounds_state(writer, false, 0u, 0x3F800000u);
         if (st != NM_EMIT_OK) return st;
     }
     if ((reset_mask & NM_DYN_RESET_BLEND_COLOR) != 0u) {

@@ -42340,10 +42340,15 @@ regularIndexed:
         _slots = nullptr;
     }
 }
-// Tessellation, tile shaders and depth-bounds testing are not supported (supportsTessellation,
-// supportsTileShaders and supportsDepthBoundsTesting are NO). State setters are ignored; draws and
-// dispatches that need them fail the command buffer instead of drawing something else.
-- (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound { (void)minBound; (void)maxBound; }
+// Tessellation and tile shaders are not supported (supportsTessellation and
+// supportsTileShaders are NO). Depth bounds testing (setDepthTestMinBound:maxBound:) is wired
+// via NM_CMD_SET_DEPTH_BOUNDS -> A6XX_RB_DEPTH_BOUND_MIN/MAX + RB_DEPTH_CNTL.z_bounds_enable.
+- (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+    const BOOL en = !(minBound <= 0.0f && maxBound >= 1.0f);
+    (void)nm_v2_batch_set_depth_bounds(_cmdBuf->_batch, en ? 1u : 0u, minBound, maxBound);
+}
 - (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer
                              offset:(NSUInteger)offset
                      instanceStride:(NSUInteger)instanceStride {
@@ -42563,6 +42568,9 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 }
 - (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode {
     [self _push:^(NMV2RenderCommandEncoder *e) { [e setDepthClipMode:depthClipMode]; }];
+}
+- (void)setDepthTestMinBound:(float)minBound maxBound:(float)maxBound {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setDepthTestMinBound:minBound maxBound:maxBound]; }];
 }
 - (void)setDepthClipModeSPI:(NSUInteger)mode {
     [self _push:^(NMV2RenderCommandEncoder *e) { [e setDepthClipModeSPI:mode]; }];
@@ -43908,7 +43916,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsRenderPassWithoutRenderTarget { return NO; }
 - (BOOL)supportsLayeredRendering { return YES; }
 - (BOOL)supportsFragmentOnlyEncoders { return NO; }
-- (BOOL)supportsDepthBoundsTesting { return NO; }
+- (BOOL)supportsDepthBoundsTesting { return YES; }
 - (BOOL)supportsSparseTextures { return NO; }
 - (BOOL)supportsSparseHeaps { return NO; }
 - (BOOL)supportsPlacementSparse { return NO; }

@@ -54,6 +54,7 @@ pub enum CommandOpcode {
     SetVisibilityResult = 55,
     ExecuteIndirectIb2 = 56,
     SetSamplePositions = 57,
+    SetDepthBounds = 58,
 }
 
 /// Inline flag bits packed into high 32 bits of `NM_CMD_EXECUTE_INDIRECT_IB2` `inline_args[1]`.

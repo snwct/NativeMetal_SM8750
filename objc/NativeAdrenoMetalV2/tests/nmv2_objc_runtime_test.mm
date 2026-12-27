@@ -384,6 +384,7 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     NMV2_CAP_CHECK([dev supportsVertexAmplificationCount:4]);
     NMV2_CAP_CHECK(![dev supportsVertexAmplificationCount:5]);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("maxVertexAmplificationCount")) == 4);
+    NMV2_CAP_CHECK(getBool("supportsDepthBoundsTesting"));
     NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == 2048);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceTextureAlignmentBytes")) == 16);

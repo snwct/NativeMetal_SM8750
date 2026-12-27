@@ -64,7 +64,8 @@
         "SET_DEPTH_BIAS": 54,
         "SET_VISIBILITY_RESULT": 55,
         "EXECUTE_INDIRECT_IB2": 56,
-        "SET_SAMPLE_POSITIONS": 57
+        "SET_SAMPLE_POSITIONS": 57,
+        "SET_DEPTH_BOUNDS": 58
       }
     },
     "NmVisibilityResultMode": {

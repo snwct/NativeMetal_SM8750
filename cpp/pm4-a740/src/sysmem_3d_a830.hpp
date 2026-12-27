@@ -80,7 +80,11 @@ NmEmitStatus emit_vertex_input_state(Gen8IbWriter &writer, const NmVertexInputPa
 
 NmEmitStatus emit_vertex_input_buffers_only(Gen8IbWriter &writer, const NmVertexInputPayload &pl);
 
-NmEmitStatus emit_depth_stencil_state(Gen8IbWriter &writer, const NmDepthStencilPayload &pl);
+NmEmitStatus emit_depth_stencil_state(Gen8IbWriter &writer, const NmDepthStencilPayload &pl,
+                                      bool z_bounds_enable = false);
+
+NmEmitStatus emit_depth_bounds_state(Gen8IbWriter &writer, bool enable,
+                                     uint32_t min_bits, uint32_t max_bits);
 
 NmEmitStatus emit_depth_bias_state(Gen8IbWriter &writer, float depth_bias, float slope_scale,
                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,

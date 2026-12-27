@@ -1742,7 +1742,7 @@ NmEmitStatus emit_a830_lrz_update_for_draw(Gen8IbWriter &writer,
             if (z_write && lrz.prev_dir == 0u) disable_lrz = true;
             else temp_disable = true;
         }
-        if (lrz.pipe_fs_kill_fragments || lrz.pipe_alpha_to_coverage) {
+        if (lrz.pipe_fs_kill_fragments || lrz.pipe_alpha_to_coverage || lrz.z_bounds_enable) {
             draw_disable_write = true;
         }
 
@@ -1806,6 +1806,7 @@ NmEmitStatus emit_a830_lrz_update_for_draw(Gen8IbWriter &writer,
                 .lrz_write = lrz_write,
                 .greater = greater,
                 .z_write_enable = z_write,
+                .z_bounds_enable = lrz.z_bounds_enable,
                 .dir = hw_dir,
                 .dir_write = z_write,
                 .z_func = hw_zfunc,

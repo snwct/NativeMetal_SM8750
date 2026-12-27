@@ -34,6 +34,7 @@ struct A830LrzState {
     bool pipe_alpha_to_coverage = false;
     bool pipe_blend_reads_or_partial = false;
     bool pipe_all_color_writes_skipped = false;
+    bool z_bounds_enable = false;
     bool last_regs_valid = false;
     uint32_t last_cntl_val = 0u;
     uint32_t last_cntl2_val = 0u;

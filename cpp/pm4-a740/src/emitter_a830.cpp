@@ -256,6 +256,10 @@ struct A830PassState {
     uint64_t last_blend_a0 = 0ULL;
     uint64_t last_blend_a1 = 0ULL;
 
+    bool depth_bounds_enable = false;
+    uint32_t depth_bounds_min_bits = 0u;
+    uint32_t depth_bounds_max_bits = 0x3F800000u;
+
     bool last_pf_valid = false;
     uint32_t last_pf_off = 0u;
     uint32_t last_pf_len = 0u;
@@ -1572,14 +1576,50 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                     rs = dst_writer.ensure_budget(24u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                rs = emit_depth_stencil_state(dst_writer, ds);
+                const bool eff_zbounds = ps.depth_bounds_enable && ps.has_depth_plane;
+                rs = emit_depth_stencil_state(dst_writer, ds, eff_zbounds);
                 if (rs != NM_EMIT_OK) return rs;
                 ps.last_ds_valid = true;
                 ps.last_ds = ds;
                 if (ps.lrz.active) {
+                    ps.lrz.z_bounds_enable = eff_zbounds;
                     ps.lrz.dirty = true;
                     ps.lrz.zmode_dirty = !ps.binning_only &&
                         (ps.lrz.pipe_fs_kill_fragments || ps.lrz.pipe_alpha_to_coverage);
+                }
+                return NM_EMIT_OK;
+            }
+
+            case NM_CMD_SET_DEPTH_BOUNDS: {
+                if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                const bool req_en = ((c.inline_args[0] & 0xFFFFFFFFu) != 0u);
+                const uint32_t min_bits = static_cast<uint32_t>(c.inline_args[0] >> 32u);
+                const uint32_t max_bits = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+                const bool eff_en = req_en && ps.has_depth_plane;
+                if (!record_only) {
+                    rs = dst_writer.ensure_budget(28u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    if (rs != NM_EMIT_OK) return rs;
+                }
+                rs = emit_depth_bounds_state(dst_writer, eff_en, min_bits, max_bits);
+                if (rs != NM_EMIT_OK) return rs;
+                const bool enable_changed = (eff_en != ps.depth_bounds_enable);
+                ps.depth_bounds_enable = eff_en;
+                ps.depth_bounds_min_bits = min_bits;
+                ps.depth_bounds_max_bits = max_bits;
+                if (enable_changed) {
+                    NmDepthStencilPayload ds{};
+                    if (ps.last_ds_valid) {
+                        ds = ps.last_ds;
+                    } else {
+                        ds.depth_compare_func = NM_COMPARE_ALWAYS;
+                        ds.stencil_read_write_mask = 0xFFFFFFFFu;
+                    }
+                    rs = emit_depth_stencil_state(dst_writer, ds, eff_en);
+                    if (rs != NM_EMIT_OK) return rs;
+                    if (ps.lrz.active) {
+                        ps.lrz.z_bounds_enable = eff_en;
+                        ps.lrz.dirty = true;
+                    }
                 }
                 return NM_EMIT_OK;
             }
@@ -2306,6 +2346,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                     tile_reset_mask |= NM_DYN_RESET_VIEWPORT;
                                     break;
                                 case NM_CMD_SET_DEPTH_STENCIL_STATE:
+                                case NM_CMD_SET_DEPTH_BOUNDS:
                                     tile_reset_mask |= NM_DYN_RESET_DEPTH_STENCIL;
                                     break;
                                 case NM_CMD_SET_DEPTH_BIAS:
@@ -2400,6 +2441,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                     op == NM_CMD_PRESENT_SCANOUT ||
                                     op == NM_CMD_EXECUTE_INDIRECT_IB2 ||
                                     op == NM_CMD_SET_SAMPLE_POSITIONS ||
+                                    op == NM_CMD_SET_DEPTH_BOUNDS ||
                                     (op == NM_CMD_SET_VISIBILITY_RESULT &&
                                      commands[j].inline_args[0] != NM_VISIBILITY_RESULT_DISABLED)) {
                                     return true;
@@ -2721,6 +2763,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                                 p2_reset_mask |= NM_DYN_RESET_VIEWPORT;
                                                 break;
                                             case NM_CMD_SET_DEPTH_STENCIL_STATE:
+                                            case NM_CMD_SET_DEPTH_BOUNDS:
                                                 p2_reset_mask |= NM_DYN_RESET_DEPTH_STENCIL;
                                                 break;
                                             case NM_CMD_SET_DEPTH_BIAS:
@@ -3064,6 +3107,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                     case NM_CMD_SET_DEPTH_STENCIL_STATE:
                                     case NM_CMD_SET_DEPTH_BIAS:
                                     case NM_CMD_SET_SAMPLE_POSITIONS:
+                                    case NM_CMD_SET_DEPTH_BOUNDS:
                                     case NM_CMD_SET_VISIBILITY_RESULT:
                                     case NM_CMD_SET_BLEND_COLOR:
                                     case NM_CMD_SET_GRAPHICS_CONSTANTS:
@@ -3940,6 +3984,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
             case NM_CMD_SET_DEPTH_STENCIL_STATE:
             case NM_CMD_SET_DEPTH_BIAS:
             case NM_CMD_SET_SAMPLE_POSITIONS:
+            case NM_CMD_SET_DEPTH_BOUNDS:
             case NM_CMD_SET_BLEND_COLOR:
             case NM_CMD_SET_GRAPHICS_BINDLESS:
             case NM_CMD_SET_FS_PREFETCH:
