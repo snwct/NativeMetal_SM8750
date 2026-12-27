@@ -1956,7 +1956,11 @@ pub extern "C" fn nm_v2_device_create(
             let _ = accelerator_port;
             #[cfg(feature = "host-mock")]
             {
-                let mut tr = backend_xnu_adreno::transport::MockXnuTransport::default();
+                let mut tr = if std::env::var("NM_V2_HOST_MOCK_V3").as_deref() == Ok("1") {
+                    backend_xnu_adreno::transport::MockXnuTransport::new_sm8750_gpu_abi_v3()
+                } else {
+                    backend_xnu_adreno::transport::MockXnuTransport::default()
+                };
                 tr.enforce_import_alias_class = true;
                 tr
             }
@@ -2749,6 +2753,199 @@ pub extern "C" fn nm_v2_device_trim_on_pressure(
                 NM_V2_OK
             }
             Err(_) => NM_V2_ERR_BACKEND,
+        }
+    })
+}
+
+/// Sparse resource capabilities:
+/// - bit 0 (`0x1`): kernel supports `GpuBoSparse` + `GpuMethodBoSparseBind`
+/// - bit 1 (`0x2`): hardware SMMU GFX PRR zero-read/write-drop is active
+/// - bits 8..15: `highest_bank_bit` (e.g. 16 on SM8750)
+/// - bits 16..23: `ubwc_swizzle` bitmask (e.g. 6 on SM8750)
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_sparse_caps(dev: *mut NmV2Device) -> u32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if dev.is_null() {
+            return 0u32;
+        }
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else {
+            return 0u32;
+        };
+        let mut caps = 0u32;
+        if g.backend.sparse_supported() {
+            caps |= 1u32;
+        }
+        if g.backend.sparse_prr_active() {
+            caps |= 2u32;
+        }
+        let (hbb, swiz) = g.backend.hw_bank_swizzle_info();
+        caps |= (hbb & 0xFF) << 8;
+        caps |= (swiz & 0xFF) << 16;
+        caps
+    }))
+    .unwrap_or(0)
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NmV2SparseBindOp {
+    pub dst_offset: u64,
+    pub bytes: u64,
+    pub src_token_id: u64,
+    pub src_token_generation: u32,
+    pub src_token_kind: u16,
+    pub src_token_flags: u16,
+    pub src_offset: u64,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_alloc_sparse(
+    dev: *mut NmV2Device,
+    kind: u16,
+    size_bytes: u64,
+    align_bytes: u32,
+    pixel_format: u16,
+    layout: u16,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    out_res: *mut NmV2ResourceInfo,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_res.is_null() || size_bytes == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        unsafe {
+            *out_res = NmV2ResourceInfo::default();
+        }
+        if layout != ImageLayout::Linear as u16 && layout != ImageLayout::Tiled6_3 as u16 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let req = ResourceAllocRequest {
+            kind: if kind == 0 { ResourceKind::Buffer as u16 } else { kind },
+            size_bytes,
+            align_bytes: align_bytes.max(4096),
+            layout,
+            pixel_format,
+            width,
+            height,
+            stride_bytes,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 0,
+                gpu_access_mask: 3,
+                capability_flags: native_metal_schema::visibility_flags::NO_CPU_MAP,
+            },
+            external_handle: None,
+        };
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        g.last_error.clear();
+        let desc = match g.backend.allocate_sparse(&req) {
+            Ok(desc) => desc,
+            Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_)) => {
+                return NM_V2_ERR_UNSUPPORTED;
+            }
+            Err(e) => {
+                g.last_error = format!("allocate_sparse failed: {:?}", e);
+                return NM_V2_ERR_BACKEND;
+            }
+        };
+        g.sync_registry_generation();
+        if let Err(e) = g.registry.register_resource(desc, None, None) {
+            g.last_error = format!("register_resource(sparse) failed: {:?}", e);
+            let _ = g.backend.free_bo(desc.token);
+            return NM_V2_ERR_PLAN;
+        }
+        unsafe {
+            *out_res = NmV2ResourceInfo {
+                token_id: desc.token.id,
+                token_generation: desc.token.generation,
+                token_kind: desc.token.kind,
+                token_flags: desc.token.flags,
+                gpu_va: desc.gpu_addr.va,
+                size_bytes: desc.gpu_addr.size_bytes,
+                cpu_ptr: core::ptr::null_mut(),
+                coherency_mode: desc.visibility.coherency_mode,
+                stride_bytes: desc.stride_bytes,
+            };
+        }
+        NM_V2_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_bind_sparse(
+    dev: *mut NmV2Device,
+    dst_id: u64,
+    dst_gen: u32,
+    dst_kind: u16,
+    dst_flags: u16,
+    ops: *const NmV2SparseBindOp,
+    op_count: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || dst_id == 0 || (op_count > 0 && ops.is_null()) {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if op_count == 0 {
+            return NM_V2_OK;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        g.last_error.clear();
+        let dst_tok = token_from_raw(dst_id, dst_gen, dst_kind, dst_flags);
+        let slice = unsafe { core::slice::from_raw_parts(ops, op_count as usize) };
+        let mut parsed = Vec::with_capacity(slice.len());
+        for op in slice {
+            let (src_tok, eff_src_off) = if op.src_token_id != 0 {
+                let raw_tok = token_from_raw(
+                    op.src_token_id,
+                    op.src_token_generation,
+                    op.src_token_kind,
+                    op.src_token_flags,
+                );
+                if let Ok(rec) = g.registry.get_live(raw_tok) {
+                    if rec.root_token != raw_tok {
+                        let Ok(root_rec) = g.registry.get_live(rec.root_token) else {
+                            g.last_error = "bind_sparse: backing root resource not live".into();
+                            return NM_V2_ERR_INVALID_ARG;
+                        };
+                        let Some(delta) = rec
+                            .descriptor
+                            .gpu_addr
+                            .va
+                            .checked_sub(root_rec.descriptor.gpu_addr.va)
+                        else {
+                            return NM_V2_ERR_INVALID_ARG;
+                        };
+                        let Some(total_off) = delta.checked_add(op.src_offset) else {
+                            return NM_V2_ERR_INVALID_ARG;
+                        };
+                        (Some(rec.root_token), total_off)
+                    } else {
+                        (Some(raw_tok), op.src_offset)
+                    }
+                } else {
+                    (Some(raw_tok), op.src_offset)
+                }
+            } else {
+                (None, 0u64)
+            };
+            parsed.push((op.dst_offset, op.bytes, src_tok, eff_src_off));
+        }
+        match g.backend.bind_sparse(dst_tok, &parsed) {
+            Ok(()) => NM_V2_OK,
+            Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_)) => NM_V2_ERR_UNSUPPORTED,
+            Err(e) => {
+                g.last_error = format!("bind_sparse failed: {:?}", e);
+                NM_V2_ERR_BACKEND
+            }
         }
     })
 }
@@ -22520,6 +22717,151 @@ mod tests {
             NM_V2_OK
         );
 
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn ffi_adreno830_v3_sparse_alloc_and_bind_contract() {
+        let tr = backend_xnu_adreno::transport::MockXnuTransport::new_sm8750_gpu_abi_v3();
+        let backend = XnuAdrenoBackend::new(tr, 1).unwrap();
+        let dev = device_create_with_backend(backend);
+        assert!(!dev.is_null());
+
+        let caps = nm_v2_device_sparse_caps(dev);
+        assert_ne!(caps & 1, 0, "sparse supported bit");
+        assert_ne!(caps & 2, 0, "sparse PRR active bit");
+        assert_eq!((caps >> 8) & 0xFF, 16, "highest_bank_bit");
+        assert_eq!((caps >> 16) & 0xFF, 6, "ubwc_swizzle");
+
+        let mut heap_res = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_ex(
+                dev,
+                ResourceKind::Heap as u16,
+                256 * 1024,
+                4096,
+                PixelFormat::None as u16,
+                ImageLayout::Linear as u16,
+                256 * 1024,
+                1,
+                256 * 1024,
+                0,
+                3,
+                core::ptr::null_mut(),
+                &mut heap_res,
+            ),
+            NM_V2_OK
+        );
+
+        let mut sp_tex = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_sparse(
+                dev,
+                ResourceKind::Texture2D as u16,
+                256 * 1024,
+                4096,
+                PixelFormat::Rgba8Unorm as u16,
+                ImageLayout::Tiled6_3 as u16,
+                256,
+                256,
+                1024,
+                &mut sp_tex,
+            ),
+            NM_V2_OK
+        );
+        assert_ne!(sp_tex.token_id, 0);
+        assert_ne!(sp_tex.gpu_va, 0);
+        assert!(sp_tex.cpu_ptr.is_null());
+
+        let mut sp_buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_sparse(
+                dev,
+                ResourceKind::Buffer as u16,
+                64 * 1024,
+                4096,
+                PixelFormat::None as u16,
+                ImageLayout::Linear as u16,
+                64 * 1024,
+                1,
+                64 * 1024,
+                &mut sp_buf,
+            ),
+            NM_V2_OK
+        );
+        assert_ne!(sp_buf.token_id, 0);
+
+        let bind_ops = [
+            NmV2SparseBindOp {
+                dst_offset: 0,
+                bytes: 16 * 1024,
+                src_token_id: heap_res.token_id,
+                src_token_generation: heap_res.token_generation,
+                src_token_kind: heap_res.token_kind,
+                src_token_flags: heap_res.token_flags,
+                src_offset: 0,
+            },
+            NmV2SparseBindOp {
+                dst_offset: 16 * 1024,
+                bytes: 16 * 1024,
+                src_token_id: 0,
+                src_token_generation: 0,
+                src_token_kind: 0,
+                src_token_flags: 0,
+                src_offset: 0,
+            },
+        ];
+        assert_eq!(
+            nm_v2_resource_bind_sparse(
+                dev,
+                sp_tex.token_id,
+                sp_tex.token_generation,
+                sp_tex.token_kind,
+                sp_tex.token_flags,
+                bind_ops.as_ptr(),
+                bind_ops.len() as u32,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_bind_sparse(
+                dev,
+                sp_buf.token_id,
+                sp_buf.token_generation,
+                sp_buf.token_kind,
+                sp_buf.token_flags,
+                bind_ops.as_ptr(),
+                1,
+            ),
+            NM_V2_OK
+        );
+
+        // Stale dst generation rejected cleanly.
+        assert_ne!(
+            nm_v2_resource_bind_sparse(
+                dev,
+                sp_tex.token_id,
+                sp_tex.token_generation + 1,
+                sp_tex.token_kind,
+                sp_tex.token_flags,
+                bind_ops.as_ptr(),
+                1,
+            ),
+            NM_V2_OK
+        );
+
+        assert_eq!(
+            nm_v2_resource_destroy(dev, sp_buf.token_id, sp_buf.token_generation, sp_buf.token_kind, sp_buf.token_flags),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(dev, sp_tex.token_id, sp_tex.token_generation, sp_tex.token_kind, sp_tex.token_flags),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(dev, heap_res.token_id, heap_res.token_generation, heap_res.token_kind, heap_res.token_flags),
+            NM_V2_OK
+        );
         nm_v2_device_destroy(dev);
     }
 }

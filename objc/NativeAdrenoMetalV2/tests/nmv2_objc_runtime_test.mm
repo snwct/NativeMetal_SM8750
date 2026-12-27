@@ -34,6 +34,7 @@
 #import "../NMV2CounterSampleBuffer.h"
 #import "../NMV2FunctionLinking.h"
 #import "../NMV2IndirectCommandBuffer.h"
+#import "../NMV2ResourceStateCommandEncoder.h"
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
@@ -7440,6 +7441,195 @@ static void test_metal3_indirect_command_buffers(id<MTLDevice> dev) {
     }
 }
 
+static void test_metal3_sparse_textures_buffers_and_resource_state_encoder(id<MTLDevice> legacyDev) {
+    @autoreleasepool {
+        // 1. Legacy (non-v3) mock transport must honestly report sparse unsupported.
+        assert(legacyDev.sparseTileSizeInBytes == 0);
+        MTLSize legTile = [legacyDev sparseTileSizeWithTextureType:MTLTextureType2D
+                                                       pixelFormat:MTLPixelFormatRGBA8Unorm
+                                                       sampleCount:1];
+        assert(legTile.width == 0 && legTile.height == 0 && legTile.depth == 0);
+        MTLHeapDescriptor *legHd = [[MTLHeapDescriptor alloc] init];
+        legHd.type = MTLHeapTypeSparse;
+        legHd.storageMode = MTLStorageModePrivate;
+        legHd.size = 256 * 1024;
+        assert([legacyDev newHeapWithDescriptor:legHd] == nil);
+
+        // 2. Sm8750Gpu v3 mock transport advertises GPU_INFO_SPARSE | GPU_INFO_SPARSE_PRR.
+        setenv("NM_V2_HOST_MOCK_V3", "1", 1);
+        id<MTLDevice> dev = nm_v2_create_host_test_device();
+        unsetenv("NM_V2_HOST_MOCK_V3");
+        assert(dev != nil);
+        assert(dev.sparseTileSizeInBytes == 16384);
+        assert([dev sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize16] == 16384);
+        assert([dev sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize64] == 65536);
+        assert([dev sparseTileSizeInBytesForSparsePageSize:MTLSparsePageSize256] == 262144);
+
+        // Exact Apple M4 tile geometry parity across formats, MSAA, 3D, and page sizes.
+        auto checkTile = [&](MTLTextureType tt, MTLPixelFormat pf, NSUInteger sc, MTLSparsePageSize ps,
+                             NSUInteger ew, NSUInteger eh, NSUInteger ed) {
+            MTLSize s = [dev sparseTileSizeWithTextureType:tt pixelFormat:pf sampleCount:sc sparsePageSize:ps];
+            assert(s.width == ew && s.height == eh && s.depth == ed);
+        };
+        checkTile(MTLTextureType2D, MTLPixelFormatR8Unorm, 1, MTLSparsePageSize16, 128, 128, 1);
+        checkTile(MTLTextureType2D, MTLPixelFormatRG8Unorm, 1, MTLSparsePageSize16, 128, 64, 1);
+        checkTile(MTLTextureType2D, MTLPixelFormatR16Float, 1, MTLSparsePageSize16, 128, 64, 1);
+        checkTile(MTLTextureType2D, MTLPixelFormatRGBA8Unorm, 1, MTLSparsePageSize16, 64, 64, 1);
+        checkTile(MTLTextureType2D, MTLPixelFormatRGBA8Unorm, 1, MTLSparsePageSize64, 128, 128, 1);
+        checkTile(MTLTextureType2D, MTLPixelFormatRGBA8Unorm, 1, MTLSparsePageSize256, 256, 256, 1);
+        checkTile(MTLTextureType2D, MTLPixelFormatRGBA16Float, 1, MTLSparsePageSize16, 64, 32, 1);
+        checkTile(MTLTextureType2D, MTLPixelFormatRGBA32Float, 1, MTLSparsePageSize16, 32, 32, 1);
+        checkTile(MTLTextureType2D, MTLPixelFormatDepth32Float, 1, MTLSparsePageSize16, 64, 64, 1);
+        checkTile(MTLTextureType2D, MTLPixelFormatBC1_RGBA, 1, MTLSparsePageSize16, 256, 128, 1);
+        checkTile(MTLTextureType2D, MTLPixelFormatBC7_RGBAUnorm, 1, MTLSparsePageSize16, 128, 128, 1);
+        checkTile(MTLTextureType2D, MTLPixelFormatASTC_4x4_LDR, 1, MTLSparsePageSize16, 128, 128, 1);
+        checkTile(MTLTextureType2DMultisample, MTLPixelFormatRGBA8Unorm, 4, MTLSparsePageSize16, 32, 32, 1);
+        checkTile(MTLTextureType3D, MTLPixelFormatRGBA8Unorm, 1, MTLSparsePageSize16, 64, 64, 1);
+
+        // Region conversions (Outward, Inward, Tile->Pixel).
+        MTLRegion px[2] = { MTLRegionMake2D(10, 10, 100, 100), MTLRegionMake2D(64, 64, 64, 64) };
+        MTLRegion tOut[2] = {}, tIn[2] = {}, pBack[2] = {};
+        const MTLSize ts = MTLSizeMake(64, 64, 1);
+        [dev convertSparsePixelRegions:px toTileRegions:tOut withTileSize:ts
+                         alignmentMode:MTLSparseTextureRegionAlignmentModeOutward numRegions:2];
+        [dev convertSparsePixelRegions:px toTileRegions:tIn withTileSize:ts
+                         alignmentMode:MTLSparseTextureRegionAlignmentModeInward numRegions:2];
+        [dev convertSparseTileRegions:tOut toPixelRegions:pBack withTileSize:ts numRegions:2];
+        assert(tOut[0].origin.x == 0 && tOut[0].origin.y == 0 && tOut[0].size.width == 2 && tOut[0].size.height == 2);
+        assert(tIn[0].origin.x == 1 && tIn[0].origin.y == 1 && tIn[0].size.width == 0 && tIn[0].size.height == 0);
+        assert(tIn[1].origin.x == 1 && tIn[1].origin.y == 1 && tIn[1].size.width == 1 && tIn[1].size.height == 1);
+        assert(pBack[0].size.width == 128 && pBack[0].size.height == 128);
+
+        // 3. Bank-swizzle bijection proof across bank_mask=0 (256x256), 1 (1024x1024), 3 (2048x2048).
+        const uint32_t dims[3] = { 256u, 1024u, 2048u };
+        for (uint32_t d : dims) {
+            NmV2LinearMipLayout ml{};
+            assert(nm_v2_compute_tiled63_mip_layout(d, d, NM_FMT_RGBA8_UNORM, 1u, 1u, &ml) == NM_V2_OK);
+            const uint32_t tiles = d / 64u;
+            std::vector<uint8_t> seen((size_t)(ml.level_size[0] / 4096u), 0u);
+            for (uint32_t ty = 0; ty < tiles; ++ty) {
+                for (uint32_t tx = 0; tx < tiles; ++tx) {
+                    std::vector<NmV2SparseMacrotileRef> refs;
+                    nmv2_sparse_collect_tile_macrotiles(
+                        NM_FMT_RGBA8_UNORM, d, d, 1u, 1u, NO, ml, 0u, 0u,
+                        MTLSizeMake(64, 64, 1), tx, ty, 0u, 16u, 6u, refs);
+                    assert(refs.size() == 4u);
+                    for (const auto &r : refs) {
+                        assert((r.dstOffset & 4095ULL) == 0ULL);
+                        const size_t pg = (size_t)(r.dstOffset / 4096ULL);
+                        assert(pg < seen.size() && seen[pg] == 0u);
+                        seen[pg] = 1u;
+                    }
+                }
+            }
+            for (uint8_t v : seen) assert(v == 1u);
+        }
+
+        // 4. Sparse heap + sparse textures + ResourceStateCommandEncoder (Map, Unmap, Tail, Indirect, Move, Fence).
+        MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+        hd.type = MTLHeapTypeSparse;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.sparsePageSize = MTLSparsePageSize16;
+        hd.size = 1024 * 1024;
+        id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+        assert(heap != nil && heap.type == MTLHeapTypeSparse && heap.usedSize == 0);
+        assert([heap newBufferWithLength:4096 options:MTLResourceStorageModePrivate] == nil);
+
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:256 height:256 mipmapped:YES];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+        id<MTLTexture> texA = nil;
+        id<MTLTexture> texB = nil;
+        @autoreleasepool {
+            texA = [heap newTextureWithDescriptor:td];
+            texB = [heap newTextureWithDescriptor:td];
+            assert(texA != nil && texB != nil);
+            assert(texA.isSparse == YES && texA.sparseTextureTier == MTLTextureSparseTier1);
+            assert(texA.firstMipmapInTail == 3 && texA.tailSizeInBytes >= 16384);
+            assert(heap.usedSize == 0);
+
+            id<MTLCommandQueue> q = [dev newCommandQueue];
+            id<MTLFence> fence = [dev newFence];
+            assert(q != nil && fence != nil);
+
+            // Map 2 tiles on texA.
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLResourceStateCommandEncoder> rse = [cb resourceStateCommandEncoder];
+            assert(rse != nil);
+            [rse waitForFence:fence];
+            [rse updateTextureMapping:texA mode:MTLSparseTextureMappingModeMap
+                               region:MTLRegionMake2D(0, 0, 2, 1) mipLevel:0 slice:0];
+            [rse updateFence:fence];
+            [rse endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+            assert(heap.usedSize == 32768);
+            assert([heap maxAvailableSizeWithAlignment:16384] == heap.size - 32768);
+
+            // Map tail + unmap 1 tile.
+            cb = [q commandBuffer];
+            rse = [cb resourceStateCommandEncoder];
+            [rse updateTextureMapping:texA mode:MTLSparseTextureMappingModeMap
+                               region:MTLRegionMake2D(0, 0, 1, 1) mipLevel:texA.firstMipmapInTail slice:0];
+            [rse updateTextureMapping:texA mode:MTLSparseTextureMappingModeUnmap
+                               region:MTLRegionMake2D(0, 0, 1, 1) mipLevel:0 slice:0];
+            [rse endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+            assert(heap.usedSize == 16384 + texA.tailSizeInBytes);
+
+            // Indirect mapping buffer (Shared) maps 2 tiles on texA.
+            struct { uint32_t num; MTLMapIndirectArguments args[2]; } ind{};
+            ind.num = 2u;
+            ind.args[0] = { 2, 0, 0, 1, 1, 1, 0, 0 };
+            ind.args[1] = { 3, 0, 0, 1, 1, 1, 0, 0 };
+            id<MTLBuffer> indBuf = [dev newBufferWithBytes:&ind length:sizeof(ind) options:MTLResourceStorageModeShared];
+            cb = [q commandBuffer];
+            rse = [cb resourceStateCommandEncoder];
+            [rse updateTextureMapping:texA mode:MTLSparseTextureMappingModeMap
+                       indirectBuffer:indBuf indirectBufferOffset:0];
+            [rse endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+            assert(heap.usedSize == 49152 + texA.tailSizeInBytes);
+
+            // Move 2 tiles from texA to texB (heap usedSize must remain unchanged!).
+            const NSUInteger usedBeforeMove = heap.usedSize;
+            cb = [q commandBuffer];
+            rse = [cb resourceStateCommandEncoder];
+            [rse moveTextureMappingsFromTexture:texA sourceSlice:0 sourceLevel:0
+                                   sourceOrigin:MTLOriginMake(2, 0, 0) sourceSize:MTLSizeMake(2, 1, 1)
+                                      toTexture:texB destinationSlice:0 destinationLevel:0
+                              destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [rse endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+            assert(heap.usedSize == usedBeforeMove);
+
+            texA = nil;
+            texB = nil;
+        }
+        assert(heap.usedSize == 0);
+
+        // 5. Sparse buffer allocation + direct bind/unbind helper.
+        id<MTLBuffer> sbuf = [dev newBufferWithLength:65536
+                                              options:MTLResourceStorageModePrivate
+                              placementSparsePageSize:MTLSparsePageSize16];
+        id<MTLBuffer> backing = [dev newBufferWithLength:32768 options:MTLResourceStorageModePrivate];
+        assert(sbuf != nil && backing != nil);
+        assert(sbuf.sparseBufferTier == MTLBufferSparseTier1);
+        assert(nmv2_sparse_bind_buffer(dev, sbuf, 0, 16384, backing, 0) == YES);
+        assert(nmv2_sparse_bind_buffer(dev, sbuf, 0, 16384, nil, 0) == YES);
+
+        printf("PASS: test_metal3_sparse_textures_buffers_and_resource_state_encoder\n");
+    }
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -7514,6 +7704,7 @@ int main() {
         NMV2_RUN_TEST(test_metal3_io_command_queue_and_compression, dev);
         NMV2_RUN_TEST(test_metal3_function_linking_and_vft, dev);
         NMV2_RUN_TEST(test_metal3_indirect_command_buffers, dev);
+        NMV2_RUN_TEST(test_metal3_sparse_textures_buffers_and_resource_state_encoder, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

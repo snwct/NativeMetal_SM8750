@@ -116,6 +116,25 @@ int32_t nm_v2_device_fence_state(NmV2Device *dev, uint64_t *out_submitted, uint6
 uint32_t nm_v2_device_status_flags(NmV2Device *dev);
 int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
 int32_t nm_v2_device_dpu_ubwc_scanout_mode(NmV2Device *dev);
+uint32_t nm_v2_device_sparse_caps(NmV2Device *dev);
+
+typedef struct NmV2SparseBindOp {
+    uint64_t dst_offset;
+    uint64_t bytes;
+    uint64_t src_token_id;
+    uint32_t src_token_generation;
+    uint16_t src_token_kind;
+    uint16_t src_token_flags;
+    uint64_t src_offset;
+} NmV2SparseBindOp;
+
+int32_t nm_v2_resource_alloc_sparse(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
+                                    uint32_t align_bytes, uint16_t pixel_format,
+                                    uint16_t layout, uint32_t width, uint32_t height,
+                                    uint32_t stride_bytes, NmV2ResourceInfo *out_res);
+int32_t nm_v2_resource_bind_sparse(NmV2Device *dev, uint64_t dst_id, uint32_t dst_gen,
+                                   uint16_t dst_kind, uint16_t dst_flags,
+                                   const NmV2SparseBindOp *ops, uint32_t op_count);
 
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,

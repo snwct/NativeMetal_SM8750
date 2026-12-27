@@ -164,6 +164,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NMV2IndirectCommandBuffer.h"
 #include "NMV2BorderColorTable.h"
 #include "NMV2MsaaResolve.h"
+#include "NMV2ResourceStateCommandEncoder.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #if __has_include("air_to_nir/le_codec.hpp")
@@ -11229,6 +11230,7 @@ static void nm_v2_register_spi_protocols(void);
     std::atomic<uint64_t> _purgeGen;
     BOOL _backingPurged;
     BOOL _isArgumentBuffer;
+    NMV2SparseBufferState *_sparseState;
 }
 @property(copy, nullable) NSString *label;
 @end
@@ -11346,6 +11348,7 @@ static void nm_v2_register_spi_protocols(void);
     uint32_t _ycbcrConvertedSeed;
     MTLPixelFormat _ycbcrRequestedFormat;
     NMV2Lock _ycbcrRefreshLock;
+    NMV2SparseTextureState *_sparseState;
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
@@ -11384,6 +11387,7 @@ static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
     uint64_t _purgedAllocBytes;
     std::atomic<uint64_t> _purgeGen;
     BOOL _backingPurged;
+    NMV2SparseHeapPool *_sparsePool;
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_allocateOffset:(uint64_t *)outOffset
@@ -14465,7 +14469,9 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 - (MTLResourceOptions)unfilteredResourceOptions { return _options; }
 - (NSUInteger)protectionOptions { return 0; }
 - (NSUInteger)resourceIndex { return 0; }
-- (MTLBufferSparseTier)sparseBufferTier { return MTLBufferSparseTierNone; }
+- (MTLBufferSparseTier)sparseBufferTier {
+    return _sparseState ? MTLBufferSparseTier1 : MTLBufferSparseTierNone;
+}
 - (IOSurfaceRef)iosurface { return _iosurface; }
 - (IOSurfaceRef)_aneIOSurface { return _iosurface; }
 - (uint64_t)parentGPUAddress { return _parentGPUAddress ? _parentGPUAddress : _res.gpu_va; }
@@ -15889,7 +15895,10 @@ static BOOL nm_v2_a830_access_texture(NMV2CommandBuffer *cb,
 - (BOOL)isShareable { return (_iosurface != nullptr); }
 - (BOOL)allowGPUOptimizedContents { return YES; }
 - (BOOL)isCompressed { return NO; }
-- (BOOL)isSparse { return NO; }
+- (BOOL)isSparse {
+    if (_sparseState) return YES;
+    return _parentTexture ? [_parentTexture isSparse] : NO;
+}
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
 - (NSInteger)compressionFeedback { return 0; }
 - (NSUInteger)compressionFootprint { return 0; }
@@ -15898,9 +15907,22 @@ static BOOL nm_v2_a830_access_texture(NMV2CommandBuffer *cb,
     return (_desc && (_desc.textureType == MTLTextureTypeCube || _desc.textureType == MTLTextureTypeCubeArray))
         ? 6 : 1;
 }
-- (NSUInteger)firstMipmapInTail { return 0; }
-- (NSUInteger)tailSizeInBytes { return 0; }
-- (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
+- (NSUInteger)firstMipmapInTail {
+    if (_sparseState) return _sparseState.firstMipmapInTail;
+    if (_parentTexture && [_parentTexture isSparse]) {
+        const NSUInteger pf = [_parentTexture firstMipmapInTail];
+        return (pf > _parentRelativeLevel) ? (pf - _parentRelativeLevel) : 0u;
+    }
+    return 0;
+}
+- (NSUInteger)tailSizeInBytes {
+    if (_sparseState) return _sparseState.tailSizeInBytes;
+    if (_parentTexture && [_parentTexture isSparse]) return [_parentTexture tailSizeInBytes];
+    return 0;
+}
+- (MTLTextureSparseTier)sparseTextureTier {
+    return [self isSparse] ? MTLTextureSparseTier1 : MTLTextureSparseTierNone;
+}
 - (NSUInteger)sparseSurfaceDefaultValue { return 0; }
 - (NSUInteger)colorSpaceConversionMatrix { return 0; }
 - (uint32_t)swizzleKey { return 0; }
@@ -18090,6 +18112,10 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
 }
 - (void)dealloc {
     NM_CPUPROF_SCOPE(kNmProfDeallocTex);
+    if (_sparseState) {
+        [_sparseState releaseAllHeapPages];
+        _sparseState = nil;
+    }
     if (_tier2TexSlot != 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) [st _freeTier2TexSlot:_tier2TexSlot];
@@ -18279,12 +18305,18 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
 }
 - (NSUInteger)size { return (NSUInteger)_res.size_bytes; }
 - (NSUInteger)usedSize {
+    if (_sparsePool) return (NSUInteger)[_sparsePool usedBytes];
     NMV2_LOCK(self) {
         return (NSUInteger)_usedBytes;
     }
 }
 - (NSUInteger)currentAllocatedSize { return (NSUInteger)_res.size_bytes; }
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment {
+    if (_sparsePool) {
+        const uint64_t avail = [_sparsePool freeBytes];
+        const uint64_t effAlign = (alignment > 1 && (alignment & (alignment - 1)) == 0) ? (uint64_t)alignment : 1ULL;
+        return (NSUInteger)((avail / effAlign) * effAlign);
+    }
     const uint64_t effAlign = (alignment > 64 && (alignment & (alignment - 1)) == 0) ? (uint64_t)alignment : 64ULL;
     NMV2_LOCK(self) {
         uint64_t best = 0;
@@ -18390,6 +18422,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                                   options:(MTLResourceOptions)options
                            explicitOffset:(NSUInteger)explicitOff
                         hasExplicitOffset:(BOOL)hasExplicit {
+    if (_sparsePool) return nil;
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
     if (!dev || length == 0 || _res.token_id == 0) return nil;
     const uint64_t alignedSize = ((uint64_t)length + 63ULL) & ~63ULL;
@@ -18899,6 +18932,78 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
     NM_CPUPROF_SCOPE(kNmProfHeapTex);
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
     if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
+    if (_sparsePool) {
+        if (hasExplicit) return nil;
+        if (desc.storageMode != MTLStorageModePrivate) return nil;
+        const MTLSparsePageSize sps = nmv2_sparse_effective_page_size(_desc ? _desc.sparsePageSize : MTLSparsePageSize16);
+        uint16_t sFmt = NM_FMT_NONE;
+        uint32_t sSamples = 1u;
+        NmV2LinearMipLayout sMl{};
+        MTLSize sTileSize = MTLSizeMake(0, 0, 0);
+        uint32_t sFirstTail = 0u;
+        uint64_t sTailBytes = 0ULL;
+        uint32_t sLayerBytes = 0u;
+        uint32_t sPitch0 = 0u;
+        uint64_t sTotalBytes = 0ULL;
+        if (!nmv2_sparse_plan_texture_layout(desc, sps, &sFmt, &sSamples, &sMl, &sTileSize,
+                                             &sFirstTail, &sTailBytes, &sLayerBytes, &sPitch0, &sTotalBytes)) {
+            return nil;
+        }
+        NmV2ResourceInfo sInfo{};
+        if (nm_v2_resource_alloc_sparse(dev, NM_RES_TEXTURE_2D, sTotalBytes, 4096u,
+                                        sFmt, NM_LAYOUT_TILED_6_3,
+                                        (uint32_t)desc.width, (uint32_t)desc.height, sPitch0,
+                                        &sInfo) != NM_V2_OK) {
+            return nil;
+        }
+        if (sSamples > 1u) {
+            nm_v2_resource_set_sample_count(dev, sInfo.token_id, sSamples);
+        }
+        const uint32_t caps = nm_v2_device_sparse_caps(dev);
+        const uint32_t hbb = (caps >> 8u) & 0xFFu;
+        const uint32_t swiz = (caps >> 16u) & 0xFFu;
+        const uint32_t sMips = (uint32_t)(desc.mipmapLevelCount ? desc.mipmapLevelCount : 1u);
+        const uint32_t sSlices = (desc.textureType == MTLTextureType3D)
+            ? 1u : (uint32_t)nm_v2_total_slices_for_desc(desc);
+        NMV2SparseTextureState *sState =
+            [[NMV2SparseTextureState alloc] initWithPool:_sparsePool
+                                          sparsePageSize:sps
+                                              descriptor:desc
+                                           nmPixelFormat:sFmt
+                                             sampleCount:sSamples
+                                               mipLayout:&sMl
+                                               mipLevels:sMips
+                                                  slices:sSlices
+                                                tileSize:sTileSize
+                                       firstMipmapInTail:sFirstTail
+                                         tailSizeInBytes:sTailBytes
+                                          highestBankBit:hbb
+                                             ubwcSwizzle:swiz];
+        if (!sState) {
+            nm_v2_resource_destroy(dev, sInfo.token_id, sInfo.token_generation,
+                                   sInfo.token_kind, sInfo.token_flags);
+            return nil;
+        }
+        NMV2Texture *sTex = [[NMV2Texture alloc] init];
+        sTex->_device = _device;
+        sTex->_backendBox = _backendBox;
+        sTex->_res = sInfo;
+        sTex->_desc = [desc copy];
+        sTex->_heap = self;
+        sTex->_heapOffset = 0u;
+        sTex->_heapAllocSize = 0ULL;
+        sTex->_bytesPerRow = sPitch0;
+        sTex->_bytesPerImage = sLayerBytes ? (NSUInteger)sLayerBytes : (NSUInteger)sTotalBytes;
+        sTex->_layerSizeBytes = sLayerBytes;
+        sTex->_mipLayout = sMl;
+        sTex->_hasMipLayout = YES;
+        sTex->_nmPixelFormat = sFmt;
+        sTex->_layout = NM_LAYOUT_TILED_6_3;
+        sTex->_hwSampleCount = sSamples;
+        sTex->_sparseState = sState;
+        nm_v2_init_swizzle_from_channels(desc.swizzle, sTex->_swizzle);
+        return sTex;
+    }
     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
     const uint32_t chipId = nm_v2_device_chip_id(_device, _backendBox);
@@ -19230,7 +19335,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
     NMV2_LOCK(self) {
         snapGen = _purgeGen.load(std::memory_order_acquire);
         if (outGen) *outGen = snapGen;
-        const BOOL emptyHeap = (_usedBytes == 0ULL && _res.token_id != 0 &&
+        const BOOL emptyHeap = (!_sparsePool && _usedBytes == 0ULL && _res.token_id != 0 &&
                                 _freeRanges.size() == 1u &&
                                 _freeRanges[0].first == 0ULL &&
                                 _freeRanges[0].second == _res.size_bytes);
@@ -19262,7 +19367,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
     NmV2ResourceInfo toDestroy{};
     NMV2_LOCK(self) {
         const uint64_t curGen = _purgeGen.load(std::memory_order_acquire);
-        const BOOL emptyHeap = (_usedBytes == 0ULL && _res.token_id != 0 &&
+        const BOOL emptyHeap = (!_sparsePool && _usedBytes == 0ULL && _res.token_id != 0 &&
                                 _freeRanges.size() == 1u &&
                                 _freeRanges[0].first == 0ULL &&
                                 _freeRanges[0].second == _res.size_bytes);
@@ -31298,8 +31403,10 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
     return [self parallelRenderCommandEncoderWithDescriptor:descriptor];
 }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
-    NM_V2_NOTE_UNSUPPORTED("");
-    return nil;
+    return nmv2_new_resource_state_encoder((id<MTLCommandBuffer>)self, nil);
+}
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)descriptor {
+    return nmv2_new_resource_state_encoder((id<MTLCommandBuffer>)self, descriptor);
 }
 struct NMV2PassSlotLayout {
     BOOL valid = NO;
@@ -43776,18 +43883,42 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)isRemovable { return NO; }
 - (BOOL)hasUnifiedMemory { return YES; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
+- (NSUInteger)sparseTileSizeInBytes {
+    NMV2DeviceState *st = nm_v2_state(self);
+    return nmv2_device_supports_sparse(st ? st->_dev : nullptr) ? 16384u : 0u;
+}
+- (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)sparsePageSize {
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!nmv2_device_supports_sparse(st ? st->_dev : nullptr)) return 0u;
+    return nmv2_sparse_page_size_bytes(sparsePageSize);
+}
 - (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
                              pixelFormat:(MTLPixelFormat)pixelFormat
                              sampleCount:(NSUInteger)sampleCount {
-    (void)textureType; (void)pixelFormat; (void)sampleCount;
-    return MTLSizeMake(0, 0, 0);
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!nmv2_device_supports_sparse(st ? st->_dev : nullptr)) return MTLSizeMake(0, 0, 0);
+    return nmv2_sparse_tile_size(textureType, pixelFormat, sampleCount, MTLSparsePageSize16);
 }
 - (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
                              pixelFormat:(MTLPixelFormat)pixelFormat
                              sampleCount:(NSUInteger)sampleCount
                           sparsePageSize:(MTLSparsePageSize)sparsePageSize {
-    (void)textureType; (void)pixelFormat; (void)sampleCount; (void)sparsePageSize;
-    return MTLSizeMake(0, 0, 0);
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!nmv2_device_supports_sparse(st ? st->_dev : nullptr)) return MTLSizeMake(0, 0, 0);
+    return nmv2_sparse_tile_size(textureType, pixelFormat, sampleCount, sparsePageSize);
+}
+- (void)convertSparsePixelRegions:(const MTLRegion *)pixelRegions
+                    toTileRegions:(MTLRegion *)tileRegions
+                     withTileSize:(MTLSize)tileSize
+                    alignmentMode:(MTLSparseTextureRegionAlignmentMode)mode
+                       numRegions:(NSUInteger)numRegions {
+    nmv2_convert_sparse_pixel_regions(pixelRegions, tileRegions, tileSize, mode, numRegions);
+}
+- (void)convertSparseTileRegions:(const MTLRegion *)tileRegions
+                  toPixelRegions:(MTLRegion *)pixelRegions
+                    withTileSize:(MTLSize)tileSize
+                      numRegions:(NSUInteger)numRegions {
+    nmv2_convert_sparse_tile_regions(tileRegions, pixelRegions, tileSize, numRegions);
 }
 - (BOOL)supportPriorityBand { return NO; }
 - (BOOL)supportsBackgroundAppRole { return YES; }
@@ -43978,7 +44109,10 @@ static inline Class nm_v2_device_superclass(void) {
 - (NSUInteger)currentCommandQueueCount { return 1; }
 - (NSInteger)defaultTextureWriteRoundingMode { return 0; }
 - (NSUInteger)bufferRobustnessSupport { return 0; }
-- (NSUInteger)sparseTexturesSupport { return 0; }
+- (NSUInteger)sparseTexturesSupport {
+    NMV2DeviceState *st = nm_v2_state(self);
+    return nmv2_device_supports_sparse(st ? st->_dev : nullptr) ? 1u : 0u;
+}
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 - (BOOL)areRasterOrderGroupsSupported { return YES; }
@@ -44080,8 +44214,14 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsLayeredRendering { return YES; }
 - (BOOL)supportsFragmentOnlyEncoders { return NO; }
 - (BOOL)supportsDepthBoundsTesting { return YES; }
-- (BOOL)supportsSparseTextures { return NO; }
-- (BOOL)supportsSparseHeaps { return NO; }
+- (BOOL)supportsSparseTextures {
+    NMV2DeviceState *st = nm_v2_state(self);
+    return nmv2_device_supports_sparse(st ? st->_dev : nullptr);
+}
+- (BOOL)supportsSparseHeaps {
+    NMV2DeviceState *st = nm_v2_state(self);
+    return nmv2_device_supports_sparse(st ? st->_dev : nullptr);
+}
 - (BOOL)supportsPlacementSparse { return NO; }
 - (BOOL)supportsRasterOrderGroups { return YES; }
 - (BOOL)areProgrammableSamplePositionsSupported { return YES; }
@@ -44612,6 +44752,42 @@ static inline Class nm_v2_device_superclass(void) {
 
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
     return [self _newOwnedBufferWithLength:length initialBytes:nullptr options:options];
+}
+
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length
+                             options:(MTLResourceOptions)options
+             placementSparsePageSize:(MTLSparsePageSize)placementSparsePageSize {
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!st || !st->_dev || length == 0 || !nmv2_device_supports_sparse(st->_dev)) return nil;
+    const MTLStorageMode sm = (MTLStorageMode)((options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
+    if (sm != MTLStorageModePrivate) return nil;
+    const NSUInteger pageBytes = nmv2_sparse_page_size_bytes(placementSparsePageSize);
+    if (pageBytes == 0u) return nil;
+    const uint64_t alignedLen = (((uint64_t)length + (uint64_t)pageBytes - 1ULL) / (uint64_t)pageBytes) * (uint64_t)pageBytes;
+    NmV2ResourceInfo info{};
+    if (nm_v2_resource_alloc_sparse(st->_dev, NM_RES_BUFFER, alignedLen, 4096u, NM_FMT_NONE,
+                                    NM_LAYOUT_LINEAR, (uint32_t)std::min<uint64_t>(alignedLen, UINT32_MAX),
+                                    1u, (uint32_t)std::min<uint64_t>(alignedLen, UINT32_MAX),
+                                    &info) != NM_V2_OK) {
+        return nil;
+    }
+    NMV2SparseBufferState *sState =
+        [[NMV2SparseBufferState alloc] initWithSparsePageSize:placementSparsePageSize
+                                                  lengthBytes:alignedLen];
+    if (!sState) {
+        nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                               info.token_kind, info.token_flags);
+        return nil;
+    }
+    NMV2Buffer *buf = [[NMV2Buffer alloc] init];
+    buf->_device = (id<MTLDevice>)self;
+    buf->_backendBox = st->_backendBox;
+    buf->_res = info;
+    buf->_length = (NSUInteger)alignedLen;
+    buf->_options = options;
+    buf->_sparseState = sState;
+    [st _registerBufferVa:info.gpu_va length:alignedLen res:info owner:buf];
+    return buf;
 }
 
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)pointer
@@ -47537,13 +47713,22 @@ static NMV2Texture *nm_v2_finalize_ycbcr_iosurface_texture(id<MTLDevice> device,
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev || !descriptor || descriptor.size == 0) return nil;
+    const BOOL isSparseHeap = (descriptor.type == MTLHeapTypeSparse);
+    uint64_t sparsePageBytes = 0ULL;
+    if (isSparseHeap) {
+        if (!nmv2_device_supports_sparse(st->_dev) || descriptor.storageMode != MTLStorageModePrivate) {
+            return nil;
+        }
+        sparsePageBytes = (uint64_t)nmv2_sparse_page_size_bytes_or_default(descriptor.sparsePageSize);
+    }
     static const bool sLogAllocs = []() {
         const char *e = getenv("NATIVE_METAL_LOG_ALLOCS");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    const uint64_t alignedSize = ((uint64_t)descriptor.size + 4095ULL) & ~4095ULL;
+    const uint64_t pageAlign = isSparseHeap ? sparsePageBytes : 4096ULL;
+    const uint64_t alignedSize = ((uint64_t)descriptor.size + pageAlign - 1ULL) & ~(pageAlign - 1ULL);
     if (sLogAllocs) {
-        nm_v2_diag_logf("PRE-HEAP size=%llu MiB", (unsigned long long)(alignedSize >> 20));
+        nm_v2_diag_logf("PRE-HEAP size=%llu MiB sparse=%d", (unsigned long long)(alignedSize >> 20), (int)isSparseHeap);
     }
     NmV2ResourceInfo info{};
     const BOOL sPrivNonCohHeap = nm_v2_private_bo_noncoherent_enabled();
@@ -47574,7 +47759,16 @@ static NMV2Texture *nm_v2_finalize_ycbcr_iosurface_texture(id<MTLDevice> device,
     heap->_backendBox = st->_backendBox;
     heap->_res = info;
     heap->_desc = [descriptor copy];
-    heap->_freeRanges.push_back({0ULL, info.size_bytes});
+    if (isSparseHeap) {
+        heap->_sparsePool = [[NMV2SparseHeapPool alloc] initWithResourceInfo:info pageSizeBytes:sparsePageBytes];
+        if (!heap->_sparsePool) {
+            nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                                   info.token_kind, info.token_flags);
+            return nil;
+        }
+    } else {
+        heap->_freeRanges.push_back({0ULL, info.size_bytes});
+    }
     heap->_usedBytes = 0ULL;
     return heap;
 }
@@ -52754,6 +52948,117 @@ BOOL nm_v2_cb_emit_full_barrier(id<MTLCommandBuffer> cbObj) {
     return nm_v2_batch_barrier(cb->_batch, 4u, 1u) == NM_V2_OK;
 }
 
+BOOL nm_v2_cb_append_sparse_action(
+    id<MTLCommandBuffer> cbObj,
+    BOOL (^action)(NmV2Device *ffiDev, NSError **outErr)) {
+    if (![cbObj isKindOfClass:[NMV2CommandBuffer class]] || !action) return NO;
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cbObj;
+    return [cb _appendDeferredCpuBlit:^BOOL(NMV2DeviceState *st, uint64_t selfLeaseId, NSError **outErr) {
+        (void)selfLeaseId;
+        return action(st ? st->_dev : nullptr, outErr);
+    }];
+}
+
+BOOL nm_v2_cb_emit_sparse_cache_invalidate(id<MTLCommandBuffer> cbObj) {
+    if (![cbObj isKindOfClass:[NMV2CommandBuffer class]]) return NO;
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cbObj;
+    if (!cb->_batch) return NO;
+    if (nm_v2_batch_barrier(cb->_batch, 1u, 1u) != NM_V2_OK) return NO;
+    cb->_hasGpuCommands = YES;
+    return YES;
+}
+
+BOOL nm_v2_cb_copy_buffer_to_staging(id<MTLCommandBuffer> cbObj,
+                                     id<MTLBuffer> srcBufObj,
+                                     uint64_t srcOff,
+                                     uint64_t bytes,
+                                     id<MTLBuffer> *outStaging) {
+    if (outStaging) *outStaging = nil;
+    if (![cbObj isKindOfClass:[NMV2CommandBuffer class]] ||
+        ![srcBufObj isKindOfClass:[NMV2Buffer class]] || bytes == 0ULL) {
+        return NO;
+    }
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cbObj;
+    NMV2Buffer *src = (NMV2Buffer *)srcBufObj;
+    if (!cb->_batch || !cb->_device || srcOff > src->_length || bytes > src->_length - srcOff) {
+        return NO;
+    }
+    id<MTLBuffer> stagingObj = [cb->_device newBufferWithLength:(NSUInteger)bytes
+                                                        options:MTLResourceStorageModeShared];
+    if (![stagingObj isKindOfClass:[NMV2Buffer class]]) return NO;
+    NMV2Buffer *dst = (NMV2Buffer *)stagingObj;
+    nm_v2_cb_retain_fast(cb, src);
+    nm_v2_cb_retain_fast(cb, dst);
+    const int32_t rc = nm_v2_batch_blit_copy_buffer(
+        cb->_batch,
+        src->_res.token_id, src->_res.token_generation, src->_res.token_kind, src->_res.token_flags, srcOff,
+        dst->_res.token_id, dst->_res.token_generation, dst->_res.token_kind, dst->_res.token_flags, 0ULL,
+        bytes);
+    if (rc != NM_V2_OK) return NO;
+    cb->_hasGpuCommands = YES;
+    if (outStaging) *outStaging = stagingObj;
+    return YES;
+}
+
+BOOL nm_v2_cb_sparse_fence_sync(id<MTLCommandBuffer> cbObj, id<MTLFence> fence, BOOL isUpdate) {
+    if (![cbObj isKindOfClass:[NMV2CommandBuffer class]] ||
+        ![fence isKindOfClass:[NMV2Fence class]]) {
+        return NO;
+    }
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cbObj;
+    NMV2Fence *f = (NMV2Fence *)fence;
+    if (!cb->_batch) return NO;
+    nm_v2_note_sync_diag(g_nm_diag_fence_syncs);
+    [cb->_retainedObjects addObject:fence];
+    if (isUpdate) {
+        f->_lastSignalStages.store(NM_V2_STAGE_BLIT, std::memory_order_release);
+        nm_v2_batch_fence_sync_scoped(cb->_batch, 1u, NM_V2_STAGE_BLIT, 0u, 0u);
+    } else {
+        const uint32_t src = f->_lastSignalStages.load(std::memory_order_acquire);
+        nm_v2_batch_fence_sync_scoped(cb->_batch, 0u, src, NM_V2_STAGE_BLIT, 0u);
+    }
+    cb->_hasGpuCommands = YES;
+    return YES;
+}
+
+BOOL nm_v2_texture_get_res_info(id<MTLTexture> texObj, NmV2ResourceInfo *outRes) {
+    if (![texObj isKindOfClass:[NMV2Texture class]] || !outRes) return NO;
+    NMV2Texture *t = (NMV2Texture *)texObj;
+    while (t->_parentTexture) t = t->_parentTexture;
+    *outRes = t->_res;
+    return t->_res.token_id != 0ULL;
+}
+
+NMV2SparseTextureState *nm_v2_texture_get_sparse_state(id<MTLTexture> texObj) {
+    if (![texObj isKindOfClass:[NMV2Texture class]]) return nil;
+    NMV2Texture *t = (NMV2Texture *)texObj;
+    while (t && !t->_sparseState && t->_parentTexture) t = t->_parentTexture;
+    return t ? t->_sparseState : nil;
+}
+
+BOOL nm_v2_buffer_get_res_info(id<MTLBuffer> bufObj,
+                               NmV2ResourceInfo *outRes,
+                               void **outCpuPtr,
+                               uint64_t *outLength) {
+    if (![bufObj isKindOfClass:[NMV2Buffer class]]) return NO;
+    NMV2Buffer *b = (NMV2Buffer *)bufObj;
+    if (outRes) *outRes = b->_res;
+    if (outCpuPtr) *outCpuPtr = b->_res.cpu_ptr;
+    if (outLength) *outLength = (uint64_t)b->_length;
+    return b->_res.token_id != 0ULL;
+}
+
+uint16_t nm_v2_map_pixel_format_for_sparse(MTLPixelFormat pf) {
+    return nm_v2_map_mtl_pixel_format((uint64_t)pf);
+}
+
+BOOL nm_v2_compute_sparse_3d_tiled63_layout(MTLTextureDescriptor *desc,
+                                            uint16_t nmFmt,
+                                            NSUInteger mips,
+                                            NmV2LinearMipLayout *outLayout) {
+    return nm_v2_compute_3d_tiled63_mip_layout(desc, nmFmt, mips, outLayout);
+}
+
 static void nm_v2_fill_base_limits(id device) {
     Class base = objc_getClass("_MTLDevice");
     SEL limitsSel = sel_registerName("limits");
@@ -52872,6 +53177,7 @@ static void nm_v2_register_spi_protocols(void) {
             {"NMV2RenderCommandEncoder", "MTLRenderCommandEncoderSPI"},
             {"NMV2ComputeCommandEncoder", "MTLComputeCommandEncoderSPI"},
             {"NMV2BlitCommandEncoder", "MTLBlitCommandEncoderSPI"},
+            {"NMV2ResourceStateCommandEncoder", "MTLResourceStateCommandEncoderSPI"},
             {"NMV2RenderPipelineState", "MTLRenderPipelineStateSPI"},
             {"NMV2ComputePipelineState", "MTLComputePipelineStateSPI"},
             {"NMV2SamplerState", "MTLSamplerStateSPI"},

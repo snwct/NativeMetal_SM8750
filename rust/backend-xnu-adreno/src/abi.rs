@@ -679,10 +679,14 @@ pub mod v3 {
     pub const GPU_PAGE_BYTES: usize = 16384;
     pub const GPU_PAGE_SLOTS: usize = (GPU_PAGE_BYTES - 64) / 8;
     pub const GPU_INFO_CACHED: u32 = 1;
+    pub const GPU_INFO_SPARSE: u32 = 2;
+    pub const GPU_INFO_SPARSE_PRR: u32 = 4;
     /// Maximum 16-byte entries (`ibs + surfaces + waits + signals`) fitting after `GpuSubmit` (16 B) in 4096 B.
     pub const GPU_SUBMIT_MAX_ENTRIES: usize = (GPU_MAX_INPUT - size_of::<GpuSubmit>()) / 16;
     /// Maximum `GpuPoint` entries fitting after `GpuWait` (16 B) in 4096 B.
     pub const GPU_WAIT_MAX_POINTS: usize = (GPU_MAX_INPUT - size_of::<GpuWait>()) / size_of::<GpuPoint>();
+    /// Maximum `GpuSparseBindOp` entries fitting after `GpuBoSparseBind` (16 B) in 4096 B.
+    pub const GPU_SPARSE_MAX_OPS: usize = (GPU_MAX_INPUT - size_of::<GpuBoSparseBind>()) / size_of::<GpuSparseBindOp>();
     /// Maximum dwords per IB (`CP_INDIRECT_BUFFER` 20-bit IB_SIZE field).
     pub const GPU_MAX_IB_DWORDS: u32 = 0x000F_FFFF;
 
@@ -697,7 +701,8 @@ pub mod v3 {
         pub const SUBMIT: u32 = 7;
         pub const WAIT: u32 = 8;
         pub const CLOSE: u32 = 9;
-        pub const COUNT: u32 = 10;
+        pub const BO_SPARSE_BIND: u32 = 10;
+        pub const COUNT: u32 = 11;
     }
 
     pub mod bo_source {
@@ -711,6 +716,7 @@ pub mod v3 {
         pub const NO_CPU: u32 = 2;
         pub const GPU_READ_ONLY: u32 = 4;
         pub const UNBACKED: u32 = 8;
+        pub const SPARSE: u32 = 16;
     }
 
     pub mod bo_state {
@@ -888,6 +894,23 @@ pub mod v3 {
         pub flags: u32,
     }
 
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuBoSparseBind {
+        pub bo: u64,
+        pub count: u32,
+        pub flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct GpuSparseBindOp {
+        pub dst_offset: u64,
+        pub bytes: u64,
+        pub src_bo: u64,
+        pub src_offset: u64,
+    }
+
     // Compile-time layout proofs matching `drivers/soc/gpu/Sm8750Gpu/gpu_abi.h` static_asserts.
     const _: () = {
         assert!(size_of::<GpuHandle>() == 8);
@@ -916,8 +939,11 @@ pub mod v3 {
         assert!(size_of::<GpuSurfaceUse>() == 16);
         assert!(size_of::<GpuSubmitted>() == 8);
         assert!(size_of::<GpuWait>() == 16);
+        assert!(size_of::<GpuBoSparseBind>() == 16);
+        assert!(size_of::<GpuSparseBindOp>() == 32);
         assert!(GPU_SUBMIT_MAX_ENTRIES == 255);
         assert!(GPU_WAIT_MAX_POINTS == 255);
+        assert!(GPU_SPARSE_MAX_OPS == 127);
     };
 
     unsafe impl AbiWirePod for GpuHandle {}
@@ -935,4 +961,6 @@ pub mod v3 {
     unsafe impl AbiWirePod for GpuSurfaceUse {}
     unsafe impl AbiWirePod for GpuSubmitted {}
     unsafe impl AbiWirePod for GpuWait {}
+    unsafe impl AbiWirePod for GpuBoSparseBind {}
+    unsafe impl AbiWirePod for GpuSparseBindOp {}
 }

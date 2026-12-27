@@ -672,6 +672,8 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     scoped_submit_supported: bool,
     direct_abi: bool,
     gpu_abi_v3: bool,
+    v3_sparse_supported: bool,
+    v3_sparse_prr_active: bool,
     status_page: Option<SharedStatusPagePtr>,
     fence_page: Option<FencePagePtr>,
     gpu_page: Option<GpuPagePtr>,
@@ -935,6 +937,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             scoped_submit_supported,
             direct_abi,
             gpu_abi_v3: false,
+            v3_sparse_supported: false,
+            v3_sparse_prr_active: false,
             status_page,
             fence_page,
             gpu_page: None,
@@ -1080,6 +1084,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             scoped_submit_supported: false,
             direct_abi: false,
             gpu_abi_v3: true,
+            v3_sparse_supported: (info.flags & v3::GPU_INFO_SPARSE) != 0,
+            v3_sparse_prr_active: (info.flags & v3::GPU_INFO_SPARSE_PRR) != 0,
             status_page: None,
             fence_page: None,
             gpu_page,
@@ -1183,6 +1189,171 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     pub fn gpu_private_supported(&self) -> bool {
         (self.direct_abi || self.gpu_abi_v3)
             && (self.params.flags & params_flags::GPU_PRIVATE) != 0
+    }
+
+    pub fn sparse_supported(&self) -> bool {
+        self.gpu_abi_v3 && self.v3_sparse_supported
+    }
+
+    pub fn sparse_prr_active(&self) -> bool {
+        self.gpu_abi_v3 && self.v3_sparse_prr_active
+    }
+
+    pub fn hw_bank_swizzle_info(&self) -> (u32, u32) {
+        (self.dev_info.highest_bank_bit, self.dev_info.ubwc_swizzle)
+    }
+
+    /// Allocate a sparse VA BO (`GpuBoSparse | GpuBoNoCpu`) initially mapped to the kernel PRR/zero page.
+    pub fn allocate_sparse(
+        &mut self,
+        req: &ResourceAllocRequest,
+    ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
+        if !self.sparse_supported() {
+            return Err(XnuAdrenoError::UnsupportedMethod(v3::method::BO_SPARSE_BIND));
+        }
+        if req.external_handle.is_some()
+            || req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
+        {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "sparse BO cannot be imported or UBWC",
+            ));
+        }
+        let page_sz = u64::from(ADRENO740_PAGE_BYTES);
+        let align = u64::from(req.align_bytes.max(ADRENO740_PAGE_BYTES));
+        if !align.is_power_of_two() || req.size_bytes == 0 {
+            return Err(XnuAdrenoError::InvalidArgument("invalid sparse BO size/align"));
+        }
+        let aligned_sz = ((req.size_bytes + page_sz - 1) / page_sz) * page_sz;
+        let gpu_read_only = (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
+        let mut bo_flags = v3::bo_flags::NO_CPU | v3::bo_flags::SPARSE;
+        if gpu_read_only {
+            bo_flags |= v3::bo_flags::GPU_READ_ONLY;
+        }
+        let create_req = v3::GpuBoCreate {
+            object: 0,
+            bytes: aligned_sz,
+            source: v3::bo_source::NEW,
+            flags: bo_flags,
+        };
+        let mut created = v3::GpuBoCreated::default();
+        self.transport.call_v3(
+            v3::method::BO_CREATE,
+            as_bytes(&create_req),
+            as_bytes_mut(&mut created),
+        )?;
+        if created.handle == 0 || created.iova == 0 || created.bytes < aligned_sz {
+            if created.handle != 0 {
+                let h = v3::GpuHandle { handle: created.handle };
+                let _ = self.transport.call_v3(v3::method::CLOSE, as_bytes(&h), &mut []);
+            }
+            return Err(XnuAdrenoError::AbiMismatch("invalid v3 sparse BoCreated"));
+        }
+        let is_compressed = metal_plan::is_compressed_format(req.pixel_format);
+        let vis_flags = if is_compressed {
+            visibility_flags::NO_CPU_MAP
+        } else {
+            visibility_flags::NO_CPU_MAP | visibility_flags::GMEM_APPROVED_BY_BACKEND
+        };
+        let id = self.next_token_id;
+        self.next_token_id += 1;
+        let token = NmResourceToken {
+            id,
+            generation: self.address_space_generation as u32,
+            kind: req.kind,
+            flags: 0,
+        };
+        let descriptor = NmResourceDescriptor {
+            token,
+            gpu_addr: NmGpuAddress {
+                va: created.iova,
+                address_space_generation: self.address_space_generation,
+                size_bytes: aligned_sz,
+                align_bytes: align as u32,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 0,
+                gpu_access_mask: req.visibility.gpu_access_mask,
+                capability_flags: req.visibility.capability_flags | vis_flags,
+            },
+            layout: req.layout,
+            pixel_format: req.pixel_format,
+            width: req.width,
+            height: req.height,
+            stride_bytes: req.stride_bytes,
+        };
+        self.bos.insert(
+            id,
+            XnuBo {
+                token,
+                handle: created.handle,
+                iova: created.iova,
+                size_bytes: aligned_sz,
+                as_generation: self.address_space_generation,
+                cpu_ptr: None,
+                cpu_token: None,
+                is_imported: false,
+                is_surface: false,
+                descriptor,
+            },
+        );
+        Ok(descriptor)
+    }
+
+    /// Bind or unbind 4 KiB-aligned page ranges of a sparse VA BO via `GpuMethodBoSparseBind`.
+    pub fn bind_sparse(
+        &mut self,
+        dst_token: NmResourceToken,
+        ops: &[(u64, u64, Option<NmResourceToken>, u64)],
+    ) -> Result<(), XnuAdrenoError> {
+        if !self.sparse_supported() {
+            return Err(XnuAdrenoError::UnsupportedMethod(v3::method::BO_SPARSE_BIND));
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let dst_handle = self
+            .bos
+            .get(&dst_token.id)
+            .filter(|b| b.token == dst_token && !b.is_imported)
+            .map(|b| b.handle)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        let mut wire_ops = Vec::with_capacity(ops.len());
+        for &(dst_offset, bytes, src_tok, src_offset) in ops {
+            let src_bo = if let Some(st) = src_tok {
+                self.bos
+                    .get(&st.id)
+                    .filter(|b| b.token == st && !b.is_imported)
+                    .map(|b| b.handle)
+                    .ok_or(XnuAdrenoError::InvalidBoHandle)?
+            } else {
+                0u64
+            };
+            wire_ops.push(v3::GpuSparseBindOp {
+                dst_offset,
+                bytes,
+                src_bo,
+                src_offset: if src_bo != 0 { src_offset } else { 0 },
+            });
+        }
+        let mut buf = [0u8; v3::GPU_MAX_INPUT];
+        for chunk in wire_ops.chunks(v3::GPU_SPARSE_MAX_OPS) {
+            let hdr = v3::GpuBoSparseBind {
+                bo: dst_handle,
+                count: chunk.len() as u32,
+                flags: 0,
+            };
+            buf[..16].copy_from_slice(as_bytes(&hdr));
+            for (i, op) in chunk.iter().enumerate() {
+                let off = 16 + i * 32;
+                buf[off..off + 32].copy_from_slice(as_bytes(op));
+            }
+            let total = 16 + chunk.len() * 32;
+            self.transport
+                .call_v3(v3::method::BO_SPARSE_BIND, &buf[..total], &mut [])?;
+        }
+        Ok(())
     }
 
     /// `gpu_abi.h` v3 `GpuMethodBoState` (`Keep` / `Volatile` / `Empty`, `MTLPurgeableState`).
@@ -10298,6 +10469,74 @@ mod tests {
             encode_v3_ibs(&bad_zero, &mut out),
             Err(XnuAdrenoError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn v3_sparse_allocate_bind_unbind_and_validation() {
+        let tr = MockXnuTransport::new_sm8750_gpu_abi_v3();
+        let mut b = XnuAdrenoBackend::new(tr, 1).unwrap();
+        assert!(b.sparse_supported());
+        assert!(b.sparse_prr_active());
+        assert_eq!(b.hw_bank_swizzle_info(), (16, 6));
+
+        // Backing heap BO (128 KiB) + sparse VA BO (256 KiB).
+        let backing = b
+            .allocate_or_import(&ResourceAllocRequest {
+                kind: ResourceKind::Heap as u16,
+                size_bytes: 128 * 1024,
+                align_bytes: 4096,
+                pixel_format: PixelFormat::None as u16,
+                layout: ImageLayout::Linear as u16,
+                width: 128 * 1024,
+                height: 1,
+                stride_bytes: 128 * 1024,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: 0,
+                    gpu_access_mask: map_perm::READ | map_perm::WRITE,
+                    capability_flags: 0,
+                },
+                external_handle: None,
+            })
+            .unwrap();
+        let sparse = b
+            .allocate_sparse(&ResourceAllocRequest {
+                kind: ResourceKind::Texture2D as u16,
+                size_bytes: 256 * 1024,
+                align_bytes: 4096,
+                pixel_format: PixelFormat::Rgba8Unorm as u16,
+                layout: ImageLayout::Tiled6_3 as u16,
+                width: 256,
+                height: 256,
+                stride_bytes: 1024,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: 0,
+                    gpu_access_mask: map_perm::READ | map_perm::WRITE,
+                    capability_flags: 0,
+                },
+                external_handle: None,
+            })
+            .unwrap();
+        assert_ne!(sparse.gpu_addr.va, 0);
+        assert_eq!(sparse.gpu_addr.size_bytes, 256 * 1024);
+
+        // Bind two non-contiguous 16 KiB slices and then unmap the first back to PRR.
+        let ops = [
+            (0u64, 16 * 1024u64, Some(backing.token), 0u64),
+            (64 * 1024u64, 16 * 1024u64, Some(backing.token), 32 * 1024u64),
+        ];
+        b.bind_sparse(sparse.token, &ops).unwrap();
+        let unmap = [(0u64, 16 * 1024u64, None, 0u64)];
+        b.bind_sparse(sparse.token, &unmap).unwrap();
+
+        // Reject unaligned offset and non-sparse destination BO.
+        let bad_align = [(2048u64, 4096u64, None, 0u64)];
+        assert!(b.bind_sparse(sparse.token, &bad_align).is_err());
+        assert!(b.bind_sparse(backing.token, &unmap).is_err());
+
+        b.free_bo(sparse.token).unwrap();
+        b.free_bo(backing.token).unwrap();
     }
 }
 

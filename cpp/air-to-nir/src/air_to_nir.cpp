@@ -6882,6 +6882,44 @@ private:
             returns_sparse_struct = true;
             color_tid = cur_mod_->types[inst.type_id].fields[0];
         }
+        auto is_sparse_residency_used = [&](uint32_t root_vid) -> bool {
+            if (!returns_sparse_struct || !cur_fn_ || cur_mod_->types[inst.type_id].fields.size() < 2u) {
+                return false;
+            }
+            std::vector<uint32_t> worklist;
+            std::unordered_set<uint32_t> visited;
+            worklist.push_back(root_vid);
+            visited.insert(root_vid);
+            while (!worklist.empty()) {
+                const uint32_t vid = worklist.back();
+                worklist.pop_back();
+                for (const auto &bb : cur_fn_->blocks) {
+                    for (const auto &u : bb.insts) {
+                        bool uses = false;
+                        for (uint32_t op_vid : u.operands) {
+                            if (op_vid == vid) { uses = true; break; }
+                        }
+                        if (!uses && u.kind == InstKind::Phi) {
+                            for (const auto &p : u.phi) {
+                                if (p.val_id == vid) { uses = true; break; }
+                            }
+                        }
+                        if (!uses) continue;
+                        if (u.kind == InstKind::ExtractValue && !u.operands.empty() && u.operands[0] == vid) {
+                            if (!u.indices.empty() && u.indices[0] == 1u) return true;
+                            continue;
+                        }
+                        if (u.kind == InstKind::Phi || u.kind == InstKind::Select) {
+                            if (visited.insert(u.value_id).second) worklist.push_back(u.value_id);
+                            continue;
+                        }
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        const bool want_sparse_rck = is_sparse_residency_used(inst.value_id);
         uint32_t dnc = 4, dbs = 32;
         bool dfp = true;
         get_vec_info(color_tid, dnc, dbs, dfp);
@@ -7307,20 +7345,41 @@ private:
             tex->sampler_dim = lower_ms_to_1x ? GLSL_SAMPLER_DIM_2D : dim;
             tex->is_array = is_array;
             tex->is_shadow = false;
+            const bool emit_rck = want_sparse_rck && (dim != GLSL_SAMPLER_DIM_BUF);
+            tex->is_sparse = emit_rck;
             tex->coord_components = static_cast<uint8_t>(ccomps);
-            tex->dest_type = dest_alu;
+            const uint32_t tex_bs = (emit_rck && dbs < 32u) ? 32u : dbs;
+            tex->dest_type = dfp ? static_cast<nir_alu_type>(nir_type_float | tex_bs)
+                                 : (contains(name, ".s.") ? static_cast<nir_alu_type>(nir_type_int | tex_bs)
+                                                          : static_cast<nir_alu_type>(nir_type_uint | tex_bs));
             if (!opts_.bindless) tex->texture_index = rtex_ptr.metal_index;
             for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
             const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
-            nir_def_init(&tex->instr, &tex->def, tex_comps, dbs);
+            nir_def_init(&tex->instr, &tex->def, tex_comps, tex_bs);
             nir_builder_instr_insert(&b_, &tex->instr);
 
-            nir_def *color_res = (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
+            nir_def *color_src = &tex->def;
+            nir_def *rck_i8 = nullptr;
+            if (emit_rck) {
+                const uint32_t c_cnt = tex_comps - 1u;
+                color_src = nir_channels(&b_, &tex->def, (1u << c_cnt) - 1u);
+                if (tex_bs != dbs) {
+                    color_src = dfp ? nir_f2fN(&b_, color_src, dbs)
+                                    : (contains(name, ".s.") ? nir_i2iN(&b_, color_src, dbs)
+                                                             : nir_u2uN(&b_, color_src, dbs));
+                }
+                nir_def *res_code = nir_channel(&b_, &tex->def, tex_comps - 1u);
+                // Apple AIR { <4 x T>, i8 } field 1 is non-resident status (0 = resident, 1 = non-resident):
+                // Metal stdlib sparse_color::resident() computes ((field1 & 1) ^ 1).
+                rck_i8 = nir_b2i8(&b_, nir_inot(&b_, nir_is_sparse_texels_resident(&b_, 1, res_code)));
+            }
+            nir_def *color_res = (color_src->num_components == dnc) ? color_src : resize_vec(color_src, dnc);
             out.type_id = inst.type_id;
             if (returns_sparse_struct) {
                 out.is_agg = true;
                 AirVal cval; cval.type_id = color_tid; cval.ssa = color_res;
-                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_imm_intN_t(&b_, 1, 8);
+                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1];
+                rval.ssa = rck_i8 ? rck_i8 : nir_imm_intN_t(&b_, 0, 8);
                 out.agg = {cval, rval};
             } else {
                 out.ssa = color_res;
@@ -7481,7 +7540,7 @@ private:
             }
 
             auto emit_sample_tex = [&](nir_texop emit_op, nir_def *emit_lod, nir_def *emit_bias,
-                                       nir_def *emit_min_lod) -> nir_def * {
+                                       nir_def *emit_min_lod, nir_def **out_rck_i8) -> nir_def * {
                 if ((emit_op == nir_texop_tex || emit_op == nir_texop_txb) &&
                     entry_.stage != AirStage::Fragment) {
                     emit_op = nir_texop_txl;
@@ -7510,38 +7569,62 @@ private:
                 tex->sampler_dim = dim;
                 tex->is_array = is_array;
                 tex->is_shadow = (cmp_val != nullptr);
+                tex->is_sparse = want_sparse_rck;
                 tex->component = gather_comp;
                 tex->coord_components = static_cast<uint8_t>(ccomps);
-                tex->dest_type = dest_alu;
+                const uint32_t tex_bs = (want_sparse_rck && dbs < 32u) ? 32u : dbs;
+                tex->dest_type = dfp ? static_cast<nir_alu_type>(nir_type_float | tex_bs)
+                                     : (contains(name, ".s.") ? static_cast<nir_alu_type>(nir_type_int | tex_bs)
+                                                              : static_cast<nir_alu_type>(nir_type_uint | tex_bs));
                 if (!opts_.bindless) {
                     tex->texture_index = stex_ptr.metal_index;
                     tex->sampler_index = smp_ptr.metal_index;
                 }
                 for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
                 const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
-                nir_def_init(&tex->instr, &tex->def, tex_comps, dbs);
+                nir_def_init(&tex->instr, &tex->def, tex_comps, tex_bs);
                 nir_builder_instr_insert(&b_, &tex->instr);
-                return (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
+                nir_def *color_src = &tex->def;
+                if (want_sparse_rck) {
+                    const uint32_t c_cnt = tex_comps - 1u;
+                    color_src = nir_channels(&b_, &tex->def, (1u << c_cnt) - 1u);
+                    if (tex_bs != dbs) {
+                        color_src = dfp ? nir_f2fN(&b_, color_src, dbs)
+                                        : (contains(name, ".s.") ? nir_i2iN(&b_, color_src, dbs)
+                                                                 : nir_u2uN(&b_, color_src, dbs));
+                    }
+                    nir_def *res_code = nir_channel(&b_, &tex->def, tex_comps - 1u);
+                    // Apple AIR { <4 x T>, i8 } field 1 is non-resident status (0 = resident, 1 = non-resident).
+                    if (out_rck_i8) *out_rck_i8 = nir_b2i8(&b_, nir_inot(&b_, nir_is_sparse_texels_resident(&b_, 1, res_code)));
+                }
+                return (color_src->num_components == dnc) ? color_src : resize_vec(color_src, dnc);
             };
 
             nir_def *color_res = nullptr;
+            nir_def *rck_res = nullptr;
             if (dyn_is_lod) {
                 nir_if *nif = nir_push_if(&b_, dyn_is_lod);
-                nir_def *then_res = emit_sample_tex(nir_texop_txl, dyn_lod_or_bias, nullptr, nullptr);
+                nir_def *then_rck = nullptr;
+                nir_def *then_res = emit_sample_tex(nir_texop_txl, dyn_lod_or_bias, nullptr, nullptr, &then_rck);
                 nir_push_else(&b_, nif);
+                nir_def *else_rck = nullptr;
                 nir_def *else_res = (!is_const_zero_vec(dyn_lod_or_bias))
-                                        ? emit_sample_tex(nir_texop_txb, nullptr, dyn_lod_or_bias, min_lod_val)
-                                        : emit_sample_tex(nir_texop_tex, nullptr, nullptr, min_lod_val);
+                                        ? emit_sample_tex(nir_texop_txb, nullptr, dyn_lod_or_bias, min_lod_val, &else_rck)
+                                        : emit_sample_tex(nir_texop_tex, nullptr, nullptr, min_lod_val, &else_rck);
                 nir_pop_if(&b_, nif);
                 color_res = nir_if_phi(&b_, then_res, else_res);
+                if (want_sparse_rck && then_rck && else_rck) {
+                    rck_res = nir_if_phi(&b_, then_rck, else_rck);
+                }
             } else {
-                color_res = emit_sample_tex(op, lod_val, bias_val, min_lod_val);
+                color_res = emit_sample_tex(op, lod_val, bias_val, min_lod_val, &rck_res);
             }
             out.type_id = inst.type_id;
             if (returns_sparse_struct) {
                 out.is_agg = true;
                 AirVal cval; cval.type_id = color_tid; cval.ssa = color_res;
-                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_imm_intN_t(&b_, 1, 8);
+                AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1];
+                rval.ssa = rck_res ? rck_res : nir_imm_intN_t(&b_, 0, 8);
                 out.agg = {cval, rval};
             } else {
                 out.ssa = color_res;

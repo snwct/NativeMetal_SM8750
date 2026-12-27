@@ -1232,6 +1232,10 @@ pub struct MockXnuTransport {
     v3_surface_bos: BTreeMap<u64, u32>,
     /// iosurface_id -> (alloc_size, sub_page_offset)
     v3_registered_surfaces: BTreeMap<u32, (u64, u64)>,
+    /// Sparse BO handles created with `v3::bo_flags::SPARSE`
+    v3_sparse_bos: BTreeMap<u64, u64>,
+    /// Recorded `BO_SPARSE_BIND` calls: (dst_bo, ops)
+    pub v3_sparse_binds: Vec<(u64, Vec<crate::abi::v3::GpuSparseBindOp>)>,
 }
 
 impl Default for MockXnuTransport {
@@ -1331,6 +1335,8 @@ impl Default for MockXnuTransport {
             v3_bo_states: BTreeMap::new(),
             v3_surface_bos: BTreeMap::new(),
             v3_registered_surfaces: BTreeMap::new(),
+            v3_sparse_bos: BTreeMap::new(),
+            v3_sparse_binds: Vec::new(),
         }
     }
 }
@@ -2143,7 +2149,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 let prof = gpu_profile_for_chip_or_default(chip_id);
                 let info = v3::GpuInfo {
                     chip_id,
-                    flags: v3::GPU_INFO_CACHED,
+                    flags: v3::GPU_INFO_CACHED | v3::GPU_INFO_SPARSE | v3::GPU_INFO_SPARSE_PRR,
                     page: (&*self.v3_page_box as *const v3::GpuPage) as u64,
                     gmem_base: prof.gmem_base,
                     uche_trap_base: prof.uche_trap_base,
@@ -2181,15 +2187,27 @@ impl XnuAdrenoTransport for MockXnuTransport {
                         let allowed = v3::bo_flags::CACHED
                             | v3::bo_flags::NO_CPU
                             | v3::bo_flags::GPU_READ_ONLY
-                            | v3::bo_flags::UNBACKED;
-                        if req.object != 0 || req.bytes == 0 || (req.flags & !allowed) != 0 {
+                            | v3::bo_flags::UNBACKED
+                            | v3::bo_flags::SPARSE;
+                        let is_sparse = (req.flags & v3::bo_flags::SPARSE) != 0;
+                        if req.object != 0
+                            || req.bytes == 0
+                            || (req.flags & !allowed) != 0
+                            || (is_sparse
+                                && ((req.flags & v3::bo_flags::NO_CPU) == 0
+                                    || (req.flags & v3::bo_flags::UNBACKED) != 0))
+                        {
                             return Err(XnuAdrenoError::IoKitError {
                                 method: abi_method,
                                 status: K_IORETURN_BAD_ARGUMENT,
                             });
                         }
                         let rounded = (req.bytes.saturating_add(4095)) & !4095;
-                        let mut backing = vec![0u8; rounded as usize];
+                        let mut backing = if is_sparse {
+                            Vec::new()
+                        } else {
+                            vec![0u8; rounded as usize]
+                        };
                         let cpu = if (req.flags & v3::bo_flags::NO_CPU) != 0 {
                             0u64
                         } else {
@@ -2199,12 +2217,16 @@ impl XnuAdrenoTransport for MockXnuTransport {
                         self.v3_next_iova = self
                             .v3_next_iova
                             .saturating_add((rounded.saturating_add(0xFFFF)) & !0xFFFF);
-                        let init_state = if (req.flags & v3::bo_flags::UNBACKED) != 0 {
-                            v3::bo_state::EMPTY
+                        if is_sparse {
+                            self.v3_sparse_bos.insert(h, rounded);
                         } else {
-                            v3::bo_state::KEEP
-                        };
-                        self.v3_bo_states.insert(h, init_state);
+                            let init_state = if (req.flags & v3::bo_flags::UNBACKED) != 0 {
+                                v3::bo_state::EMPTY
+                            } else {
+                                v3::bo_state::KEEP
+                            };
+                            self.v3_bo_states.insert(h, init_state);
+                        }
                         self.bos.insert(
                             h,
                             MockKernelBo {
@@ -2654,6 +2676,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 if self.bos.remove(&req.handle).is_some() {
                     self.v3_bo_states.remove(&req.handle);
                     self.v3_surface_bos.remove(&req.handle);
+                    self.v3_sparse_bos.remove(&req.handle);
                     Ok(0)
                 } else if self.v3_queues.remove(&req.handle).is_some() {
                     Ok(0)
@@ -2665,6 +2688,73 @@ impl XnuAdrenoTransport for MockXnuTransport {
                         status: K_IORETURN_BAD_ARGUMENT,
                     })
                 }
+            }
+            v3::method::BO_SPARSE_BIND => {
+                if input.len() < size_of::<v3::GpuBoSparseBind>() || !output.is_empty() {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_BAD_ARGUMENT,
+                    });
+                }
+                let mut hdr = v3::GpuBoSparseBind::default();
+                crate::abi::as_bytes_mut(&mut hdr).copy_from_slice(&input[..16]);
+                if hdr.count == 0
+                    || (hdr.count as usize) > v3::GPU_SPARSE_MAX_OPS
+                    || hdr.flags != 0
+                    || input.len() != 16 + (hdr.count as usize) * size_of::<v3::GpuSparseBindOp>()
+                {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_BAD_ARGUMENT,
+                    });
+                }
+                let Some(&dst_bytes) = self.v3_sparse_bos.get(&hdr.bo) else {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: abi_method,
+                        status: K_IORETURN_BAD_ARGUMENT,
+                    });
+                };
+                let mut ops = Vec::with_capacity(hdr.count as usize);
+                for i in 0..(hdr.count as usize) {
+                    let mut op = v3::GpuSparseBindOp::default();
+                    crate::abi::as_bytes_mut(&mut op).copy_from_slice(&input[16 + i * 32..16 + (i + 1) * 32]);
+                    if op.bytes == 0
+                        || ((op.dst_offset | op.bytes) & 4095) != 0
+                        || op.dst_offset > dst_bytes
+                        || op.bytes > dst_bytes - op.dst_offset
+                    {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
+                    if op.src_bo != 0 {
+                        let Some(src) = self.bos.get(&op.src_bo) else {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: abi_method,
+                                status: K_IORETURN_BAD_ARGUMENT,
+                            });
+                        };
+                        if self.v3_sparse_bos.contains_key(&op.src_bo)
+                            || (op.src_offset & 4095) != 0
+                            || op.src_offset > src.bytes as u64
+                            || op.bytes > (src.bytes as u64) - op.src_offset
+                        {
+                            return Err(XnuAdrenoError::IoKitError {
+                                method: abi_method,
+                                status: K_IORETURN_BAD_ARGUMENT,
+                            });
+                        }
+                    } else if op.src_offset != 0 {
+                        return Err(XnuAdrenoError::IoKitError {
+                            method: abi_method,
+                            status: K_IORETURN_BAD_ARGUMENT,
+                        });
+                    }
+                    ops.push(op);
+                }
+                self.v3_sparse_binds.push((hdr.bo, ops));
+                Ok(0)
             }
             _ => Err(XnuAdrenoError::UnsupportedMethod(abi_method)),
         }

@@ -77,13 +77,13 @@ constexpr const char *kRevisionV34NoAliasRtNoPre =
     "air-to-nir-v34t2c-a750r3-up67-noaliasrt-nopreimm+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 
 constexpr const char *kRevisionAliasRtPre =
-    "air-to-nir-v39-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
+    "air-to-nir-v40-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v39-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
+    "air-to-nir-v40-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v39-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
+    "air-to-nir-v40-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v39-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
+    "air-to-nir-v40-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
