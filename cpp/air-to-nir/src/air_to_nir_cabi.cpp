@@ -77,13 +77,13 @@ constexpr const char *kRevisionV34NoAliasRtNoPre =
     "air-to-nir-v34t2c-a750r3-up67-noaliasrt-nopreimm+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 
 constexpr const char *kRevisionAliasRtPre =
-    "air-to-nir-v40-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
+    "air-to-nir-v41-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck-mesh+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v40-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
+    "air-to-nir-v41-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck-mesh+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v40-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
+    "air-to-nir-v41-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck-mesh+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v40-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
+    "air-to-nir-v41-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck-mesh+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -1992,6 +1992,8 @@ static NmAirStatus nm_air_metallib_inspect_reflection_impl(
         case nm::air::AirStage::Vertex:   out_refl->stage = NM_AIR_STAGE_VERTEX; break;
         case nm::air::AirStage::Fragment: out_refl->stage = NM_AIR_STAGE_FRAGMENT; break;
         case nm::air::AirStage::Compute:  out_refl->stage = NM_AIR_STAGE_COMPUTE; break;
+        case nm::air::AirStage::Mesh:     out_refl->stage = NM_AIR_STAGE_MESH; break;
+        case nm::air::AirStage::Object:   out_refl->stage = NM_AIR_STAGE_OBJECT; break;
         default:                          out_refl->stage = NM_AIR_STAGE_UNKNOWN; break;
     }
 
@@ -2181,6 +2183,7 @@ static NmAirStatus nm_air_compile_impl(NmAirCompiler *compiler,
     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
     lopts.binning_pass = (req->flags & NM_AIR_FLAG_BINNING_PASS) != 0;
     lopts.vertex_amplification = (req->flags & NM_AIR_FLAG_VERTEX_AMPLIFICATION) != 0;
+    lopts.mesh_has_object = (req->flags & NM_AIR_FLAG_MESH_HAS_OBJECT) != 0;
     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
     lopts.raster_sample_count = lopts.single_sample
@@ -2610,7 +2613,9 @@ static NmAirStatus nm_air_compile_impl(NmAirCompiler *compiler,
         }
         if (entry->stage != nm::air::AirStage::Vertex &&
             entry->stage != nm::air::AirStage::Fragment &&
-            entry->stage != nm::air::AirStage::Compute) {
+            entry->stage != nm::air::AirStage::Compute &&
+            entry->stage != nm::air::AirStage::Object &&
+            entry->stage != nm::air::AirStage::Mesh) {
             out_shader->error_detail_utf8 = dup_string("unsupported AIR shader stage for direct pipeline compilation: " + entry->func_name);
             return NM_AIR_ERR_UNSUPPORTED_STAGE;
         }
@@ -2812,6 +2817,129 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                            NmAirCompiledShader *out_shader) {
     return guard_air_cabi(
         [&]() { return nm_air_compile_impl(compiler, req, out_shader); },
+        [&]() { nm_air_shader_free(out_shader); });
+}
+
+static NmAirStatus nm_air_inspect_mesh_metadata_impl(const uint8_t *metallib_bytes,
+                                                     size_t metallib_size,
+                                                     const char *function_name,
+                                                     NmAirMeshMetadata *out_meta) {
+    if (!metallib_bytes || metallib_size == 0 || !out_meta) {
+        return NM_AIR_ERR_INVALID_ARGUMENT;
+    }
+    std::memset(out_meta, 0, sizeof(*out_meta));
+    const uint8_t *bc_ptr = nullptr;
+    size_t bc_size = 0;
+    std::string target_fn = function_name ? function_name : "";
+    nm::air::MtlbArchive arc;
+    std::string err;
+    if (metallib_size >= 4 &&
+        ((metallib_bytes[0] == 'M' && metallib_bytes[1] == 'T' && metallib_bytes[2] == 'L' && metallib_bytes[3] == 'B') ||
+         (metallib_bytes[0] == 'M' && metallib_bytes[1] == 'T' && metallib_bytes[2] == 'L' && metallib_bytes[3] == 'F'))) {
+        if (!nm::air::parse_mtlb(metallib_bytes, metallib_size, false, arc, err)) {
+            return NM_AIR_ERR_INVALID_MTLB;
+        }
+        const nm::air::MtlbFunctionEntry *fe = target_fn.empty()
+            ? (arc.functions.empty() ? nullptr : &arc.functions[0])
+            : arc.find_function(target_fn);
+        if (!fe || !fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
+            return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+        }
+        bc_ptr = fe->bitcode_ptr;
+        bc_size = fe->bitcode_size;
+        if (target_fn.empty()) target_fn = fe->name;
+    } else {
+        bc_ptr = metallib_bytes;
+        bc_size = metallib_size;
+    }
+
+    nm::air::AirModule mod;
+    if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err) ||
+        !nm::air::parse_air_metadata(mod, err)) {
+        return NM_AIR_ERR_INVALID_BITCODE;
+    }
+    const nm::air::AirEntryPointMeta *entry = nullptr;
+    for (const auto &ep : mod.entries) {
+        if (target_fn.empty() || ep.func_name == target_fn) {
+            entry = &ep;
+            break;
+        }
+    }
+    if (!entry && !mod.entries.empty()) entry = &mod.entries[0];
+    if (!entry) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+    if (entry->stage != nm::air::AirStage::Object && entry->stage != nm::air::AirStage::Mesh) {
+        return NM_AIR_ERR_UNSUPPORTED_STAGE;
+    }
+    nm::air::fill_mesh_metadata_from_entry(*entry, *out_meta);
+    return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_inspect_mesh_metadata(const uint8_t *metallib_bytes,
+                                         size_t metallib_size,
+                                         const char *function_name,
+                                         NmAirMeshMetadata *out_meta) {
+    return guard_air_cabi(
+        [&]() { return nm_air_inspect_mesh_metadata_impl(metallib_bytes, metallib_size, function_name, out_meta); },
+        [&]() { if (out_meta) std::memset(out_meta, 0, sizeof(*out_meta)); });
+}
+
+static NmAirStatus nm_air_compile_mesh_passthrough_vs_impl(NmAirCompiler *compiler,
+                                                           uint32_t flags,
+                                                           const NmAirMeshMetadata *mesh_meta,
+                                                           NmAirCompiledShader *out_shader) {
+    if (!compiler || !mesh_meta || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+    std::memset(out_shader, 0, sizeof(*out_shader));
+    nm::air::LoweringOptions lopts;
+    lopts.allow_fp16 = (flags & NM_AIR_FLAG_ALLOW_FP16) != 0;
+    lopts.bindless = (flags & NM_AIR_FLAG_BINDLESS) != 0;
+    lopts.capture_disasm = (flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
+    lopts.capture_nir = (flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
+    lopts.binning_pass = (flags & NM_AIR_FLAG_BINNING_PASS) != 0;
+
+#ifdef NM_AIR_HAS_MESA
+    void *ir3_handle = compiler->ir3_gfx ? compiler->ir3_gfx : compiler->ir3;
+    void *ir3_safe = compiler->ir3_gfx_safe ? compiler->ir3_gfx_safe : compiler->ir3_safe;
+#else
+    void *ir3_handle = nullptr;
+    void *ir3_safe = nullptr;
+#endif
+    nm::air::LoweringResult res = nm::air::compile_mesh_passthrough_vs_to_ir3(
+        ir3_handle, compiler->chip_id, *mesh_meta, lopts, ir3_safe);
+    if (res.status != NM_AIR_OK) {
+        out_shader->error_detail_utf8 = dup_string(res.error_detail);
+        return res.status;
+    }
+    out_shader->ir3_bytes = static_cast<uint8_t *>(std::malloc(res.ir3_bytes.size()));
+    if (!out_shader->ir3_bytes) {
+        out_shader->error_detail_utf8 = dup_string("out of memory allocating IR3 binary buffer");
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    std::memcpy(out_shader->ir3_bytes, res.ir3_bytes.data(), res.ir3_bytes.size());
+    out_shader->ir3_byte_count = res.ir3_bytes.size();
+    out_shader->disasm_utf8 = dup_string(res.disasm_text, &out_shader->disasm_bytes);
+    out_shader->nir_utf8 = dup_string(res.nir_text, &out_shader->nir_bytes);
+    bool oom = false;
+    out_shader->reflection = res.reflection;
+    out_shader->reflection.bindings = dup_vec(res.meta.bindings, &out_shader->reflection.binding_count, oom);
+    out_shader->reflection.inputs = dup_vec(res.meta.inputs, &out_shader->reflection.input_count, oom);
+    out_shader->reflection.outputs = dup_vec(res.meta.outputs, &out_shader->reflection.output_count, oom);
+    out_shader->reflection.func_constants = dup_vec(res.meta.func_constants, &out_shader->reflection.func_constant_count, oom);
+    out_shader->reflection.ubo_ranges = dup_vec(res.ubo_ranges, &out_shader->reflection.ubo_range_count, oom);
+    out_shader->reflection.inline_samplers = dup_vec(res.meta.inline_samplers, &out_shader->reflection.inline_sampler_count, oom);
+    out_shader->reflection.imm_words = dup_vec(res.imm_words, &out_shader->reflection.imm_word_count, oom);
+    if (oom) {
+        nm_air_shader_free(out_shader);
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_compile_mesh_passthrough_vs(NmAirCompiler *compiler,
+                                               uint32_t flags,
+                                               const NmAirMeshMetadata *mesh_meta,
+                                               NmAirCompiledShader *out_shader) {
+    return guard_air_cabi(
+        [&]() { return nm_air_compile_mesh_passthrough_vs_impl(compiler, flags, mesh_meta, out_shader); },
         [&]() { nm_air_shader_free(out_shader); });
 }
 

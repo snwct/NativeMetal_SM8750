@@ -7630,6 +7630,82 @@ static void test_metal3_sparse_textures_buffers_and_resource_state_encoder(id<MT
     }
 }
 
+static void test_metal3_mesh_pipeline_and_encoder_state(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. Device query selectors exist and report honest emulation metadata (NO in NM_V2_NO_AIR_COMPILER host build).
+        assert([dev respondsToSelector:sel_registerName("supportsMeshShaders")]);
+        assert([dev respondsToSelector:sel_registerName("requiresMeshShaderEmulation")]);
+        const BOOL sup = ((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMeshShaders"));
+        const BOOL emu = ((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("requiresMeshShaderEmulation"));
+        assert(sup == NO && emu == NO);
+
+        // 2. Descriptor validation rejects nil and missing meshFunction with NSError cleanly.
+        NSError *err = nil;
+        SEL meshPsoSel = @selector(newRenderPipelineStateWithMeshDescriptor:options:reflection:error:);
+        id<MTLRenderPipelineState> p0 = CFBridgingRelease(
+            ((CFTypeRef (*)(id, SEL, id, MTLPipelineOption, id *, NSError **))objc_msgSend)(
+                dev, meshPsoSel, nil, MTLPipelineOptionNone, nullptr, &err));
+        assert(p0 == nil && err != nil);
+        err = nil;
+        MTLMeshRenderPipelineDescriptor *md = [[MTLMeshRenderPipelineDescriptor alloc] init];
+        md.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> p1 = [dev newRenderPipelineStateWithMeshDescriptor:md
+                                                                              options:MTLPipelineOptionNone
+                                                                           reflection:nil
+                                                                                error:&err];
+        assert(p1 == nil && err != nil);
+
+        // 3. Render encoder accepts all Object & Mesh stage bindings and safely handles drawMesh* calls.
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLTexture> rt = make_private_rgba8_64(dev);
+        id<MTLBuffer> b0 = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b1 = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+        id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:sd];
+        assert(q && rt && b0 && b1 && smp);
+
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        const uint32_t payload[4] = {1u, 2u, 3u, 4u};
+        const id<MTLBuffer> bufs[2] = {b0, b1};
+        const NSUInteger offs[2] = {0u, 16u};
+        const id<MTLTexture> texs[1] = {rt};
+        const id<MTLSamplerState> smps[1] = {smp};
+        const float lodMin[1] = {0.0f}, lodMax[1] = {4.0f};
+        [enc setObjectBytes:payload length:sizeof(payload) atIndex:0];
+        [enc setObjectBuffers:bufs offsets:offs withRange:NSMakeRange(1, 2)];
+        [enc setObjectBufferOffset:32 atIndex:1];
+        [enc setObjectTextures:texs withRange:NSMakeRange(0, 1)];
+        [enc setObjectSamplerStates:smps lodMinClamps:lodMin lodMaxClamps:lodMax withRange:NSMakeRange(0, 1)];
+        [enc setObjectThreadgroupMemoryLength:64 atIndex:0];
+        [enc setMeshBytes:payload length:sizeof(payload) atIndex:0];
+        [enc setMeshBuffers:bufs offsets:offs withRange:NSMakeRange(1, 2)];
+        [enc setMeshBufferOffset:64 atIndex:1];
+        [enc setMeshTextures:texs withRange:NSMakeRange(0, 1)];
+        [enc setMeshSamplerStates:smps lodMinClamps:lodMin lodMaxClamps:lodMax withRange:NSMakeRange(0, 1)];
+        [enc drawMeshThreadgroups:MTLSizeMake(1, 1, 1)
+      threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+        threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+        [enc drawMeshThreads:MTLSizeMake(4, 1, 1)
+ threadsPerObjectThreadgroup:MTLSizeMake(2, 1, 1)
+   threadsPerMeshThreadgroup:MTLSizeMake(2, 1, 1)];
+        [enc drawMeshThreadgroupsWithIndirectBuffer:b0
+                               indirectBufferOffset:0
+                        threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+                          threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+        printf("PASS: test_metal3_mesh_pipeline_and_encoder_state\n");
+    }
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -7705,6 +7781,7 @@ int main() {
         NMV2_RUN_TEST(test_metal3_function_linking_and_vft, dev);
         NMV2_RUN_TEST(test_metal3_indirect_command_buffers, dev);
         NMV2_RUN_TEST(test_metal3_sparse_textures_buffers_and_resource_state_encoder, dev);
+        NMV2_RUN_TEST(test_metal3_mesh_pipeline_and_encoder_state, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

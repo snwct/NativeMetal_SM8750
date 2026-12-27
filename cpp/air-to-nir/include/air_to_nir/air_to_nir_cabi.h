@@ -135,6 +135,8 @@ typedef enum NmAirShaderStage {
     NM_AIR_STAGE_COMPUTE  = 2,
     NM_AIR_STAGE_VISIBLE  = 4,
     NM_AIR_STAGE_EXTERN   = 5,
+    NM_AIR_STAGE_MESH     = 7,
+    NM_AIR_STAGE_OBJECT   = 8,
     NM_AIR_STAGE_UNKNOWN  = 255,
 } NmAirShaderStage;
 
@@ -170,6 +172,7 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
     NM_AIR_FLAG_BINNING_PASS     = 1u << 10, /* Compile position-only VSC binning VS variant (ir3 v->binning) */
     NM_AIR_FLAG_VERTEX_AMPLIFICATION = 1u << 11, /* Enable dynamic vertex amplification (vaTable[384..399] + VS layer/viewport offset) */
+    NM_AIR_FLAG_MESH_HAS_OBJECT      = 1u << 12, /* Mesh shader is driven by an Object stage via ObjToMeshTable & PayloadRing */
 };
 
 enum NmAirReflectionFlags {
@@ -744,6 +747,83 @@ void        nm_air_shader_free(NmAirCompiledShader *shader);
 NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                               const NmAirReflection *fs,
                               NmAirVsFsLinkage *out_link);
+
+/* Metal 3 Object & Mesh Shader emulation metadata and synthetic passthrough VS compiler (M3-P2-2). */
+#define NM_AIR_MESH_META_BUFFER_INDEX UINT32_C(30)
+#define NM_AIR_MESH_MAX_ATTRS         UINT32_C(24)
+
+typedef struct NmAirMeshAttrInfo {
+    char     io_tag[64];
+    char     type_name[32];
+    uint32_t attr_index;
+    uint32_t is_primitive;
+    uint32_t components;
+    uint32_t bit_size;
+    uint32_t is_float;
+    uint32_t is_signed;
+    uint32_t interp_flat;
+} NmAirMeshAttrInfo;
+
+typedef struct NmAirMeshMetadata {
+    uint32_t stage;                 /* NM_AIR_STAGE_OBJECT or NM_AIR_STAGE_MESH */
+    uint32_t topology;              /* 1=point, 2=line, 3=triangle */
+    uint32_t max_vertices;
+    uint32_t max_primitives;
+    uint32_t payload_size;          /* bytes from air.payload arg_type_size */
+    uint32_t has_position;
+    uint32_t has_point_size;
+    uint32_t has_render_target_array_index;
+    uint32_t has_viewport_array_index;
+    uint32_t has_primitive_culled;
+    uint32_t vertex_attr_count;
+    uint32_t primitive_attr_count;
+    NmAirMeshAttrInfo vertex_attrs[NM_AIR_MESH_MAX_ATTRS];
+    NmAirMeshAttrInfo primitive_attrs[NM_AIR_MESH_MAX_ATTRS];
+    uint32_t scratch_v_off;
+    uint32_t scratch_p_off;
+    uint32_t scratch_i_off;
+    uint32_t scratch_v_stride;
+    uint32_t scratch_p_stride;
+    uint32_t scratch_tg_stride;
+    uint32_t out_vertex_stride;
+} NmAirMeshMetadata;
+
+/* GPU-side UBO bound at [[buffer(NM_AIR_MESH_META_BUFFER_INDEX)]] for Object & Mesh compute stages. */
+typedef struct NmAirMeshStageMetaUbo {
+    uint64_t payload_va;
+    uint64_t obj_to_mesh_va;
+    uint64_t scratch_va;
+    uint64_t out_verts_va;
+    uint32_t payload_stride;
+    uint32_t scratch_stride;
+    uint32_t max_mesh_tgs;
+    uint32_t max_out_vertices;
+    uint32_t out_vertex_stride;
+    uint32_t max_verts_per_tg;
+    uint32_t max_prims_per_tg;
+    uint32_t verts_per_prim;
+    uint32_t has_object_stage;
+    uint32_t scratch_v_off;
+    uint32_t scratch_p_off;
+    uint32_t scratch_i_off;
+    uint32_t scratch_v_stride;
+    uint32_t scratch_p_stride;
+    uint32_t total_threads_x;
+    uint32_t total_threads_y;
+    uint32_t total_threads_z;
+    uint32_t max_obj_tgs;
+    uint32_t pad[2];
+} NmAirMeshStageMetaUbo;
+
+NmAirStatus nm_air_inspect_mesh_metadata(const uint8_t *metallib_bytes,
+                                         size_t metallib_size,
+                                         const char *function_name,
+                                         NmAirMeshMetadata *out_meta);
+
+NmAirStatus nm_air_compile_mesh_passthrough_vs(NmAirCompiler *compiler,
+                                               uint32_t flags,
+                                               const NmAirMeshMetadata *mesh_meta,
+                                               NmAirCompiledShader *out_shader);
 
 #ifdef __cplusplus
 }

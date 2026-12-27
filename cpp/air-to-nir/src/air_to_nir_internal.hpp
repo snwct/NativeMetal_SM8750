@@ -40,6 +40,8 @@ static_assert(sizeof(nir_instr_type) == 1, "ENUM_PACKED mismatch with Mesa libni
 
 namespace nm::air {
 
+void fill_mesh_metadata_from_entry(const AirEntryPointMeta &entry, NmAirMeshMetadata &out);
+
 #ifdef NM_AIR_HAS_MESA
 struct NirBuildOutput {
     NmAirStatus status = NM_AIR_OK;
@@ -52,6 +54,10 @@ NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
                                 const AirModule &mod,
                                 const AirEntryPointMeta &entry,
                                 const LoweringOptions &opts);
+
+NirBuildOutput build_mesh_passthrough_vs_nir(struct ir3_compiler *compiler,
+                                             const NmAirMeshMetadata &mesh_meta,
+                                             const LoweringOptions &opts);
 #endif
 
 } // namespace nm::air

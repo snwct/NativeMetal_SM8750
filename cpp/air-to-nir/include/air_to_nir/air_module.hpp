@@ -199,6 +199,8 @@ enum class AirStage : uint8_t {
     Fragment,
     Compute,
     Visible,
+    Mesh,
+    Object,
 };
 
 enum class AirArgKind : uint8_t {
@@ -242,6 +244,9 @@ enum class AirArgKind : uint8_t {
     ArgumentBuffer,
     VisibleFunctionTable,
     Imageblock,
+    Payload,
+    MeshGridProperties,
+    MeshOutput,
 };
 
 enum class AirInterpMode : uint8_t {
@@ -345,6 +350,29 @@ struct AirInlineSamplerMeta {
     uint64_t encoded_state = 0;
 };
 
+struct AirMeshAttrMeta {
+    uint32_t attr_index = 0;
+    bool is_primitive = false;
+    std::string stage_io_tag;
+    std::string type_name;
+    std::string arg_name;
+    AirInterpMode interp = AirInterpMode::Smooth;
+};
+
+struct AirMeshInfo {
+    uint32_t topology = 0; // 1=point, 2=line, 3=triangle
+    uint32_t max_vertices = 0;
+    uint32_t max_primitives = 0;
+    uint32_t payload_size = 0;
+    bool has_position = false;
+    bool has_point_size = false;
+    bool has_render_target_array_index = false;
+    bool has_viewport_array_index = false;
+    bool has_primitive_culled = false;
+    std::vector<AirMeshAttrMeta> vertex_attrs;
+    std::vector<AirMeshAttrMeta> primitive_attrs;
+};
+
 struct AirEntryPointMeta {
     AirStage stage = AirStage::Unknown;
     uint32_t func_val_id = 0;
@@ -354,6 +382,7 @@ struct AirEntryPointMeta {
     uint32_t reqd_workgroup_size[3] = {0, 0, 0};
     uint32_t max_total_threads_per_threadgroup = 0;
     bool uses_raster_order_group = false;
+    AirMeshInfo mesh_info;
 };
 
 struct AirModule {

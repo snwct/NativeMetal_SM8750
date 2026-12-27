@@ -271,6 +271,18 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::ViewportIndex;
         } else if (key == "air.primitive_id") {
             arg.kind = AirArgKind::PrimitiveId;
+        } else if (key == "air.payload") {
+            arg.kind = AirArgKind::Payload;
+            arg.address_space = 6u;
+        } else if (key == "air.mesh_grid_properties") {
+            arg.kind = AirArgKind::MeshGridProperties;
+            arg.address_space = 3u;
+        } else if (key == "air.mesh") {
+            arg.kind = AirArgKind::MeshOutput;
+            arg.address_space = 7u;
+            if (i < node.operands.size()) {
+                arg.struct_type_info_md_id = node.operands[i++];
+            }
         } else if (key == "air.barycentric_coord") {
             arg.kind = AirArgKind::BarycentricCoord;
         } else if (key == "air.interpolation_function") {
@@ -469,6 +481,108 @@ AirOutputMeta parse_output_node(const AirModule &mod, const AirMetadata &node, u
     return out;
 }
 
+void parse_mesh_type_info(const AirModule &mod, const AirMetadata &mti, AirMeshInfo &info) {
+    if (mti.kind != MdKind::Node || mti.operands.size() < 6u) return;
+    std::string tag;
+    if (!md_is_string(mod, mti.operands[0], tag) || tag != "air.mesh_type_info") return;
+
+    auto parse_attr_list = [&](const AirMetadata *list_md, bool is_prim) {
+        if (!list_md || list_md->kind != MdKind::Node) return;
+        for (uint32_t item_id : list_md->operands) {
+            const AirMetadata *item = get_md(mod, item_id);
+            if (!item || item->kind != MdKind::Node || item->operands.empty()) continue;
+            std::string k0;
+            if (!md_is_string(mod, item->operands[0], k0)) continue;
+            if (!is_prim) {
+                if (k0 == "air.position") { info.has_position = true; continue; }
+                if (k0 == "air.point_size") { info.has_point_size = true; continue; }
+                if (k0 == "air.mesh_vertex_data") {
+                    AirMeshAttrMeta attr;
+                    attr.is_primitive = false;
+                    uint64_t aidx = 0;
+                    size_t p = 1;
+                    if (p < item->operands.size() && md_is_uint(mod, item->operands[p], aidx)) {
+                        attr.attr_index = static_cast<uint32_t>(aidx);
+                        ++p;
+                    }
+                    if (p < item->operands.size()) {
+                        std::string io_s;
+                        if (md_is_string(mod, item->operands[p], io_s) &&
+                            io_s.rfind("air.", 0) != 0) {
+                            attr.stage_io_tag = io_s;
+                            ++p;
+                        }
+                    }
+                    while (p < item->operands.size()) {
+                        std::string mk;
+                        if (!md_is_string(mod, item->operands[p], mk)) { ++p; continue; }
+                        ++p;
+                        if (mk == "air.arg_type_name" && p < item->operands.size()) {
+                            md_is_string(mod, item->operands[p++], attr.type_name);
+                        } else if (mk == "air.arg_name" && p < item->operands.size()) {
+                            md_is_string(mod, item->operands[p++], attr.arg_name);
+                        } else if (mk == "air.flat") {
+                            attr.interp = AirInterpMode::Flat;
+                        } else if (mk == "air.no_perspective") {
+                            attr.interp = AirInterpMode::NoPerspective;
+                        }
+                    }
+                    info.vertex_attrs.push_back(std::move(attr));
+                }
+            } else {
+                if (k0 == "air.render_target_array_index") { info.has_render_target_array_index = true; continue; }
+                if (k0 == "air.viewport_array_index") { info.has_viewport_array_index = true; continue; }
+                if (k0 == "air.primitive_culled") { info.has_primitive_culled = true; continue; }
+                if (k0 == "air.mesh_primitive_data") {
+                    AirMeshAttrMeta attr;
+                    attr.is_primitive = true;
+                    uint64_t aidx = 0;
+                    size_t p = 1;
+                    if (p < item->operands.size() && md_is_uint(mod, item->operands[p], aidx)) {
+                        attr.attr_index = static_cast<uint32_t>(aidx);
+                        ++p;
+                    }
+                    if (p < item->operands.size()) {
+                        std::string io_s;
+                        if (md_is_string(mod, item->operands[p], io_s) &&
+                            io_s.rfind("air.", 0) != 0) {
+                            attr.stage_io_tag = io_s;
+                            ++p;
+                        }
+                    }
+                    while (p < item->operands.size()) {
+                        std::string mk;
+                        if (!md_is_string(mod, item->operands[p], mk)) { ++p; continue; }
+                        ++p;
+                        if (mk == "air.arg_type_name" && p < item->operands.size()) {
+                            md_is_string(mod, item->operands[p++], attr.type_name);
+                        } else if (mk == "air.arg_name" && p < item->operands.size()) {
+                            md_is_string(mod, item->operands[p++], attr.arg_name);
+                        } else if (mk == "air.flat") {
+                            attr.interp = AirInterpMode::Flat;
+                        } else if (mk == "air.no_perspective") {
+                            attr.interp = AirInterpMode::NoPerspective;
+                        }
+                    }
+                    info.primitive_attrs.push_back(std::move(attr));
+                }
+            }
+        }
+    };
+
+    parse_attr_list(get_md(mod, mti.operands[1]), false);
+    parse_attr_list(get_md(mod, mti.operands[2]), true);
+    uint64_t mv = 0, mp = 0;
+    if (md_is_uint(mod, mti.operands[3], mv)) info.max_vertices = static_cast<uint32_t>(mv);
+    if (md_is_uint(mod, mti.operands[4], mp)) info.max_primitives = static_cast<uint32_t>(mp);
+    std::string topo;
+    if (md_is_string(mod, mti.operands[5], topo)) {
+        if (topo == "air.point") info.topology = 1u;
+        else if (topo == "air.line") info.topology = 2u;
+        else if (topo == "air.triangle") info.topology = 3u;
+    }
+}
+
 void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage stage) {
     auto it = mod.named_metadata.find(named_key);
     if (it == mod.named_metadata.end()) return;
@@ -507,6 +621,13 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                         if (a.has_raster_order_group) ep.uses_raster_order_group = true;
                         for (const auto &f : a.argbuf_fields) {
                             if (f.has_raster_order_group) ep.uses_raster_order_group = true;
+                        }
+                        if (a.kind == AirArgKind::Payload && a.type_size > 0u) {
+                            ep.mesh_info.payload_size = a.type_size;
+                        } else if (a.kind == AirArgKind::MeshOutput && a.struct_type_info_md_id != 0u) {
+                            if (const AirMetadata *mti = get_md(mod, a.struct_type_info_md_id)) {
+                                parse_mesh_type_info(mod, *mti, ep.mesh_info);
+                            }
                         }
                         ep.inputs.push_back(std::move(a));
                     }
@@ -661,6 +782,8 @@ bool parse_air_metadata(AirModule &mod, std::string &err) {
     parse_entry_list(mod, "air.fragment", AirStage::Fragment);
     parse_entry_list(mod, "air.kernel", AirStage::Compute);
     parse_entry_list(mod, "air.visible", AirStage::Visible);
+    parse_entry_list(mod, "air.mesh", AirStage::Mesh);
+    parse_entry_list(mod, "air.object", AirStage::Object);
 
     return true;
 }

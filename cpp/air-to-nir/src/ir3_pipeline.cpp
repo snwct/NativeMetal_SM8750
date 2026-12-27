@@ -50,7 +50,9 @@ uint32_t stage_to_cabi(AirStage st) {
     switch (st) {
         case AirStage::Vertex:   return NM_AIR_STAGE_VERTEX;
         case AirStage::Fragment: return NM_AIR_STAGE_FRAGMENT;
-        case AirStage::Compute:  return NM_AIR_STAGE_COMPUTE;
+        case AirStage::Compute:
+        case AirStage::Mesh:
+        case AirStage::Object:   return NM_AIR_STAGE_COMPUTE;
         case AirStage::Visible:  return NM_AIR_STAGE_VISIBLE;
         default:                 return NM_AIR_STAGE_UNKNOWN;
     }
@@ -11401,35 +11403,14 @@ bool lower_float_atomics_to_cas(nir_shader *nir) {
 }
 
 } // namespace
-#endif
 
-LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
-                                        uint32_t chip_id,
-                                        const AirModule &mod,
-                                        const AirEntryPointMeta &entry,
-                                        const LoweringOptions &opts,
-                                        void *mesa_ir3_safe_compiler) {
+static LoweringResult compile_built_nir_to_ir3(struct ir3_compiler *compiler,
+                                               struct ir3_compiler *safe_compiler,
+                                               uint32_t chip_id,
+                                               const AirEntryPointMeta &entry,
+                                               const LoweringOptions &opts,
+                                               NirBuildOutput built) {
     LoweringResult res;
-#ifndef NM_AIR_HAS_MESA
-    (void)mesa_ir3_compiler;
-    (void)mesa_ir3_safe_compiler;
-    (void)chip_id;
-    (void)mod;
-    (void)entry;
-    (void)opts;
-    res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
-    res.error_detail = "air-to-nir compiled without NM_AIR_HAS_MESA backend";
-    return res;
-#else
-    auto *compiler = static_cast<struct ir3_compiler *>(mesa_ir3_compiler);
-    auto *safe_compiler = static_cast<struct ir3_compiler *>(mesa_ir3_safe_compiler);
-    if (!compiler) {
-        res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
-        res.error_detail = "null Mesa ir3_compiler handle";
-        return res;
-    }
-
-    NirBuildOutput built = lower_air_to_nir(compiler, mod, entry, opts);
     if (built.status != NM_AIR_OK || !built.nir) {
         res.status = built.status != NM_AIR_OK ? built.status : NM_AIR_ERR_NIR_LOWERING_FAILED;
         res.error_detail = built.error_detail;
@@ -13376,6 +13357,73 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     ir3_shader_destroy(shader);
     res.status = NM_AIR_OK;
     return res;
+}
+#endif
+
+LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+                                        uint32_t chip_id,
+                                        const AirModule &mod,
+                                        const AirEntryPointMeta &entry,
+                                        const LoweringOptions &opts,
+                                        void *mesa_ir3_safe_compiler) {
+#ifndef NM_AIR_HAS_MESA
+    (void)mesa_ir3_compiler;
+    (void)mesa_ir3_safe_compiler;
+    (void)chip_id;
+    (void)mod;
+    (void)entry;
+    (void)opts;
+    LoweringResult res;
+    res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    res.error_detail = "air-to-nir compiled without NM_AIR_HAS_MESA backend";
+    return res;
+#else
+    auto *compiler = static_cast<struct ir3_compiler *>(mesa_ir3_compiler);
+    auto *safe_compiler = static_cast<struct ir3_compiler *>(mesa_ir3_safe_compiler);
+    if (!compiler) {
+        LoweringResult res;
+        res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+        res.error_detail = "null Mesa ir3_compiler handle";
+        return res;
+    }
+    NirBuildOutput built = lower_air_to_nir(compiler, mod, entry, opts);
+    AirEntryPointMeta eff_entry = entry;
+    if (eff_entry.stage == AirStage::Object || eff_entry.stage == AirStage::Mesh) {
+        eff_entry.stage = AirStage::Compute;
+    }
+    return compile_built_nir_to_ir3(compiler, safe_compiler, chip_id, eff_entry, opts, std::move(built));
+#endif
+}
+
+LoweringResult compile_mesh_passthrough_vs_to_ir3(void *mesa_ir3_compiler,
+                                                  uint32_t chip_id,
+                                                  const NmAirMeshMetadata &mesh_meta,
+                                                  const LoweringOptions &opts,
+                                                  void *mesa_ir3_safe_compiler) {
+#ifndef NM_AIR_HAS_MESA
+    (void)mesa_ir3_compiler;
+    (void)mesa_ir3_safe_compiler;
+    (void)chip_id;
+    (void)mesh_meta;
+    (void)opts;
+    LoweringResult res;
+    res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    res.error_detail = "air-to-nir compiled without NM_AIR_HAS_MESA backend";
+    return res;
+#else
+    auto *compiler = static_cast<struct ir3_compiler *>(mesa_ir3_compiler);
+    auto *safe_compiler = static_cast<struct ir3_compiler *>(mesa_ir3_safe_compiler);
+    if (!compiler) {
+        LoweringResult res;
+        res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+        res.error_detail = "null Mesa ir3_compiler handle";
+        return res;
+    }
+    NirBuildOutput built = build_mesh_passthrough_vs_nir(compiler, mesh_meta, opts);
+    AirEntryPointMeta synth_entry{};
+    synth_entry.stage = AirStage::Vertex;
+    synth_entry.func_name = "__nm_mesh_passthrough_vs";
+    return compile_built_nir_to_ir3(compiler, safe_compiler, chip_id, synth_entry, opts, std::move(built));
 #endif
 }
 

@@ -40,6 +40,8 @@ enum class PtrKind : uint8_t {
     GlobalAddr, // 64-bit GPU virtual address or Tier-2 bindless gpuResourceID loaded from memory
     BufferArray, // Metal array<device T*, N> / array_ref<T> [[buffer(loc)]] spanning loc..loc+N-1
     PullInterpolant, // Metal interpolant<T, ...> [[stage_in]] pull-model varying handle
+    MeshGridProperties, // Metal [[object]] mesh_grid_properties opaque handle
+    MeshOutput, // Metal [[mesh]] metal::mesh<...> opaque handle
 };
 
 static const char *ptr_kind_name(PtrKind k) {
@@ -63,6 +65,8 @@ static const char *ptr_kind_name(PtrKind k) {
         case PtrKind::GlobalAddr: return "GlobalAddr";
         case PtrKind::BufferArray: return "BufferArray";
         case PtrKind::PullInterpolant: return "PullInterpolant";
+        case PtrKind::MeshGridProperties: return "MeshGridProperties";
+        case PtrKind::MeshOutput: return "MeshOutput";
     }
     return "Unknown";
 }
@@ -569,7 +573,7 @@ public:
         // Check across the callgraph reachable from entry_fn whether any reachable function
         // writes/atomics to device memory (addrspace(1)), so read-only buffer loads in pure-read
         // shaders can safely set ACCESS_CAN_REORDER and use Adreno 750's 32 KiB TP L1 cache (isam.v).
-        module_has_device_writes_ = false;
+        module_has_device_writes_ = (entry_.stage == AirStage::Object || entry_.stage == AirStage::Mesh);
         {
             std::vector<const AirFunction *> cg_worklist;
             std::unordered_set<const AirFunction *> cg_seen;
@@ -661,6 +665,10 @@ public:
             meta_.uses_simdgroup_matrix = true;
         }
 
+        if (entry_.stage == AirStage::Object || entry_.stage == AirStage::Mesh) {
+            emit_mesh_stage_prologue();
+        }
+
         // Bind entry function arguments (buffers, textures, samplers, system values, stage_in)
         // using resolved FC predicates & dynamic [[color(expr)]]/[[texture(expr)]]/[[buffer(expr)]] indices!
         std::unordered_map<uint32_t, AirVal> root_vals;
@@ -678,6 +686,10 @@ public:
             out.status = (status_ != NM_AIR_OK) ? status_ : NM_AIR_ERR_NIR_LOWERING_FAILED;
             out.error_detail = err_;
             return out;
+        }
+
+        if (mesh_stage_active_) {
+            emit_mesh_stage_epilogue();
         }
 
         eliminate_redundant_u8_txf_casts();
@@ -733,6 +745,24 @@ private:
     bool uses_va_table_ext_ = false;
     uint32_t imageblock_stride_ = 0;
     int32_t mip_write_tex_index_ = -1;
+    // Metal 3 Object & Mesh shader lowering state (air_mesh.inc)
+    NmAirMeshMetadata mesh_meta_{};
+    nir_def *mesh_payload_va_ = nullptr;
+    nir_def *mesh_obj_to_mesh_va_ = nullptr;
+    nir_def *mesh_scratch_va_ = nullptr;
+    nir_def *mesh_out_verts_va_ = nullptr;
+    nir_def *mesh_payload_stride_ = nullptr;
+    nir_def *mesh_scratch_stride_ = nullptr;
+    nir_def *mesh_max_mesh_tgs_ = nullptr;
+    nir_def *mesh_max_out_vertices_ = nullptr;
+    nir_def *mesh_out_vertex_stride_ = nullptr;
+    nir_def *mesh_obj_idx_ = nullptr;
+    nir_def *mesh_payload_base_va_ = nullptr;
+    nir_def *mesh_scratch_base_va_ = nullptr;
+    nir_def *mesh_eff_wg_id_ = nullptr;
+    nir_def *mesh_eff_num_wg_ = nullptr;
+    uint32_t mesh_shared_base_ = 0u;
+    bool mesh_stage_active_ = false;
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
     nir_builder b_{};
     LoweredReflectionMeta meta_;
@@ -1032,7 +1062,9 @@ private:
                 if (a.kind == AirArgKind::ArgumentBuffer) return false;
             }
         }
-        return (entry_.stage == AirStage::Compute) || opts_.fs_desc_set_1;
+        return (entry_.stage == AirStage::Compute ||
+                entry_.stage == AirStage::Object ||
+                entry_.stage == AirStage::Mesh) || opts_.fs_desc_set_1;
     }
 
     void reset_compact_slot_allocator(bool enable) {
@@ -1043,8 +1075,11 @@ private:
         for (uint32_t s = 0u; s < 16u; ++s) {
             compact_direct_samp_slot_[s] = 160u + s;
         }
-        // Always reserve slot 31 (internal buffer VA table) and 192..199 (FB_FETCH range).
+        // Always reserve slot 31 (internal buffer VA table), slot 30 for Object/Mesh meta UBO, and 192..199 (FB_FETCH range).
         mark_compact_slot_used(31u);
+        if (entry_.stage == AirStage::Object || entry_.stage == AirStage::Mesh) {
+            mark_compact_slot_used(NM_AIR_MESH_META_BUFFER_INDEX);
+        }
         for (uint32_t s = 192u; s < 200u; ++s) {
             mark_compact_slot_used(s);
         }
@@ -3824,9 +3859,31 @@ private:
                 av.ssa = (nc < 4u) ? nir_channels(&b_, &tex->def, (1u << nc) - 1u) : &tex->def;
                 break;
             }
+            case AirArgKind::Payload: {
+                av.is_ptr = true;
+                av.ptr.kind = PtrKind::GlobalAddr;
+                av.ptr.global_va = mesh_payload_base_va_ ? mesh_payload_base_va_ : nir_imm_int64(&b_, 0);
+                av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                av.ptr.address_space = 1u;
+                av.ptr.access = (entry_.stage == AirStage::Object) ? 3u : 1u;
+                break;
+            }
+            case AirArgKind::MeshGridProperties: {
+                av.is_ptr = true;
+                av.ptr.kind = PtrKind::MeshGridProperties;
+                break;
+            }
+            case AirArgKind::MeshOutput: {
+                av.is_ptr = true;
+                av.ptr.kind = PtrKind::MeshOutput;
+                break;
+            }
             case AirArgKind::ThreadPosInGrid: {
+                nir_def *eff_wg = (entry_.stage == AirStage::Mesh && opts_.mesh_has_object && mesh_eff_wg_id_)
+                                      ? mesh_eff_wg_id_
+                                      : nir_load_workgroup_id(&b_);
                 nir_def *gid = nir_iadd(&b_,
-                                        nir_imul(&b_, nir_load_workgroup_id(&b_), nir_load_workgroup_size(&b_)),
+                                        nir_imul(&b_, eff_wg, nir_load_workgroup_size(&b_)),
                                         nir_load_local_invocation_id(&b_));
                 av.ssa = cast_sysval_to_type(gid, tid);
                 break;
@@ -3834,15 +3891,23 @@ private:
             case AirArgKind::ThreadPosInThreadgroup:
                 av.ssa = cast_sysval_to_type(nir_load_local_invocation_id(&b_), tid);
                 break;
-            case AirArgKind::ThreadgroupPosInGrid:
-                av.ssa = cast_sysval_to_type(nir_load_workgroup_id(&b_), tid);
+            case AirArgKind::ThreadgroupPosInGrid: {
+                nir_def *eff_wg = (entry_.stage == AirStage::Mesh && opts_.mesh_has_object && mesh_eff_wg_id_)
+                                      ? mesh_eff_wg_id_
+                                      : nir_load_workgroup_id(&b_);
+                av.ssa = cast_sysval_to_type(eff_wg, tid);
                 break;
+            }
             case AirArgKind::ThreadsPerThreadgroup:
                 av.ssa = cast_sysval_to_type(nir_load_workgroup_size(&b_), tid);
                 break;
-            case AirArgKind::ThreadgroupsPerGrid:
-                av.ssa = cast_sysval_to_type(nir_load_num_workgroups(&b_), tid);
+            case AirArgKind::ThreadgroupsPerGrid: {
+                nir_def *eff_nwg = (entry_.stage == AirStage::Mesh && opts_.mesh_has_object && mesh_eff_num_wg_)
+                                       ? mesh_eff_num_wg_
+                                       : nir_load_num_workgroups(&b_);
+                av.ssa = cast_sysval_to_type(eff_nwg, tid);
                 break;
+            }
             case AirArgKind::ThreadIndexInThreadgroup:
                 av.ssa = cast_sysval_to_type(nir_load_local_invocation_index(&b_), tid);
                 break;
@@ -3883,9 +3948,9 @@ private:
                 av.ssa = cast_sysval_to_type(nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 3), tid);
                 break;
             case AirArgKind::QuadgroupIndexInThreadgroup:
-                if (entry_.stage != AirStage::Compute) {
+                if (entry_.stage != AirStage::Compute && entry_.stage != AirStage::Object && entry_.stage != AirStage::Mesh) {
                     return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
-                                "air.quadgroup_index_in_threadgroup is only valid in compute shaders");
+                                "air.quadgroup_index_in_threadgroup is only valid in compute/object/mesh shaders");
                 }
                 meta_.uses_subgroups = true;
                 av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 2), tid);
@@ -3895,9 +3960,9 @@ private:
                 av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 4), tid);
                 break;
             case AirArgKind::QuadgroupsPerThreadgroup: {
-                if (entry_.stage != AirStage::Compute) {
+                if (entry_.stage != AirStage::Compute && entry_.stage != AirStage::Object && entry_.stage != AirStage::Mesh) {
                     return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
-                                "air.quadgroups_per_threadgroup is only valid in compute shaders");
+                                "air.quadgroups_per_threadgroup is only valid in compute/object/mesh shaders");
                 }
                 meta_.uses_subgroups = true;
                 nir_def *wgs = nir_load_workgroup_size(&b_);
@@ -3907,9 +3972,13 @@ private:
                 break;
             }
             case AirArgKind::GridSize: {
+                nir_def *wgs = nir_load_workgroup_size(&b_);
+                if (entry_.stage == AirStage::Mesh && opts_.mesh_has_object && mesh_eff_num_wg_) {
+                    av.ssa = cast_sysval_to_type(nir_imul(&b_, mesh_eff_num_wg_, wgs), tid);
+                    break;
+                }
                 nir_def *bg = nir_load_base_workgroup_id(&b_, 32);
                 nir_def *nwg = nir_load_num_workgroups(&b_);
-                nir_def *wgs = nir_load_workgroup_size(&b_);
                 nir_def *uniform_grid = nir_imul(&b_, nwg, wgs);
                 nir_def *grid_sz = nir_bcsel(&b_, nir_ine_imm(&b_, bg, 0), bg, uniform_grid);
                 av.ssa = cast_sysval_to_type(grid_sz, tid);
@@ -7683,6 +7752,7 @@ private:
 #include "air_imageblock.inc"
 #include "air_barycentric.inc"
 #include "air_icb.inc"
+#include "air_mesh.inc"
 
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
@@ -7717,6 +7787,9 @@ private:
 
         if (is_icb_intrinsic(name))
             return lower_icb_call(name, inst, args, out);
+
+        if (is_mesh_intrinsic(name))
+            return lower_mesh_intrinsic(name, inst, args, out);
 
         // No-op LLVM metadata/lifetime/hint intrinsics
         if (starts_with(name, "llvm.lifetime.") || starts_with(name, "llvm.dbg.") ||
@@ -9706,7 +9779,7 @@ private:
     }
 
     bool emit_stage_outputs_list(const std::vector<AirOutputMeta> &outputs_list, const AirVal &ret_val) {
-        if (entry_.stage == AirStage::Compute) return true;
+        if (entry_.stage == AirStage::Compute || entry_.stage == AirStage::Object || entry_.stage == AirStage::Mesh) return true;
         uint32_t next_vvar = 0;
         uint32_t next_fout = 0;
         std::unordered_set<uint32_t> explicit_vvars;
@@ -15988,6 +16061,190 @@ NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
     return lowerer.run();
 }
 
+NirBuildOutput build_mesh_passthrough_vs_nir(struct ir3_compiler *compiler,
+                                             const NmAirMeshMetadata &mesh_meta,
+                                             const LoweringOptions &opts) {
+    NirBuildOutput out;
+    if (!compiler) {
+        out.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+        out.error_detail = "null Mesa ir3_compiler handle";
+        return out;
+    }
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, ir3_get_compiler_options(compiler),
+                                                   "__nm_mesh_passthrough_vs");
+    b.shader->info.internal = false;
+    b.shader->info.use_legacy_math_rules = false;
+    b.shader->info.num_ubos = 0;
+    b.shader->info.num_ssbos = 1;
+    out.meta.uses_bindless = opts.bindless;
+
+    NmAirBinding vb{};
+    vb.kind = NM_AIR_BIND_BUFFER_DEVICE;
+    vb.access = NM_AIR_ACCESS_READ;
+    vb.metal_index = 0u;
+    vb.desc_set = 0u;
+    vb.desc_slot = 0u;
+    vb.address_space = 1u;
+    std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_mesh_out_verts");
+    out.meta.bindings.push_back(vb);
+
+    nir_def *buf_handle = opts.bindless
+                              ? nir_bindless_resource_ir3(&b, 32, nir_imm_int(&b, 0), .desc_set = 0)
+                              : nir_imm_int(&b, 0);
+    nir_def *vid = nir_load_vertex_id(&b);
+    const uint32_t stride = mesh_meta.out_vertex_stride ? mesh_meta.out_vertex_stride : 32u;
+    nir_def *base_off = nir_iadd_imm(&b, nir_imul_imm(&b, vid, stride), 16);
+
+    auto load_v4 = [&](uint32_t rel_off) -> nir_def * {
+        struct _nir_load_ssbo_indices idx{};
+        idx.access = static_cast<gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+        idx.align_mul = 16u;
+        idx.align_offset = 0u;
+        return _nir_build_load_ssbo(&b, 4, 32, buf_handle, nir_iadd_imm(&b, base_off, static_cast<int>(rel_off)), idx);
+    };
+
+    uint32_t next_vout = 1u; // driver_location 0 reserved for VARYING_SLOT_POS
+    auto store_vs_out = [&](uint32_t location, nir_def *val, uint32_t comp_mask, nir_alu_type src_type,
+                            const char *io_tag) {
+        struct _nir_store_output_indices oidx{};
+        oidx.base = (location == VARYING_SLOT_POS) ? 0 : static_cast<int>(next_vout++);
+        oidx.range = 1;
+        oidx.write_mask = comp_mask;
+        oidx.component = 0u;
+        oidx.src_type = src_type;
+        struct nir_io_semantics sem{};
+        sem.location = location;
+        sem.num_slots = 1;
+        oidx.io_semantics = sem;
+        _nir_build_store_output(&b, val, nir_imm_int(&b, 0), oidx);
+        b.shader->info.outputs_written |= (1ULL << location);
+        b.shader->num_outputs = std::max(b.shader->num_outputs, static_cast<unsigned>(oidx.base + 1));
+        out.meta.output_compmask_by_slot[location] |= comp_mask;
+        if (io_tag && io_tag[0]) {
+            out.meta.output_name_by_slot[location] = io_tag;
+        }
+    };
+
+    nir_def *pos = load_v4(0u);
+    store_vs_out(VARYING_SLOT_POS, pos, 0xFu, nir_type_float32, nullptr);
+
+    if (mesh_meta.has_point_size || mesh_meta.has_render_target_array_index || mesh_meta.has_viewport_array_index) {
+        nir_def *meta4 = load_v4(16u);
+        if (mesh_meta.has_point_size) {
+            store_vs_out(VARYING_SLOT_PSIZ, nir_channel(&b, meta4, 0), 0x1u, nir_type_float32, nullptr);
+        }
+        if (mesh_meta.has_render_target_array_index) {
+            store_vs_out(VARYING_SLOT_LAYER, nir_channel(&b, meta4, 1), 0x1u, nir_type_uint32, nullptr);
+        }
+        if (mesh_meta.has_viewport_array_index) {
+            store_vs_out(VARYING_SLOT_VIEWPORT, nir_channel(&b, meta4, 2), 0x1u, nir_type_uint32, nullptr);
+        }
+    }
+
+    if (!opts.binning_pass) {
+        // Always emit 32-bit VS outputs (Adreno SP_VS_OUTPUT_REG has no half-precision bit).
+        auto emit_attr = [&](const NmAirMeshAttrInfo &a, uint32_t packed_idx) {
+            nir_def *raw4 = load_v4(32u + packed_idx * 16u);
+            const uint32_t nc = (a.components >= 1u && a.components <= 4u) ? a.components : 4u;
+            nir_def *val = (nc == 4u) ? raw4 : nir_channels(&b, raw4, (1u << nc) - 1u);
+            nir_alu_type stype = nir_type_float32;
+            if (a.is_float) {
+                if (a.bit_size == 16u) val = nir_f2f32(&b, nir_u2u16(&b, val));
+                stype = nir_type_float32;
+            } else if (a.is_signed) {
+                if (a.bit_size == 16u) val = nir_i2i32(&b, nir_u2u16(&b, val));
+                else if (a.bit_size == 8u) val = nir_i2i32(&b, nir_u2u8(&b, val));
+                stype = nir_type_int32;
+            } else {
+                stype = nir_type_uint32;
+            }
+            store_vs_out(VARYING_SLOT_VAR0 + packed_idx, val, (1u << nc) - 1u, stype, a.io_tag);
+        };
+
+        const uint32_t nv = std::min<uint32_t>(mesh_meta.vertex_attr_count, NM_AIR_MESH_MAX_ATTRS);
+        const uint32_t np = std::min<uint32_t>(mesh_meta.primitive_attr_count, NM_AIR_MESH_MAX_ATTRS);
+        for (uint32_t i = 0u; i < nv && i < 28u; ++i) {
+            emit_attr(mesh_meta.vertex_attrs[i], i);
+        }
+        for (uint32_t j = 0u; j < np && (nv + j) < 28u; ++j) {
+            emit_attr(mesh_meta.primitive_attrs[j], nv + j);
+        }
+    }
+
+    out.status = NM_AIR_OK;
+    out.nir = b.shader;
+    return out;
+}
+
 #endif // NM_AIR_HAS_MESA
+
+static void mesh_parse_type_name(const std::string &tn,
+                                 uint32_t &comps,
+                                 uint32_t &bs,
+                                 uint32_t &is_fp,
+                                 uint32_t &is_signed) {
+    comps = 1u;
+    bs = 32u;
+    is_fp = 1u;
+    is_signed = 0u;
+    if (tn.empty()) { comps = 4u; return; }
+    std::string base = tn;
+    if (base.size() >= 2u && base.back() >= '2' && base.back() <= '4') {
+        comps = static_cast<uint32_t>(base.back() - '0');
+        base.pop_back();
+    }
+    if (base == "float") { bs = 32u; is_fp = 1u; }
+    else if (base == "half") { bs = 16u; is_fp = 1u; }
+    else if (base == "int") { bs = 32u; is_fp = 0u; is_signed = 1u; }
+    else if (base == "uint") { bs = 32u; is_fp = 0u; is_signed = 0u; }
+    else if (base == "short") { bs = 16u; is_fp = 0u; is_signed = 1u; }
+    else if (base == "ushort") { bs = 16u; is_fp = 0u; is_signed = 0u; }
+    else if (base == "char") { bs = 8u; is_fp = 0u; is_signed = 1u; }
+    else if (base == "uchar" || base == "bool") { bs = 8u; is_fp = 0u; is_signed = 0u; }
+}
+
+void fill_mesh_metadata_from_entry(const AirEntryPointMeta &entry, NmAirMeshMetadata &out) {
+    std::memset(&out, 0, sizeof(out));
+    if (entry.stage == AirStage::Object) out.stage = NM_AIR_STAGE_OBJECT;
+    else if (entry.stage == AirStage::Mesh) out.stage = NM_AIR_STAGE_MESH;
+    else out.stage = NM_AIR_STAGE_UNKNOWN;
+
+    const AirMeshInfo &mi = entry.mesh_info;
+    out.topology = mi.topology ? mi.topology : 3u;
+    out.max_vertices = mi.max_vertices;
+    out.max_primitives = mi.max_primitives;
+    out.payload_size = mi.payload_size;
+    out.has_position = mi.has_position ? 1u : 0u;
+    out.has_point_size = mi.has_point_size ? 1u : 0u;
+    out.has_render_target_array_index = mi.has_render_target_array_index ? 1u : 0u;
+    out.has_viewport_array_index = mi.has_viewport_array_index ? 1u : 0u;
+    out.has_primitive_culled = mi.has_primitive_culled ? 1u : 0u;
+
+    auto copy_attr = [](const AirMeshAttrMeta &src, NmAirMeshAttrInfo &dst) {
+        std::memset(&dst, 0, sizeof(dst));
+        std::snprintf(dst.io_tag, sizeof(dst.io_tag), "%s", src.stage_io_tag.c_str());
+        std::snprintf(dst.type_name, sizeof(dst.type_name), "%s", src.type_name.c_str());
+        dst.attr_index = src.attr_index;
+        dst.is_primitive = src.is_primitive ? 1u : 0u;
+        mesh_parse_type_name(src.type_name, dst.components, dst.bit_size, dst.is_float, dst.is_signed);
+        dst.interp_flat = (src.interp == AirInterpMode::Flat || dst.is_float == 0u) ? 1u : 0u;
+    };
+
+    const uint32_t nv = static_cast<uint32_t>(std::min<size_t>(mi.vertex_attrs.size(), NM_AIR_MESH_MAX_ATTRS));
+    const uint32_t np = static_cast<uint32_t>(std::min<size_t>(mi.primitive_attrs.size(), NM_AIR_MESH_MAX_ATTRS));
+    out.vertex_attr_count = nv;
+    out.primitive_attr_count = np;
+    for (uint32_t i = 0u; i < nv; ++i) copy_attr(mi.vertex_attrs[i], out.vertex_attrs[i]);
+    for (uint32_t i = 0u; i < np; ++i) copy_attr(mi.primitive_attrs[i], out.primitive_attrs[i]);
+
+    const uint32_t vpp = (out.topology == 1u) ? 1u : (out.topology == 2u ? 2u : 3u);
+    out.scratch_v_stride = 32u + nv * 16u;
+    out.scratch_p_stride = 16u + np * 16u;
+    out.scratch_v_off = 16u;
+    out.scratch_p_off = out.scratch_v_off + out.max_vertices * out.scratch_v_stride;
+    out.scratch_i_off = out.scratch_p_off + out.max_primitives * out.scratch_p_stride;
+    out.scratch_tg_stride = (out.scratch_i_off + out.max_primitives * vpp * 4u + 15u) & ~15u;
+    out.out_vertex_stride = 32u + (nv + np) * 16u;
+}
 
 } // namespace nm::air

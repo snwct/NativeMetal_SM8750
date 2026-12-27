@@ -51,6 +51,7 @@ struct LoweringOptions {
     bool tier2_argbuf = false;
     bool binning_pass = false;
     bool vertex_amplification = false;
+    bool mesh_has_object = false;
     bool capture_nir = false;
     bool capture_disasm = false;
     uint32_t raster_sample_count = 1u;
@@ -204,5 +205,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                         const AirEntryPointMeta &entry,
                                         const LoweringOptions &opts,
                                         void *mesa_ir3_safe_compiler = nullptr);
+
+LoweringResult compile_mesh_passthrough_vs_to_ir3(void *mesa_ir3_compiler,
+                                                  uint32_t chip_id,
+                                                  const NmAirMeshMetadata &mesh_meta,
+                                                  const LoweringOptions &opts,
+                                                  void *mesa_ir3_safe_compiler = nullptr);
 
 } // namespace nm::air

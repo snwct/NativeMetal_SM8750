@@ -8361,12 +8361,212 @@ bool test_m3_p1_3_bf16_convert_and_tex_cmpxchg_ptr(struct ir3_compiler *ir3) {
     return true;
 }
 
+bool test_m3_p2_2_mesh_metadata_layout() {
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Mesh;
+    ep.func_name = "unit_mesh";
+    ep.mesh_info.topology = 3u;
+    ep.mesh_info.max_vertices = 16u;
+    ep.mesh_info.max_primitives = 8u;
+    ep.mesh_info.payload_size = 24u;
+    ep.mesh_info.has_position = true;
+    ep.mesh_info.has_point_size = true;
+    ep.mesh_info.has_primitive_culled = true;
+    AirMeshAttrMeta va0{};
+    va0.attr_index = 0u; va0.is_primitive = false; va0.stage_io_tag = "generated(5colorDv4_Dh)"; va0.type_name = "half4";
+    AirMeshAttrMeta pa0{};
+    pa0.attr_index = 0u; pa0.is_primitive = true; pa0.stage_io_tag = "generated(7primTagj)"; pa0.type_name = "uint"; pa0.interp = AirInterpMode::Flat;
+    AirMeshAttrMeta pa1{};
+    pa1.attr_index = 1u; pa1.is_primitive = true; pa1.stage_io_tag = "user(locn2)"; pa1.type_name = "char";
+    ep.mesh_info.vertex_attrs = {va0};
+    ep.mesh_info.primitive_attrs = {pa0, pa1};
+
+    NmAirMeshMetadata mm{};
+    fill_mesh_metadata_from_entry(ep, mm);
+    if (mm.stage != NM_AIR_STAGE_MESH || mm.topology != 3u || mm.max_vertices != 16u || mm.max_primitives != 8u ||
+        mm.payload_size != 24u || mm.vertex_attr_count != 1u || mm.primitive_attr_count != 2u ||
+        mm.vertex_attrs[0].components != 4u || mm.vertex_attrs[0].bit_size != 16u || mm.vertex_attrs[0].is_float != 1u ||
+        mm.primitive_attrs[0].is_float != 0u || mm.primitive_attrs[0].interp_flat != 1u ||
+        mm.primitive_attrs[1].bit_size != 8u || mm.primitive_attrs[1].is_signed != 1u ||
+        mm.scratch_v_stride != 48u || mm.scratch_p_stride != 48u || mm.out_vertex_stride != 80u) {
+        std::fprintf(stderr, "[FAIL] m3_p2_2 fill_mesh_metadata_from_entry mismatch\n");
+        return false;
+    }
+
+    // Verify NM_AIR_FLAG_MESH_HAS_OBJECT yields a distinct cache key.
+    using namespace nm_test_fixture;
+    const std::vector<uint8_t> mtlb = build_synthetic_mtlb({
+        {"unit_mesh", 1, kBcFcSpecialized, sizeof(kBcFcSpecialized), true},
+    });
+    NmAirCompileRequest r0{};
+    r0.metallib_bytes = mtlb.data();
+    r0.metallib_size = mtlb.size();
+    r0.function_name = "unit_mesh";
+    r0.flags = NM_AIR_FLAG_BINDLESS;
+    NmAirCompileRequest r1 = r0;
+    r1.flags |= NM_AIR_FLAG_MESH_HAS_OBJECT;
+    NmAirCacheKey k0{}, k1{};
+    if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_830, &r0, &k0) != NM_AIR_OK ||
+        nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_830, &r1, &k1) != NM_AIR_OK ||
+        std::memcmp(k0.bytes, k1.bytes, sizeof(k0.bytes)) == 0) {
+        std::fprintf(stderr, "[FAIL] m3_p2_2 NM_AIR_FLAG_MESH_HAS_OBJECT did not change cache key\n");
+        return false;
+    }
+    std::printf("[PASS] m3_p2_2 mesh metadata layout & NM_AIR_FLAG_MESH_HAS_OBJECT cache key\n");
+    return true;
+}
+
+#ifdef NM_AIR_HAS_MESA
+bool test_m3_p2_2_mesh_object_and_passthrough_vs_ir3(struct ir3_compiler *ir3) {
+    // 1. Synthetic Object stage writing payload + calling air.set_threadgroups_per_grid_mesh_properties
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tv3i = mb.t_vec(ti32, 3);
+        const uint32_t tp_pay = mb.t_ptr(ti32, 7);
+        const uint32_t t_mgp_s = mb.t_opaque("struct._mesh_grid_properties_t");
+        const uint32_t tp_mgp = mb.t_ptr(t_mgp_s, 3);
+        const uint32_t set_tg_t = mb.t_fn(tv, {tp_mgp, tv3i});
+        const uint32_t f_set_tg = mb.add_func("air.set_threadgroups_per_grid_mesh_properties", set_tg_t, true);
+        const uint32_t obj_t = mb.t_fn(tv, {tp_pay, tp_mgp});
+        const uint32_t f_obj = mb.add_func("unit_obj_stage", obj_t, false);
+        mb.begin_func_body(f_obj, 1);
+        const auto &oa = mb.mod.functions[f_obj].arg_value_ids;
+        const uint32_t c42 = mb.add_const_int(ti32, 42);
+        const uint32_t c2 = mb.add_const_int(ti32, 2);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t grid = mb.add_const_agg(tv3i, {c2, c1, c1});
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {oa[0], c42}; st.alignment = 4;
+        mb.emit(f_obj, 0, st, false);
+        AirInst cs{}; cs.kind = InstKind::Call; cs.type_id = tv;
+        cs.callee_val_id = mb.mod.functions[f_set_tg].value_id;
+        cs.operands = {oa[1], grid};
+        mb.emit(f_obj, 0, cs, false);
+        AirInst rt{}; rt.kind = InstKind::Ret; rt.type_id = tv;
+        mb.emit(f_obj, 0, rt, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Object;
+        ep.func_val_id = mb.mod.functions[f_obj].value_id;
+        ep.func_name = "unit_obj_stage";
+        ep.mesh_info.payload_size = 16u;
+        AirArgMeta a0{}; a0.arg_index = 0; a0.kind = AirArgKind::Payload; a0.type_size = 16u;
+        AirArgMeta a1{}; a1.arg_index = 1; a1.kind = AirArgKind::MeshGridProperties;
+        ep.inputs = {a0, a1};
+
+        LoweringOptions opts{};
+        opts.bindless = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] m3_p2_2 object stage IR3 failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+    }
+
+    // 2. Synthetic Mesh stage (driven by Object) + passthrough VS (normal + binning)
+    NmAirMeshMetadata mm{};
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv4f = mb.t_vec(tf32, 4);
+        const uint32_t t_mesh_s = mb.t_opaque("struct._mesh_t");
+        const uint32_t tp_mesh = mb.t_ptr(t_mesh_s, 3);
+        const uint32_t tp_pay = mb.t_ptr(ti32, 7);
+        const uint32_t f_pc = mb.add_func("air.set_primitive_count_mesh", mb.t_fn(tv, {tp_mesh, ti32}), true);
+        const uint32_t f_pos = mb.add_func("air.set_position_mesh", mb.t_fn(tv, {tp_mesh, ti32, tv4f}), true);
+        const uint32_t f_vd = mb.add_func("air.set_vertex_data_mesh.v4f32", mb.t_fn(tv, {tp_mesh, ti32, ti32, tv4f}), true);
+        const uint32_t f_pd = mb.add_func("air.set_primitive_data_mesh.i32", mb.t_fn(tv, {tp_mesh, ti32, ti32, ti32}), true);
+        const uint32_t f_ix = mb.add_func("air.set_index_mesh", mb.t_fn(tv, {tp_mesh, ti32, ti32}), true);
+        const uint32_t f_m = mb.add_func("unit_mesh_stage", mb.t_fn(tv, {tp_mesh, tp_pay}), false);
+        mb.begin_func_body(f_m, 1);
+        const auto &ma = mb.mod.functions[f_m].arg_value_ids;
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t cf1 = mb.add_const_float(tf32, 1.0f);
+        const uint32_t v4 = mb.add_const_agg(tv4f, {cf1, cf1, cf1, cf1});
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = ti32; ld.operands = {ma[1]}; ld.alignment = 4;
+        const uint32_t pv = mb.emit(f_m, 0, ld);
+        auto emit_call = [&](uint32_t fidx, std::vector<uint32_t> ops) {
+            AirInst c{}; c.kind = InstKind::Call; c.type_id = tv;
+            c.callee_val_id = mb.mod.functions[fidx].value_id;
+            c.operands = std::move(ops);
+            mb.emit(f_m, 0, c, false);
+        };
+        emit_call(f_pos, {ma[0], c0, v4});
+        emit_call(f_vd, {ma[0], c0, c0, v4});
+        emit_call(f_pd, {ma[0], c0, c0, pv});
+        emit_call(f_ix, {ma[0], c0, c0});
+        emit_call(f_pc, {ma[0], c1});
+        AirInst rt{}; rt.kind = InstKind::Ret; rt.type_id = tv;
+        mb.emit(f_m, 0, rt, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Mesh;
+        ep.func_val_id = mb.mod.functions[f_m].value_id;
+        ep.func_name = "unit_mesh_stage";
+        ep.mesh_info.topology = 3u;
+        ep.mesh_info.max_vertices = 8u;
+        ep.mesh_info.max_primitives = 4u;
+        ep.mesh_info.payload_size = 16u;
+        ep.mesh_info.has_position = true;
+        AirMeshAttrMeta va{}; va.attr_index = 0u; va.is_primitive = false; va.stage_io_tag = "generated(5colorDv4_f)"; va.type_name = "float4";
+        AirMeshAttrMeta pa{}; pa.attr_index = 0u; pa.is_primitive = true; pa.stage_io_tag = "generated(7primTagj)"; pa.type_name = "uint"; pa.interp = AirInterpMode::Flat;
+        ep.mesh_info.vertex_attrs = {va};
+        ep.mesh_info.primitive_attrs = {pa};
+        AirArgMeta a0{}; a0.arg_index = 0; a0.kind = AirArgKind::MeshOutput;
+        AirArgMeta a1{}; a1.arg_index = 1; a1.kind = AirArgKind::Payload; a1.type_size = 16u;
+        ep.inputs = {a0, a1};
+        fill_mesh_metadata_from_entry(ep, mm);
+
+        LoweringOptions opts{};
+        opts.bindless = true;
+        opts.mesh_has_object = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] m3_p2_2 mesh stage IR3 failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+    }
+
+    LoweringOptions vopts{};
+    vopts.bindless = true;
+    LoweringResult vs_norm = compile_mesh_passthrough_vs_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mm, vopts);
+    vopts.binning_pass = true;
+    LoweringResult vs_bin = compile_mesh_passthrough_vs_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mm, vopts);
+    if (vs_norm.status != NM_AIR_OK || vs_norm.ir3_bytes.empty() ||
+        vs_bin.status != NM_AIR_OK || vs_bin.ir3_bytes.empty() ||
+        vs_norm.reflection.vs_pos_regid == NM_AIR_INVALID_REGID) {
+        std::fprintf(stderr, "[FAIL] m3_p2_2 passthrough VS failed: norm=%d (%s) bin=%d (%s)\n",
+                     vs_norm.status, vs_norm.error_detail.c_str(), vs_bin.status, vs_bin.error_detail.c_str());
+        return false;
+    }
+    bool saw_color = false, saw_tag = false;
+    for (const auto &o : vs_norm.meta.outputs) {
+        if (std::strcmp(o.name, "generated(5colorDv4_f)") == 0) saw_color = true;
+        if (std::strcmp(o.name, "generated(7primTagj)") == 0) saw_tag = true;
+    }
+    if (!saw_color || !saw_tag) {
+        std::fprintf(stderr, "[FAIL] m3_p2_2 passthrough VS missing expected io_tags (color=%d tag=%d)\n",
+                     (int)saw_color, (int)saw_tag);
+        return false;
+    }
+    std::printf("[PASS] m3_p2_2 object stage + mesh stage + passthrough VS (normal & binning) IR3 compile\n");
+    return true;
+}
+#endif
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     int failures = 0;
     if (!test_sha256_two_part_parity()) ++failures;
     if (!test_fc_cache_and_v12_cache_key_guards()) ++failures;
     if (!test_air_constant_metadata_and_refl_struct()) ++failures;
+    if (!test_m3_p2_2_mesh_metadata_layout()) ++failures;
     std::printf("test_air_v6_unit (non-Mesa subset): failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
 #else
@@ -8713,6 +8913,8 @@ int main() {
     if (!test_v118_fp16_ftz_div_widening(ir3)) ++failures;
     if (!test_v122_vs_vertex_input_float_vs_int_reflection(ir3)) ++failures;
     if (!test_m3_p1_3_bf16_convert_and_tex_cmpxchg_ptr(ir3)) ++failures;
+    if (!test_m3_p2_2_mesh_metadata_layout()) ++failures;
+    if (!test_m3_p2_2_mesh_object_and_passthrough_vs_ir3(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
