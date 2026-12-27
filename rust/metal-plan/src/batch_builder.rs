@@ -6013,7 +6013,10 @@ impl CommandPlan {
                         // cleanly auto-downgrade to SYSMEM when GMEM budget overflows.
                         // Why this pass ends up in SYSMEM, for refusal messages further down.
                         let mut sysmem_reason: &'static str = "sysmem requested by the encoder";
-                        if rp.render_mode == RenderMode::Gmem {
+                        if pl.color_count == 0 && pl.has_depth_stencil == 0 {
+                            sysmem_reason = "zero-attachment render pass requires sysmem";
+                            pl.render_mode = RenderMode::Sysmem as u32;
+                        } else if rp.render_mode == RenderMode::Gmem {
                             let has_feedback =
                                 has_pass_flag(pass_flags, pass_id, PASS_FLAG_SELF_FEEDBACK);
                             let check_refs: Vec<GmemAttachmentCheck<'_>> =

@@ -33307,12 +33307,26 @@ static inline uint32_t nm_v2_pack_sample_positions(const MTLSamplePosition *posi
         rp.stencil_flags |= depthUbwcSliceFlags;
     }
 
-    if ((activeColorCount == 0 && rp.has_depth_stencil == 0) || derivedWidth == 0 || derivedHeight == 0) {
+    if (derivedWidth == 0 || derivedHeight == 0) {
         NMV2_LOCK(self) {
             _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                   @"render pass requires at least one color or depth attachment with non-zero size");
+                                   @"render pass requires non-zero render target dimensions");
         }
         return nil;
+    }
+    if (activeColorCount == 0 && rp.has_depth_stencil == 0) {
+        const NSUInteger defSc = desc.defaultRasterSampleCount ? desc.defaultRasterSampleCount : 1u;
+        if (defSc != 1u && defSc != 2u && defSc != 4u) {
+            NMV2_LOCK(self) {
+                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                       @"defaultRasterSampleCount only supports 1, 2, or 4");
+            }
+            return nil;
+        }
+        const uint32_t passChipId = nm_v2_state_chip_id(nm_v2_cb_device_state(self));
+        passApiSampleCount = (uint32_t)defSc;
+        passSampleCount = (uint32_t)nm_v2_effective_sample_count(defSc, passChipId);
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
     }
     rp.render_width = derivedWidth;
     rp.render_height = derivedHeight;
@@ -44039,7 +44053,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsPipelineLibraries { return NO; }
 - (BOOL)supportsLargeFramebufferConfigs { return YES; }
 - (BOOL)isLargeMRTSupported { return YES; }
-- (BOOL)supportsRenderPassWithoutRenderTarget { return NO; }
+- (BOOL)supportsRenderPassWithoutRenderTarget { return YES; }
 - (BOOL)supportsLayeredRendering { return YES; }
 - (BOOL)supportsFragmentOnlyEncoders { return NO; }
 - (BOOL)supportsDepthBoundsTesting { return YES; }

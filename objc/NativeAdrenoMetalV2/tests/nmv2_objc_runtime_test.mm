@@ -2666,6 +2666,7 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMSAADepthResolveFilter")));
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMSAAStencilResolve")));
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMSAAStencilResolveFilter")));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsRenderPassWithoutRenderTarget")));
     {
         MTLSamplerDescriptor *csd = [[MTLSamplerDescriptor alloc] init];
         csd.sAddressMode = MTLSamplerAddressModeClampToBorderColor;

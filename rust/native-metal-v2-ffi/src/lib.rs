@@ -6552,9 +6552,11 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
                 clear_value: a.clear_value,
             };
         }
-        if active_colors == 0 && d.has_depth_stencil == 0 {
-            return NM_V2_ERR_INVALID_ARG;
-        }
+        let render_mode = if active_colors == 0 && d.has_depth_stencil == 0 {
+            RenderMode::Sysmem
+        } else {
+            render_mode
+        };
         let depth_stencil_attachment = if d.has_depth_stencil != 0 {
             let ds = d.depth_stencil;
             if ds.token_id == 0 {

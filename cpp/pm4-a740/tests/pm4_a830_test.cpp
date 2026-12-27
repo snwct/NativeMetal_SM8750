@@ -6920,6 +6920,78 @@ void test_a830_custom_border_color_base() {
     std::printf("PASS: test_a830_custom_border_color_base\n");
 }
 
+void test_a830_render_pass_without_render_target() {
+    constexpr uint64_t kGen = 1ULL;
+    NmPm4EmitConfig cfg{};
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+    cfg.max_dwords_per_ib = 16384u;
+    cfg.max_bo_refs_per_ib = 256u;
+    cfg.max_relocs_per_ib = 1024u;
+
+    for (uint32_t sc : {1u, 4u}) {
+        NmRenderPassBeginPayload rp{};
+        rp.render_width = 32u;
+        rp.render_height = 32u;
+        rp.color_count = 0u;
+        rp.has_depth_stencil = 0u;
+        rp.sample_count = sc;
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+
+        std::vector<uint8_t> payload(sizeof(rp));
+        std::memcpy(payload.data(), &rp, sizeof(rp));
+
+        NmCommandRecord c_beg{};
+        c_beg.opcode = NM_CMD_BEGIN_PASS;
+        c_beg.inline_args[0] = 1ULL;
+        c_beg.payload_offset = 0u;
+        c_beg.payload_bytes = sizeof(rp);
+
+        NmCommandRecord c_end{};
+        c_end.opcode = NM_CMD_END_PASS;
+        c_end.inline_args[0] = 1ULL;
+
+        const auto batch = build_batch(kGen, {c_beg, c_end}, {}, {}, {}, payload);
+        NmPm4SegmentedResult out{};
+        assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &out) == NM_EMIT_OK);
+        assert(out.word_count > 0u);
+
+        uint32_t mrt_zero_hits = 0u;
+        uint32_t ras_msaa_hits = 0u;
+        const uint32_t exp_msaa = (sc == 4u) ? MSAA_FOUR : MSAA_ONE;
+        for (uint32_t i = 0u; i < out.word_count;) {
+            const uint32_t h = out.words[i];
+            if ((h >> 28u) == 4u) {
+                const uint32_t cnt = h & 0x7Fu;
+                const uint32_t reg = (h >> 8u) & 0x3FFFFu;
+                for (uint32_t k = 0u; k < cnt && (i + 1u + k) < out.word_count; ++k) {
+                    const uint32_t r = reg + k;
+                    const uint32_t v = out.words[i + 1u + k];
+                    if (r == REG_A6XX_RB_PS_MRT_CNTL && v == 0u) ++mrt_zero_hits;
+                    if (r == REG_A6XX_RB_RAS_MSAA_CNTL && (v & 0x7u) == exp_msaa) ++ras_msaa_hits;
+                }
+                i += 1u + cnt;
+            } else if ((h >> 28u) == 7u) {
+                const uint32_t cnt = h & 0x7FFFu;
+                const uint32_t op = (h >> 16u) & 0x7Fu;
+                if (op == CP_CONTEXT_REG_BUNCH && cnt >= 2u) {
+                    for (uint32_t k = 0u; k + 1u < cnt && (i + 2u + k) < out.word_count; k += 2u) {
+                        const uint32_t r = out.words[i + 1u + k];
+                        const uint32_t v = out.words[i + 2u + k];
+                        if (r == REG_A6XX_RB_PS_MRT_CNTL && v == 0u) ++mrt_zero_hits;
+                        if (r == REG_A6XX_RB_RAS_MSAA_CNTL && (v & 0x7u) == exp_msaa) ++ras_msaa_hits;
+                    }
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        assert(mrt_zero_hits >= 1u && ras_msaa_hits >= 1u);
+        nm_pm4_a740_result_free(&out);
+    }
+    std::printf("PASS: test_a830_render_pass_without_render_target\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6953,6 +7025,7 @@ int main(int argc, char **argv) {
     test_a830_programmable_sample_positions();
     test_a830_depth_bounds_testing();
     test_a830_custom_border_color_base();
+    test_a830_render_pass_without_render_target();
     std::printf("PASS: pm4_a830_test (all Phase 2 + Phase 3 + Phase 4A + Phase 4B + Phase 5 + Pre-PR OPT-C/clip/concurrent-resolve/fast-chain Gen8 assertions passed)\n");
     return 0;
 }
