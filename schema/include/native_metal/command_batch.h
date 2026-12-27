@@ -60,6 +60,7 @@ enum NmCommandOpcode {
     NM_CMD_SET_DEPTH_BIAS             = 54,
     NM_CMD_SET_VISIBILITY_RESULT      = 55,
     NM_CMD_EXECUTE_INDIRECT_IB2       = 56,
+    NM_CMD_SET_SAMPLE_POSITIONS       = 57,
 };
 
 /* Inline flag bits in high 32 bits of NM_CMD_EXECUTE_INDIRECT_IB2 (`inline_args[1] >> 32`). */

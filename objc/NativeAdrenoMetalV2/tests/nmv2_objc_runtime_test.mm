@@ -352,7 +352,6 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     const char *const unsupported[] = {
         "supportsTessellation", "supportsIndirectTessellation", "supportsRaytracing", "supportsMeshShaders",
         "supportsSparseTextures", "supportsSparseHeaps", "supportsPlacementSparse",
-        "areProgrammableSamplePositionsSupported",
     };
     for (const char *name : unsupported) {
         if (getBool(name)) {
@@ -376,6 +375,9 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     NMV2_CAP_CHECK(getBool("supportsPullModelInterpolation"));
     NMV2_CAP_CHECK(getBool("supportsGFXIndirectCommandBuffers"));
     NMV2_CAP_CHECK(getBool("supportsCMPIndirectCommandBuffers"));
+    NMV2_CAP_CHECK(getBool("areProgrammableSamplePositionsSupported"));
+    NMV2_CAP_CHECK(getBool("supportsProgrammableSamplePositions"));
+    NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("maxCustomSamplePositions")) == 4);
     NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == 2048);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceTextureAlignmentBytes")) == 16);

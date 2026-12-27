@@ -32218,6 +32218,20 @@ static BOOL nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
     return YES;
 }
 
+static inline uint32_t nm_v2_pack_sample_positions(const MTLSamplePosition *positions, NSUInteger count) {
+    uint32_t packed = 0u;
+    if (!positions) return 0u;
+    const NSUInteger n = (count > 4u) ? 4u : count;
+    for (NSUInteger i = 0u; i < n; ++i) {
+        int qx = (int)lrintf(positions[i].x * 16.0f);
+        int qy = (int)lrintf(positions[i].y * 16.0f);
+        if (qx < 0) qx = 0; else if (qx > 15) qx = 15;
+        if (qy < 0) qy = 0; else if (qy > 15) qy = 15;
+        packed |= (((uint32_t)qx & 0xFu) | (((uint32_t)qy & 0xFu) << 4u)) << (i * 8u);
+    }
+    return packed;
+}
+
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
     NM_CPUPROF_SCOPE(kNmProfRenderEnc);
     if (!desc || !_batch) {
@@ -33384,6 +33398,15 @@ static BOOL nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
     }
     _hasGpuCommands = YES;
     _inRenderPass = YES;
+    {
+        const NSUInteger spCnt = [desc getSamplePositions:NULL count:0];
+        if (spCnt == 1u || spCnt == 2u || spCnt == 4u) {
+            MTLSamplePosition sp[4]{};
+            [desc getSamplePositions:sp count:spCnt];
+            (void)nm_v2_batch_set_sample_positions(
+                _batch, (uint32_t)spCnt, nm_v2_pack_sample_positions(sp, spCnt));
+        }
+    }
     [self _beginActiveRenderEncoder];
     _gpuUboStageCacheCount = 0u;
 
@@ -42372,7 +42395,16 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)setSampleCoverageInvert:(BOOL)invert { (void)invert; }
 - (void)setSampleCoverage:(float)coverage invert:(BOOL)invert { (void)coverage; (void)invert; }
 - (void)setSampleMask:(NSUInteger)mask { (void)mask; }
-- (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count { (void)positions; (void)count; }
+- (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+    if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+    if (!positions || count == 0u) {
+        (void)nm_v2_batch_set_sample_positions(_cmdBuf->_batch, 0u, 0u);
+    } else if (count == 1u || count == 2u || count == 4u) {
+        (void)nm_v2_batch_set_sample_positions(
+            _cmdBuf->_batch, (uint32_t)count, nm_v2_pack_sample_positions(positions, count));
+    }
+}
 - (void)setDepthStencilWriteDisabled:(BOOL)disabled { (void)disabled; }
 @end
 
@@ -42818,7 +42850,15 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)setSampleCoverageInvert:(BOOL)invert { (void)invert; }
 - (void)setSampleCoverage:(float)coverage invert:(BOOL)invert { (void)coverage; (void)invert; }
 - (void)setSampleMask:(NSUInteger)mask { (void)mask; }
-- (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count { (void)positions; (void)count; }
+- (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count {
+    if (!positions || count == 0u) {
+        [self _push:^(NMV2RenderCommandEncoder *e) { [e setSamplePositions:NULL count:0]; }];
+    } else if (count == 1u || count == 2u || count == 4u) {
+        struct { MTLSamplePosition p[4]; } copy{};
+        for (NSUInteger i = 0u; i < count; ++i) copy.p[i] = positions[i];
+        [self _push:^(NMV2RenderCommandEncoder *e) { [e setSamplePositions:copy.p count:count]; }];
+    }
+}
 - (void)setDepthStencilWriteDisabled:(BOOL)disabled { (void)disabled; }
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
                  atSampleIndex:(NSUInteger)sampleIndex
@@ -43692,7 +43732,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (NSUInteger)maxVertexAmplificationCount { return 1; }
 - (NSUInteger)maxVertexAmplificationFactor { return 1; }
 - (NSUInteger)maxTessellationFactor { return 0; }
-- (NSUInteger)maxCustomSamplePositions { return 0; }
+- (NSUInteger)maxCustomSamplePositions { return 4; }
 - (float)maxLineWidth { return 1.0f; }
 - (float)maxPointSize { return 511.0f; }
 - (NSUInteger)commandQueueLimit { return 64; }
@@ -43805,7 +43845,8 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsSparseHeaps { return NO; }
 - (BOOL)supportsPlacementSparse { return NO; }
 - (BOOL)supportsRasterOrderGroups { return YES; }
-- (BOOL)areProgrammableSamplePositionsSupported { return NO; }
+- (BOOL)areProgrammableSamplePositionsSupported { return YES; }
+- (BOOL)supportsProgrammableSamplePositions { return YES; }
 - (BOOL)supportsVariableRateRasterization { return NO; }
 - (BOOL)areWritableHeapsEnabled { return NO; }
 - (BOOL)areGPUAssertionsEnabled { return NO; }

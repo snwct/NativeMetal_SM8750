@@ -1230,6 +1230,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
                 case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
                 case NM_CMD_SET_DEPTH_BIAS:
+                case NM_CMD_SET_SAMPLE_POSITIONS:
                 case NM_CMD_SET_VISIBILITY_RESULT:
                     is_3d_op = true;
                     break;
@@ -2139,6 +2140,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_SET_VERTEX_BUFFERS: return 200u;
             case NM_CMD_SET_DEPTH_STENCIL_STATE: return 24u;
             case NM_CMD_SET_DEPTH_BIAS: return 16u;
+            case NM_CMD_SET_SAMPLE_POSITIONS: return 20u;
             case NM_CMD_SET_VISIBILITY_RESULT: return 16u;
             case NM_CMD_SET_BLEND_COLOR: return 8u;
             case NM_CMD_SET_GRAPHICS_CONSTANTS:
@@ -2956,6 +2958,36 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     pstate.last_pipe_valid = false;
                 }
                 return rs;
+            }
+            case NM_CMD_SET_SAMPLE_POSITIONS: {
+                if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                const uint32_t sp_count = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
+                const uint32_t sp_packed = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+                if (sp_count != 0u && sp_count != 1u && sp_count != 2u && sp_count != 4u) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
+                const bool en = (sp_count > 0u);
+                if (!record_only) {
+                    rs = dst_writer.ensure_budget(20, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    if (rs != NM_EMIT_OK) return rs;
+                }
+                rs = dst_writer.emit_reg32(GRAS_SC_MSAA_SAMPLE_POS_CNTL(A7XX, .location_enable = en));
+                if (rs != NM_EMIT_OK) return rs;
+                rs = dst_writer.emit_reg32(A6XX_RB_MSAA_SAMPLE_POS_CNTL(.location_enable = en));
+                if (rs != NM_EMIT_OK) return rs;
+                rs = dst_writer.emit_reg32(TPL1_MSAA_SAMPLE_POS_CNTL(A7XX, .location_enable = en));
+                if (rs != NM_EMIT_OK || !en) return rs;
+                rs = dst_writer.emit_reg32(GRAS_SC_PROGRAMMABLE_MSAA_POS_0(A7XX, .dword = sp_packed));
+                if (rs != NM_EMIT_OK) return rs;
+                rs = dst_writer.emit_reg32(GRAS_SC_PROGRAMMABLE_MSAA_POS_1(A7XX, .dword = 0u));
+                if (rs != NM_EMIT_OK) return rs;
+                rs = dst_writer.emit_reg32(A6XX_RB_PROGRAMMABLE_MSAA_POS_0(.dword = sp_packed));
+                if (rs != NM_EMIT_OK) return rs;
+                rs = dst_writer.emit_reg32(A6XX_RB_PROGRAMMABLE_MSAA_POS_1(.dword = 0u));
+                if (rs != NM_EMIT_OK) return rs;
+                rs = dst_writer.emit_reg32(TPL1_PROGRAMMABLE_MSAA_POS_0(A7XX, .dword = sp_packed));
+                if (rs != NM_EMIT_OK) return rs;
+                return dst_writer.emit_reg32(TPL1_PROGRAMMABLE_MSAA_POS_1(A7XX, .dword = 0u));
             }
             case NM_CMD_SET_VISIBILITY_RESULT: {
                 if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -4233,6 +4265,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         case NM_CMD_SET_VERTEX_BUFFERS:
                                         case NM_CMD_SET_DEPTH_STENCIL_STATE:
                                         case NM_CMD_SET_DEPTH_BIAS:
+                                        case NM_CMD_SET_SAMPLE_POSITIONS:
                                         case NM_CMD_SET_BLEND_COLOR:
                                         case NM_CMD_SET_GRAPHICS_CONSTANTS:
                                         case NM_CMD_SET_GRAPHICS_BINDLESS:
@@ -5684,6 +5717,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         case NM_CMD_SET_VERTEX_BUFFERS:
                                         case NM_CMD_SET_DEPTH_STENCIL_STATE:
                                         case NM_CMD_SET_DEPTH_BIAS:
+                                        case NM_CMD_SET_SAMPLE_POSITIONS:
                                         case NM_CMD_SET_VISIBILITY_RESULT:
                                         case NM_CMD_SET_BLEND_COLOR:
                                         case NM_CMD_SET_GRAPHICS_CONSTANTS:
@@ -7979,6 +8013,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_SET_VERTEX_BUFFERS:
             case NM_CMD_SET_DEPTH_STENCIL_STATE:
             case NM_CMD_SET_DEPTH_BIAS:
+            case NM_CMD_SET_SAMPLE_POSITIONS:
             case NM_CMD_SET_VISIBILITY_RESULT:
             case NM_CMD_SET_BLEND_COLOR:
             case NM_CMD_SET_GRAPHICS_CONSTANTS:

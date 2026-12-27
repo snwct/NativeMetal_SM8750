@@ -6705,6 +6705,84 @@ void test_a830_icb_execute_indirect_ib2_and_templates() {
     std::printf("PASS: test_a830_icb_execute_indirect_ib2_and_templates\n");
 }
 
+void test_a830_programmable_sample_positions() {
+    constexpr uint64_t kGen = 1ULL;
+    NmPm4EmitConfig cfg{};
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+    cfg.max_dwords_per_ib = 16384u;
+    cfg.max_bo_refs_per_ib = 256u;
+    cfg.max_relocs_per_ib = 1024u;
+
+    std::vector<NmResourceDescriptor> res_list;
+    res_list.push_back(make_res(2001ULL, NM_RES_TEXTURE_2D, 0x173000000ULL, 64u * 64u * 4u, kGen));
+
+    NmRenderPassBeginPayload rp{};
+    rp.render_mode = NM_RENDER_MODE_SYSMEM;
+    rp.render_width = 64u;
+    rp.render_height = 64u;
+    rp.color_count = 1u;
+    rp.sample_count = 1u;
+    rp.colors[0].va = 0x173000000ULL;
+    rp.colors[0].size_bytes = 64u * 64u * 4u;
+    rp.colors[0].width = 64u;
+    rp.colors[0].height = 64u;
+    rp.colors[0].stride_bytes = 64u * 4u;
+    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    rp.colors[0].layout = NM_LAYOUT_LINEAR;
+    rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+    rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+
+    std::vector<uint8_t> pl;
+    NmCommandRecord bp{}, sp_on{}, sp_off{}, ep{};
+    bp.opcode = NM_CMD_BEGIN_PASS; bp.pass_id = 1u; bp.inline_args[0] = 1u;
+    bp.resource_start = 0u; bp.resource_count = 1u;
+    append_payload(pl, &rp, sizeof(rp), &bp.payload_offset, &bp.payload_bytes);
+
+    constexpr uint32_t kPacked = 0xEE2E2222u;
+    sp_on.opcode = NM_CMD_SET_SAMPLE_POSITIONS; sp_on.pass_id = 1u;
+    sp_on.inline_args[0] = 4u;
+    sp_on.inline_args[1] = kPacked;
+
+    sp_off.opcode = NM_CMD_SET_SAMPLE_POSITIONS; sp_off.pass_id = 1u;
+    sp_off.inline_args[0] = 0u;
+    sp_off.inline_args[1] = 0u;
+
+    ep.opcode = NM_CMD_END_PASS; ep.pass_id = 1u; ep.inline_args[0] = 1u;
+
+    const auto batch = build_batch(kGen, {bp, sp_on, sp_off, ep}, res_list, {}, {}, pl);
+    NmPm4SegmentedResult out{};
+    assert(nm_pm4_a830_emit_batch(batch.data(), batch.size(), kGen, &cfg, &out) == NM_EMIT_OK);
+
+    const uint32_t gras_cntl = GRAS_SC_MSAA_SAMPLE_POS_CNTL(A8XX, .location_enable = true).reg;
+    const uint32_t rb_cntl = A6XX_RB_MSAA_SAMPLE_POS_CNTL(.location_enable = true).reg;
+    const uint32_t gras_pos0 = GRAS_SC_PROGRAMMABLE_MSAA_POS_0(A8XX, .dword = 0u).reg;
+    const uint32_t rb_pos0 = A6XX_RB_PROGRAMMABLE_MSAA_POS_0(.dword = 0u).reg;
+    uint32_t gras_en = 0u, rb_en = 0u, gras_p0_hit = 0u, rb_p0_hit = 0u;
+    for (uint32_t i = 0u; i < out.word_count;) {
+        const uint32_t h = out.words[i];
+        if ((h >> 28u) == 4u) {
+            const uint32_t cnt = h & 0x7Fu;
+            const uint32_t reg = (h >> 8u) & 0x3FFFFu;
+            for (uint32_t k = 0u; k < cnt && (i + 1u + k) < out.word_count; ++k) {
+                const uint32_t r = reg + k;
+                const uint32_t v = out.words[i + 1u + k];
+                if (r == gras_cntl && (v & 2u)) ++gras_en;
+                if (r == rb_cntl && (v & 2u)) ++rb_en;
+                if (r == gras_pos0 && v == kPacked) ++gras_p0_hit;
+                if (r == rb_pos0 && v == kPacked) ++rb_p0_hit;
+            }
+            i += 1u + cnt;
+        } else if ((h >> 28u) == 7u) {
+            i += 1u + (h & 0x7FFFu);
+        } else {
+            ++i;
+        }
+    }
+    assert(gras_en >= 1u && rb_en >= 1u && gras_p0_hit == 1u && rb_p0_hit == 1u);
+    nm_pm4_a740_result_free(&out);
+    std::printf("PASS: test_a830_programmable_sample_positions\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6735,6 +6813,7 @@ int main(int argc, char **argv) {
     test_a830_round2_blit_gmem_sync_and_generic_clear();
     test_a830_srgb_blit_copy_preserves_raw_bits();
     test_a830_icb_execute_indirect_ib2_and_templates();
+    test_a830_programmable_sample_positions();
     std::printf("PASS: pm4_a830_test (all Phase 2 + Phase 3 + Phase 4A + Phase 4B + Phase 5 + Pre-PR OPT-C/clip/concurrent-resolve/fast-chain Gen8 assertions passed)\n");
     return 0;
 }

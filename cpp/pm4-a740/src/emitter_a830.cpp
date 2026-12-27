@@ -1620,6 +1620,17 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                 return NM_EMIT_OK;
             }
 
+            case NM_CMD_SET_SAMPLE_POSITIONS: {
+                if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                const uint32_t sp_count = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
+                const uint32_t sp_packed = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+                if (!record_only) {
+                    rs = dst_writer.ensure_budget(16u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                    if (rs != NM_EMIT_OK) return rs;
+                }
+                return emit_sample_positions_state(dst_writer, sp_count, sp_packed);
+            }
+
             case NM_CMD_SET_BLEND_COLOR: {
                 if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
                 if (ps.binning_only) return NM_EMIT_OK;
@@ -2388,6 +2399,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                     op == NM_CMD_BARRIER || op == NM_CMD_WRITE_TIMESTAMP ||
                                     op == NM_CMD_PRESENT_SCANOUT ||
                                     op == NM_CMD_EXECUTE_INDIRECT_IB2 ||
+                                    op == NM_CMD_SET_SAMPLE_POSITIONS ||
                                     (op == NM_CMD_SET_VISIBILITY_RESULT &&
                                      commands[j].inline_args[0] != NM_VISIBILITY_RESULT_DISABLED)) {
                                     return true;
@@ -3051,6 +3063,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                     case NM_CMD_SET_VERTEX_BUFFERS:
                                     case NM_CMD_SET_DEPTH_STENCIL_STATE:
                                     case NM_CMD_SET_DEPTH_BIAS:
+                                    case NM_CMD_SET_SAMPLE_POSITIONS:
                                     case NM_CMD_SET_VISIBILITY_RESULT:
                                     case NM_CMD_SET_BLEND_COLOR:
                                     case NM_CMD_SET_GRAPHICS_CONSTANTS:
@@ -3926,6 +3939,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
             case NM_CMD_SET_VERTEX_BUFFERS:
             case NM_CMD_SET_DEPTH_STENCIL_STATE:
             case NM_CMD_SET_DEPTH_BIAS:
+            case NM_CMD_SET_SAMPLE_POSITIONS:
             case NM_CMD_SET_BLEND_COLOR:
             case NM_CMD_SET_GRAPHICS_BINDLESS:
             case NM_CMD_SET_FS_PREFETCH:

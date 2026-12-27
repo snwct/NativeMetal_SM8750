@@ -3421,6 +3421,25 @@ NmEmitStatus emit_blend_color_state(Gen8IbWriter &writer, float r, float g, floa
     return writer.emit_pkt4(r_reg.reg, rgba, 4u);
 }
 
+NmEmitStatus emit_sample_positions_state(Gen8IbWriter &writer, uint32_t count, uint32_t packed_xy) {
+    if (count != 0u && count != 1u && count != 2u && count != 4u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const bool enable = (count > 0u);
+    NmEmitStatus st = writer.emit_reg32(GRAS_SC_MSAA_SAMPLE_POS_CNTL(A8XX, .location_enable = enable));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_RB_MSAA_SAMPLE_POS_CNTL(.location_enable = enable));
+    if (st != NM_EMIT_OK) return st;
+    if (!enable) return NM_EMIT_OK;
+    st = writer.emit_reg32(GRAS_SC_PROGRAMMABLE_MSAA_POS_0(A8XX, .dword = packed_xy));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(GRAS_SC_PROGRAMMABLE_MSAA_POS_1(A8XX, .dword = 0u));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_RB_PROGRAMMABLE_MSAA_POS_0(.dword = packed_xy));
+    if (st != NM_EMIT_OK) return st;
+    return writer.emit_reg32(A6XX_RB_PROGRAMMABLE_MSAA_POS_1(.dword = 0u));
+}
+
 NmEmitStatus emit_metal_default_dynamic_state(Gen8IbWriter &writer, uint32_t render_w,
                                               uint32_t render_h, uint32_t reset_mask) {
     NmEmitStatus st = NM_EMIT_OK;

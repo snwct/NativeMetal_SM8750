@@ -1217,6 +1217,8 @@ int32_t nm_v2_batch_barrier_scoped(NmV2CommandBatch *batch, uint32_t flush_cache
 /* Phase 3 Layer 8A: Depth Bias / Depth Clip Mode + Buffer <-> Texture Blit Copies. */
 int32_t nm_v2_batch_set_depth_bias(NmV2CommandBatch *batch, float depth_bias, float slope_scale,
                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags);
+int32_t nm_v2_batch_set_sample_positions(NmV2CommandBatch *batch, uint32_t count,
+                                         uint32_t packed_xy);
 int32_t nm_v2_batch_blit_copy_buffer_to_texture(NmV2CommandBatch *batch,
                                                 uint64_t src_id, uint32_t src_gen,
                                                 uint16_t src_kind, uint16_t src_flags,

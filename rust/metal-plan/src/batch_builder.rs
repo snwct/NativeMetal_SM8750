@@ -405,6 +405,10 @@ pub(crate) enum PlannedOp {
         depth_clip_clamp: bool,
         flags: u32,
     },
+    SetSamplePositions {
+        count: u32,
+        packed_xy: u32,
+    },
     SetVisibilityResult {
         mode: VisibilityResultMode,
         offset: u64,
@@ -1202,6 +1206,7 @@ impl CommandPlan {
                 op @ (PlannedOp::SetViewportScissor { .. }
                 | PlannedOp::SetDepthStencilState { .. }
                 | PlannedOp::SetDepthBias { .. }
+                | PlannedOp::SetSamplePositions { .. }
                 | PlannedOp::SetVisibilityResult { .. }
                 | PlannedOp::SetBlendColor { .. }
                 | PlannedOp::SetGraphicsConstantsIndirect { .. }
@@ -2525,6 +2530,17 @@ impl CommandPlan {
     }
 
     /// Phase 3 Layer 8A: Dynamic polygon depth bias (`GRAS_SU_POLY_OFFSET_*`) and depth clip/clamp mode.
+    pub fn set_sample_positions(&mut self, count: u32, packed_xy: u32) -> Result<(), PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if count != 0 && count != 1 && count != 2 && count != 4 {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        self.ops.push(PlannedOp::SetSamplePositions { count, packed_xy });
+        Ok(())
+    }
+
     pub fn set_depth_bias(
         &mut self,
         depth_bias: f32,
@@ -7014,6 +7030,21 @@ impl CommandPlan {
                         ],
                     });
                 }
+                PlannedOp::SetSamplePositions { count, packed_xy } => {
+                    if cur_pass_id == 0 {
+                        return Err(PlanError::PassNotOpen);
+                    }
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::SetSamplePositions as u16,
+                        flags: base_flags,
+                        pass_id: cur_pass_id,
+                        resource_start: 0,
+                        resource_count: 0,
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [u64::from(count), u64::from(packed_xy), 0, 0, 0],
+                    });
+                }
                 PlannedOp::SetVisibilityResult { mode, offset } => {
                     if cur_pass_id == 0 {
                         return Err(PlanError::PassNotOpen);
@@ -10830,6 +10861,7 @@ fn pass_has_sync_or_non_render_op(ops: &[PlannedOp]) -> bool {
                 | PlannedOp::WaitEvent { .. }
                 | PlannedOp::WriteTimestamp { .. }
                 | PlannedOp::ExecuteIndirectIb2 { .. }
+                | PlannedOp::SetSamplePositions { .. }
                 | PlannedOp::FenceDep(_)
         )
     })
@@ -11052,6 +11084,9 @@ fn estimate_fused_gmem_ib_budget(
             PlannedOp::SetDepthBias { .. } => {
                 body_words = body_words.saturating_add(16);
                 reset_bias = true;
+            }
+            PlannedOp::SetSamplePositions { .. } => {
+                body_words = body_words.saturating_add(16);
             }
             PlannedOp::SetVisibilityResult { .. } => {}
             PlannedOp::SetBlendColor { .. } => {

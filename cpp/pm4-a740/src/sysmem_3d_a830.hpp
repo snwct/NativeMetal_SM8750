@@ -89,6 +89,8 @@ NmEmitStatus emit_depth_bias_state(Gen8IbWriter &writer, float depth_bias, float
 
 NmEmitStatus emit_blend_color_state(Gen8IbWriter &writer, float r, float g, float b, float a);
 
+NmEmitStatus emit_sample_positions_state(Gen8IbWriter &writer, uint32_t count, uint32_t packed_xy);
+
 NmEmitStatus emit_metal_default_dynamic_state(Gen8IbWriter &writer, uint32_t render_w,
                                               uint32_t render_h,
                                               uint32_t reset_mask = NM_DYN_RESET_ALL);
