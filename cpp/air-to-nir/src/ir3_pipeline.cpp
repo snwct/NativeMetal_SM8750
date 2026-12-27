@@ -6157,6 +6157,8 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
                             case nir_intrinsic_load_barycentric_pixel:
                             case nir_intrinsic_load_barycentric_centroid:
                             case nir_intrinsic_load_barycentric_sample:
+                            case nir_intrinsic_load_barycentric_at_sample:
+                            case nir_intrinsic_load_barycentric_at_offset:
                                 break;
                             case nir_intrinsic_store_deref: {
                                 nir_deref_instr *d = nir_src_as_deref(intr->src[0]);

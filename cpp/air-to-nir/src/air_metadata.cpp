@@ -266,6 +266,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::ViewportIndex;
         } else if (key == "air.primitive_id") {
             arg.kind = AirArgKind::PrimitiveId;
+        } else if (key == "air.barycentric_coord") {
+            arg.kind = AirArgKind::BarycentricCoord;
+        } else if (key == "air.interpolation_function") {
+            arg.is_pull_interpolant = true;
         } else if (key == "air.render_target") {
             arg.kind = AirArgKind::RenderTargetInput;
             uint32_t gvid = UINT32_MAX;
@@ -362,7 +366,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
     }
     if (saw_air_sample) {
         if (arg.kind == AirArgKind::FragmentInput || arg.kind == AirArgKind::Position ||
-            arg.kind == AirArgKind::RenderTargetInput) {
+            arg.kind == AirArgKind::RenderTargetInput || arg.kind == AirArgKind::BarycentricCoord) {
             arg.sample_interp = true;
         } else {
             arg.access |= 1u;

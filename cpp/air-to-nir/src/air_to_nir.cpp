@@ -39,6 +39,7 @@ enum class PtrKind : uint8_t {
     PredicatedOff,
     GlobalAddr, // 64-bit GPU virtual address or Tier-2 bindless gpuResourceID loaded from memory
     BufferArray, // Metal array<device T*, N> / array_ref<T> [[buffer(loc)]] spanning loc..loc+N-1
+    PullInterpolant, // Metal interpolant<T, ...> [[stage_in]] pull-model varying handle
 };
 
 static const char *ptr_kind_name(PtrKind k) {
@@ -61,6 +62,7 @@ static const char *ptr_kind_name(PtrKind k) {
         case PtrKind::PredicatedOff: return "PredicatedOff";
         case PtrKind::GlobalAddr: return "GlobalAddr";
         case PtrKind::BufferArray: return "BufferArray";
+        case PtrKind::PullInterpolant: return "PullInterpolant";
     }
     return "Unknown";
 }
@@ -3939,6 +3941,13 @@ private:
                 if (starts_with(arg.stage_io_tag, "user(") || starts_with(arg.stage_io_tag, "generated(")) {
                     meta_.input_name_by_slot[vslot] = arg.stage_io_tag;
                 }
+                if (arg.is_pull_interpolant) {
+                    av.is_ptr = true;
+                    av.ptr.kind = PtrKind::PullInterpolant;
+                    av.ptr.metal_index = loc;
+                    b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1);
+                    break;
+                }
                 if (imode == INTERP_MODE_FLAT) {
                     // On Adreno A6XX/A7XX, VPC always carries 32-bit values and flat.b cannot
                     // downconvert f32->f16 (Mesa ir3_nir.c:1012-1018). Load flat <32-bit varyings
@@ -3968,20 +3977,7 @@ private:
                         av.ssa = raw;
                     }
                 } else {
-                    nir_def *bary = nullptr;
-                    if (arg.sample_interp) {
-                        struct _nir_load_barycentric_sample_indices bi{};
-                        bi.interp_mode = imode;
-                        bary = _nir_build_load_barycentric_sample(&b_, 32, bi);
-                    } else if (arg.centroid_interp) {
-                        struct _nir_load_barycentric_centroid_indices bi{};
-                        bi.interp_mode = imode;
-                        bary = _nir_build_load_barycentric_centroid(&b_, 32, bi);
-                    } else {
-                        struct _nir_load_barycentric_pixel_indices bi{};
-                        bi.interp_mode = imode;
-                        bary = _nir_build_load_barycentric_pixel(&b_, 32, bi);
-                    }
+                    nir_def *bary = build_barycentric_for_mode(imode, arg.sample_interp, arg.centroid_interp);
                     struct _nir_load_interpolated_input_indices idx{};
                     idx.base = static_cast<int>(loc);
                     idx.component = 0;
@@ -3991,6 +3987,10 @@ private:
                     av.ssa = _nir_build_load_interpolated_input(&b_, nc, bs, bary, nir_imm_int(&b_, 0), idx);
                 }
                 b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1);
+                break;
+            }
+            case AirArgKind::BarycentricCoord: {
+                if (!lower_barycentric_coord_arg(arg, tid, av)) return false;
                 break;
             }
             default:
@@ -7502,6 +7502,7 @@ private:
     uint32_t cur_fn_total_bbs_ = 0;
 
 #include "air_imageblock.inc"
+#include "air_barycentric.inc"
 
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
@@ -7901,6 +7902,10 @@ private:
                 ? nir_imm_intN_t(&b_, ns, 16)
                 : nir_imm_int(&b_, static_cast<int>(ns));
             return true;
+        }
+
+        if (starts_with(name, "air.interpolate_")) {
+            return lower_pull_interpolate_call(name, inst, args, out);
         }
 
         // Texture, depth-texture & image operations

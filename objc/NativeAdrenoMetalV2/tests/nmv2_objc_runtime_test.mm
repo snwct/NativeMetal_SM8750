@@ -363,9 +363,10 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     NMV2_CAP_CHECK([dev queryTimestampFrequency] == 1000000000ULL);
     NMV2_CAP_CHECK(getBool("supportsBinaryArchives"));
     NMV2_CAP_CHECK(getBool("supportsArgumentBuffers"));
-    // Contract 7 honesty: air.barycentric_coord lowering is not implemented yet.
-    NMV2_CAP_CHECK(!getBool("areBarycentricCoordsSupported"));
-    NMV2_CAP_CHECK(!getBool("supportsShaderBarycentricCoordinates"));
+    // Metal 3 shader barycentric coordinates and pull-model interpolation are lowered in air-to-nir.
+    NMV2_CAP_CHECK(getBool("areBarycentricCoordsSupported"));
+    NMV2_CAP_CHECK(getBool("supportsShaderBarycentricCoordinates"));
+    NMV2_CAP_CHECK(getBool("supportsPullModelInterpolation"));
     NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == 2048);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceTextureAlignmentBytes")) == 16);
@@ -6034,8 +6035,9 @@ static void test_phase0_adreno830_gpu_profile_and_device_metadata(id<MTLDevice> 
     SEL coreSel = sel_registerName("gpuCoreCount");
     const NSUInteger a830Cores = ((NSUInteger (*)(id, SEL))objc_msgSend)(dev, coreSel);
     assert(a830Cores == 12u);
-    assert([dev areBarycentricCoordsSupported] == NO);
-    assert([dev supportsShaderBarycentricCoordinates] == NO);
+    assert([dev areBarycentricCoordsSupported] == YES);
+    assert([dev supportsShaderBarycentricCoordinates] == YES);
+    assert([dev supportsPullModelInterpolation] == YES);
 
     // 3. Verify Phase 5 Adreno 830 descriptor packing, UBWC 5.0 SNORM private RT allocation,
     //    and chip-dispatched pipeline cache key digests.

@@ -42705,9 +42705,9 @@ static inline Class nm_v2_device_superclass(void) {
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
-- (BOOL)areBarycentricCoordsSupported { return NO; }
-- (BOOL)supportsShaderBarycentricCoordinates { return NO; }
-- (BOOL)supportsPullModelInterpolation { return NO; }
+- (BOOL)areBarycentricCoordsSupported { return YES; }
+- (BOOL)supportsShaderBarycentricCoordinates { return YES; }
+- (BOOL)supportsPullModelInterpolation { return YES; }
 - (BOOL)supportsDynamicLibraries { return NO; }
 - (BOOL)supportsRenderDynamicLibraries { return NO; }
 - (BOOL)supportsRaytracing { return NO; }

@@ -237,6 +237,7 @@ enum class AirArgKind : uint8_t {
     LayerId,
     ViewportIndex,
     PrimitiveId,
+    BarycentricCoord,
     RenderTargetInput,
     ArgumentBuffer,
     VisibleFunctionTable,
@@ -286,6 +287,7 @@ struct AirArgMeta {
     AirInterpMode interp = AirInterpMode::Smooth;
     bool sample_interp = false;
     bool centroid_interp = false;
+    bool is_pull_interpolant = false;
     std::string stage_io_tag;    // e.g. "generated(2uvDv2_f)" or "user(locn0)"
     std::string type_name;
     std::string arg_name;
