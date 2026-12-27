@@ -31,6 +31,7 @@
 
 #include "NativeMetalV2FFI.h"
 #import "../NativeMetalColorHelpers.h"
+#import "../NMV2CounterSampleBuffer.h"
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
@@ -6917,6 +6918,137 @@ static void test_ycbcr_color_helpers_and_raw_swizzle(id<MTLDevice> dev) {
     printf("PASS: test_ycbcr_color_helpers_and_raw_swizzle (500..545 classifier, BT.709/P010 matrix, 540 CrYCb swizzle)\n");
 }
 
+static void test_counter_sample_buffer_and_timestamps(id<MTLDevice> dev) {
+    // 1. Verify tick-to-ns arithmetic (19.2 MHz = 625/12 ns/tick) including overflow safety & sentinels.
+    assert(nmv2_counter_ticks_to_ns(0ULL, 1000000ULL) == 0ULL);
+    assert(nmv2_counter_ticks_to_ns(MTLCounterErrorValue, 1000000ULL) == MTLCounterErrorValue);
+    assert(nmv2_counter_ticks_to_ns(19200000ULL, 0ULL) == 1000000000ULL);
+    assert(nmv2_counter_ticks_to_ns(12ULL, 5000ULL) == 5625ULL);
+    const uint64_t ticks100y = 19200000ULL * 86400ULL * 365ULL * 100ULL;
+    const uint64_t expectedNs100y = 1000000000ULL * 86400ULL * 365ULL * 100ULL;
+    assert(nmv2_counter_ticks_to_ns(ticks100y, 12345ULL) == expectedNs100y + 12345ULL);
+    // Negative two's-complement clockZeroNs (when CP_ALWAYS_ON_COUNTER started before mach_absolute_time).
+    const uint64_t negZeroNs = (uint64_t)(-5000000000LL);
+    assert(nmv2_counter_ticks_to_ns(19200000ULL * 105ULL, negZeroNs) == 100000000000ULL);
+
+    // 2. Device counterSets and supportsCounterSampling:
+    NSArray<id<MTLCounterSet>> *sets = dev.counterSets;
+    assert(sets != nil && sets.count == 1u);
+    id<MTLCounterSet> tsSet = sets[0];
+    assert([tsSet.name isEqualToString:MTLCommonCounterSetTimestamp]);
+    assert(tsSet.counters.count == 1u);
+    assert([tsSet.counters[0].name isEqualToString:MTLCommonCounterTimestamp]);
+    assert([dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary] == YES);
+    assert([dev supportsCounterSampling:MTLCounterSamplingPointAtDrawBoundary] == YES);
+    assert([dev supportsCounterSampling:MTLCounterSamplingPointAtDispatchBoundary] == YES);
+    assert([dev supportsCounterSampling:MTLCounterSamplingPointAtBlitBoundary] == YES);
+    assert([dev supportsCounterSampling:MTLCounterSamplingPointAtTileDispatchBoundary] == NO);
+
+    // 3. sampleTimestamps:gpuTimestamp: monotonic non-zero values.
+    MTLTimestamp cpu0 = 0, gpu0 = 0, cpu1 = 0, gpu1 = 0;
+    [dev sampleTimestamps:&cpu0 gpuTimestamp:&gpu0];
+    [dev sampleTimestamps:&cpu1 gpuTimestamp:&gpu1];
+    assert(cpu0 > 0 && gpu0 > 0);
+    assert(cpu1 >= cpu0 && gpu1 >= gpu0);
+
+    // 4. Validation errors on newCounterSampleBufferWithDescriptor:error:
+    NSError *err = nil;
+    MTLCounterSampleBufferDescriptor *nilDesc = nil;
+    assert([dev newCounterSampleBufferWithDescriptor:nilDesc error:&err] == nil && err != nil);
+    MTLCounterSampleBufferDescriptor *badDesc = [[MTLCounterSampleBufferDescriptor alloc] init];
+    badDesc.counterSet = tsSet;
+    badDesc.storageMode = MTLStorageModeShared;
+    badDesc.sampleCount = 0;
+    err = nil;
+    assert([dev newCounterSampleBufferWithDescriptor:badDesc error:&err] == nil && err != nil);
+    badDesc.sampleCount = 4;
+    badDesc.counterSet = nil;
+    err = nil;
+    assert([dev newCounterSampleBufferWithDescriptor:badDesc error:&err] == nil && err != nil);
+
+    // 5. Create Shared & Private CSBs and test resolveCounterRange: semantics.
+    MTLCounterSampleBufferDescriptor *desc = [[MTLCounterSampleBufferDescriptor alloc] init];
+    desc.counterSet = tsSet;
+    desc.storageMode = MTLStorageModeShared;
+    desc.sampleCount = 8;
+    desc.label = @"host-ts-shared";
+    err = nil;
+    id<MTLCounterSampleBuffer> csbShared = [dev newCounterSampleBufferWithDescriptor:desc error:&err];
+    assert(csbShared != nil && err == nil);
+    assert(csbShared.sampleCount == 8u);
+    assert([csbShared.label isEqualToString:@"host-ts-shared"]);
+
+    NSData *unsampled = [csbShared resolveCounterRange:NSMakeRange(0, 4)];
+    assert(unsampled != nil && unsampled.length == 4u * sizeof(MTLCounterResultTimestamp));
+    const MTLCounterResultTimestamp *uv = (const MTLCounterResultTimestamp *)unsampled.bytes;
+    for (int i = 0; i < 4; ++i) assert(uv[i].timestamp == 0ULL);
+    assert([csbShared resolveCounterRange:NSMakeRange(6, 4)] == nil);
+    assert([csbShared resolveCounterRange:NSMakeRange(0, 0)].length == 0u);
+
+    NMV2CounterSampleBuffer *rawCsb = (NMV2CounterSampleBuffer *)csbShared;
+    uint64_t *rawSlots = (uint64_t *)rawCsb.backingBuffer.contents;
+    assert(rawSlots != nullptr);
+    rawSlots[1] = 19200000ULL;
+    rawSlots[2] = 38400000ULL;
+    rawSlots[3] = MTLCounterErrorValue;
+    NSData *resolved = [csbShared resolveCounterRange:NSMakeRange(0, 4)];
+    const MTLCounterResultTimestamp *rv = (const MTLCounterResultTimestamp *)resolved.bytes;
+    assert(rv[0].timestamp == 0ULL);
+    assert(rv[2].timestamp - rv[1].timestamp == 1000000000ULL);
+    assert(rv[3].timestamp == MTLCounterErrorValue);
+
+    desc.storageMode = MTLStorageModePrivate;
+    desc.label = @"host-ts-private";
+    err = nil;
+    id<MTLCounterSampleBuffer> csbPrivate = [dev newCounterSampleBufferWithDescriptor:desc error:&err];
+    assert(csbPrivate != nil && err == nil);
+    assert([csbPrivate resolveCounterRange:NSMakeRange(0, 4)] == nil);
+
+    // 6. Exercise Blit, Compute, Render pass descriptors + explicit sampleCountersInBuffer + resolveCounters:
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBuffer> dstBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    assert(q && cb && dstBuf);
+
+    MTLBlitPassDescriptor *bp = [MTLBlitPassDescriptor blitPassDescriptor];
+    bp.sampleBufferAttachments[0].sampleBuffer = csbShared;
+    bp.sampleBufferAttachments[0].startOfEncoderSampleIndex = 0;
+    bp.sampleBufferAttachments[0].endOfEncoderSampleIndex = 1;
+    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoderWithDescriptor:bp];
+    [be sampleCountersInBuffer:csbShared atSampleIndex:2 withBarrier:YES];
+    [be fillBuffer:dstBuf range:NSMakeRange(0, 32) value:0x11];
+    [be resolveCounters:csbPrivate inRange:NSMakeRange(0, 4) destinationBuffer:dstBuf destinationOffset:0];
+    [be endEncoding];
+
+    MTLComputePassDescriptor *cp = [MTLComputePassDescriptor computePassDescriptor];
+    cp.sampleBufferAttachments[0].sampleBuffer = csbShared;
+    cp.sampleBufferAttachments[0].startOfEncoderSampleIndex = 3;
+    cp.sampleBufferAttachments[0].endOfEncoderSampleIndex = 4;
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDescriptor:cp];
+    [ce sampleCountersInBuffer:csbShared atSampleIndex:5 withBarrier:YES];
+    [ce endEncoding];
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:32 height:32 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> rt = [dev newTextureWithDescriptor:td];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = rt;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.sampleBufferAttachments[0].sampleBuffer = csbShared;
+    rp.sampleBufferAttachments[0].startOfVertexSampleIndex = 6;
+    rp.sampleBufferAttachments[0].endOfFragmentSampleIndex = 7;
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+    [re sampleCountersInBuffer:csbPrivate atSampleIndex:1 withBarrier:YES];
+    [re endEncoding];
+
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    printf("PASS: test_counter_sample_buffer_and_timestamps\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -6987,6 +7119,7 @@ int main() {
         NMV2_RUN_TEST(test_binary_archives_arc01_to_arc06, dev);
         NMV2_RUN_TEST(test_xr10_formats_and_color_helpers, dev);
         NMV2_RUN_TEST(test_ycbcr_color_helpers_and_raw_swizzle, dev);
+        NMV2_RUN_TEST(test_counter_sample_buffer_and_timestamps, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

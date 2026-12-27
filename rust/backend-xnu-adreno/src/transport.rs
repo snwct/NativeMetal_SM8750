@@ -184,6 +184,12 @@ pub mod iokit {
     }
 
     #[inline]
+    pub fn signed_abs_to_ns(ticks: i64) -> i64 {
+        let (numer, denom) = mach_timebase();
+        ((i128::from(ticks) * i128::from(numer)) / i128::from(denom)) as i64
+    }
+
+    #[inline]
     pub fn ns_to_abs(ns: u64) -> u64 {
         let (numer, denom) = mach_timebase();
         let prod = u128::from(ns).saturating_mul(u128::from(denom));
@@ -194,7 +200,7 @@ pub mod iokit {
     #[inline]
     pub fn v3_timestamp_from_clock_zero(clock_zero: u64) -> u64 {
         let now = mach_now_abs();
-        let elapsed_abs = now.saturating_sub(clock_zero);
+        let elapsed_abs = now.wrapping_sub(clock_zero);
         crate::abi::v3::ns_to_gpu_ticks(abs_to_ns(elapsed_abs))
     }
 

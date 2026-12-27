@@ -2061,6 +2061,37 @@ pub extern "C" fn nm_v2_gpu_profile_for_chip(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_query_clock(
+    dev: *mut NmV2Device,
+    out_cpu_ns: *mut u64,
+    out_gpu_ticks: *mut u64,
+    out_clock_zero_ns: *mut u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let (cpu_ns, gpu_ticks, clock_zero_ns) = g.backend.query_clock_ns();
+        unsafe {
+            if !out_cpu_ns.is_null() {
+                *out_cpu_ns = cpu_ns;
+            }
+            if !out_gpu_ticks.is_null() {
+                *out_gpu_ticks = gpu_ticks;
+            }
+            if !out_clock_zero_ns.is_null() {
+                *out_clock_zero_ns = clock_zero_ns;
+            }
+        }
+        NM_V2_OK
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_device_memory_stats(
     dev: *mut NmV2Device,
     out_stats: *mut NmV2MemoryStats,
@@ -14082,6 +14113,31 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffi_device_query_clock_validates_args_and_returns_clock() {
+        assert_eq!(
+            nm_v2_device_query_clock(
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            ),
+            NM_V2_ERR_INVALID_ARG
+        );
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut cpu0 = 0u64;
+        let mut gpu0 = 0u64;
+        let mut zero0 = 0u64;
+        assert_eq!(nm_v2_device_query_clock(dev, &mut cpu0, &mut gpu0, &mut zero0), NM_V2_OK);
+        let mut cpu1 = 0u64;
+        let mut gpu1 = 0u64;
+        assert_eq!(nm_v2_device_query_clock(dev, &mut cpu1, &mut gpu1, core::ptr::null_mut()), NM_V2_OK);
+        assert!(cpu1 >= cpu0);
+        assert!(gpu1 >= gpu0);
+        nm_v2_device_destroy(dev);
+    }
 
     #[test]
     fn ffi_batch_write_timestamp_validates_args_and_records_a_write() {

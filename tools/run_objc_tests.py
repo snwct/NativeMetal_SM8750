@@ -142,6 +142,7 @@ def main() -> int:
         objs.append(str(codec_obj))
         for src in (
             objc_dir / "NMV2BinaryArchiveKey.mm",
+            objc_dir / "NMV2CounterSampleBuffer.mm",
             objc_dir / "NativeAdrenoMetalV2.mm",
             objc_dir / "tests/nmv2_objc_runtime_test.mm",
         ):

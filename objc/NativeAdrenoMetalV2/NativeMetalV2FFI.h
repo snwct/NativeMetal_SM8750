@@ -94,6 +94,8 @@ void nm_v2_device_destroy(NmV2Device *dev);
 uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len);
 int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info);
 int32_t nm_v2_gpu_profile_for_chip(uint32_t chip_id, struct NmGpuProfile *out_profile);
+int32_t nm_v2_device_query_clock(NmV2Device *dev, uint64_t *out_cpu_ns, uint64_t *out_gpu_ticks,
+                                 uint64_t *out_clock_zero_ns);
 int32_t nm_v2_device_memory_stats(NmV2Device *dev, NmV2MemoryStats *out_stats);
 int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_snap);
 int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);

@@ -158,6 +158,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NativeMetalXR10.h"
 #include "NMV2BinaryArchiveCodec.h"
 #include "NMV2BinaryArchiveKey.h"
+#include "NMV2CounterSampleBuffer.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #if __has_include("air_to_nir/le_codec.hpp")
@@ -13471,6 +13472,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 @interface NMV2BlitCommandEncoder : NMV2Object <MTLBlitCommandEncoder> {
 @public
     NMV2CommandBuffer *_cmdBuf;
+    NSMutableArray *_endCounterSamples;
 }
 @property(copy, nullable) NSString *label;
 @end
@@ -13533,6 +13535,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     __unsafe_unretained NMV2SamplerState *_boundSamplers[kNMV2MaxSamplerSlots];
     __unsafe_unretained NMV2VisibleFunctionTable *_boundVFTs[kNMV2MaxComputeBufferSlots];
     NSData *_boundInlineBytes[kNMV2MaxComputeBufferSlots];
+    NSMutableArray *_endCounterSamples;
 }
 @property(copy, nullable) NSString *label;
 @end
@@ -13663,6 +13666,7 @@ struct NMV2LinearSrgbMsaaResolve {
     NMV2IoSurfaceRoot *_a830PendingRedrawRoot0;
     BOOL _a830PendingRedrawFullClear0;
     BOOL _a830PendingRedrawStoreValid0;
+    NSMutableArray *_endCounterSamples;
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_flushPendingIndexedDraws;
@@ -30847,8 +30851,11 @@ static inline void nm_v2_a830_dec_active_uncommitted_lockfree(NMV2IoSurfaceRoot 
     return enc;
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor {
-    (void)descriptor;
-    return [self blitCommandEncoder];
+    NMV2BlitCommandEncoder *enc = (NMV2BlitCommandEncoder *)[self blitCommandEncoder];
+    if (enc && descriptor) {
+        enc->_endCounterSamples = nmv2_counter_collect_blit_pass_samples(descriptor, self);
+    }
+    return enc;
 }
 - (id<MTLBlitCommandEncoder>)sampledBlitCommandEncoder:(void *)programInfoBuffer capacity:(NSUInteger)capacity {
     (void)programInfoBuffer; (void)capacity;
@@ -30903,7 +30910,11 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)descriptor {
     const MTLDispatchType dt = descriptor ? descriptor.dispatchType : MTLDispatchTypeSerial;
-    return [self computeCommandEncoderWithDispatchType:dt];
+    NMV2ComputeCommandEncoder *enc = (NMV2ComputeCommandEncoder *)[self computeCommandEncoderWithDispatchType:dt];
+    if (enc && descriptor) {
+        enc->_endCounterSamples = nmv2_counter_collect_compute_pass_samples(descriptor, self);
+    }
+    return enc;
 }
 - (id<MTLComputeCommandEncoder>)sampledComputeCommandEncoderWithProgramInfoBuffer:(void *)programInfoBuffer
                                                                          capacity:(NSUInteger)capacity {
@@ -33041,6 +33052,8 @@ static BOOL nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
         }
     }
 
+    NSMutableArray *renderEndSamples = nmv2_counter_collect_render_pass_samples(desc, self);
+
     const int32_t rc = (hasVisDesc || hasSepStencil)
         ? nm_v2_batch_begin_render_pass_mrt_full(
               _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask,
@@ -33074,6 +33087,7 @@ static BOOL nm_v2_sync_a830_inplace_ubwc_mode(NMV2CommandBuffer *cb,
 
     NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
     enc->_cmdBuf = self;
+    enc->_endCounterSamples = renderEndSamples;
     enc->_visibilityResultBuffer = visBuf;
     enc->_visibilityMode = MTLVisibilityResultModeDisabled;
     enc->_visibilityOffset = 0u;
@@ -33507,7 +33521,23 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
                 toTexture:destinationTexture destinationSlice:0 destinationLevel:0
                sliceCount:slices levelCount:levels];
 }
-- (void)endEncoding {}
+- (void)endEncoding {
+    if (_endCounterSamples) {
+        nmv2_counter_emit_end_samples(_cmdBuf, _endCounterSamples);
+        _endCounterSamples = nil;
+    }
+}
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
+                 atSampleIndex:(NSUInteger)sampleIndex
+                   withBarrier:(BOOL)barrier {
+    nmv2_counter_emit_sample(_cmdBuf, sampleBuffer, sampleIndex, barrier);
+}
+- (void)resolveCounters:(id<MTLCounterSampleBuffer>)sampleBuffer
+                inRange:(NSRange)range
+      destinationBuffer:(id<MTLBuffer>)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset {
+    nmv2_counter_emit_resolve(self, _cmdBuf, sampleBuffer, range, destinationBuffer, destinationOffset);
+}
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
     if (![buffer isKindOfClass:[NMV2Buffer class]] || !_cmdBuf || !_cmdBuf->_batch) return;
     NMV2Buffer *b = (NMV2Buffer *)buffer;
@@ -36323,12 +36353,21 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)insertCompressedTextureReinterpretationFlush {}
 - (void)insertUncompressedToCompressedFlush {}
 - (void)endEncoding {
+    if (_endCounterSamples) {
+        nmv2_counter_emit_end_samples(_cmdBuf, _endCounterSamples);
+        _endCounterSamples = nil;
+    }
     if (_dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _cmdBuf && _cmdBuf->_batch) {
         (void)nm_v2_batch_set_compute_concurrent(_cmdBuf->_batch, 0u);
     }
     for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
         _boundTransientBuffers[i] = nil;
     }
+}
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
+                 atSampleIndex:(NSUInteger)sampleIndex
+                   withBarrier:(BOOL)barrier {
+    nmv2_counter_emit_sample(_cmdBuf, sampleBuffer, sampleIndex, barrier);
 }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
     if (![state isKindOfClass:[NMV2ComputePipelineState class]] || !_cmdBuf || !_cmdBuf->_batch) {
@@ -41634,6 +41673,20 @@ regularIndexed:
             }
         }
     }
+    if (_endCounterSamples) {
+        nmv2_counter_emit_end_samples(_cmdBuf, _endCounterSamples);
+        _endCounterSamples = nil;
+    }
+}
+
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
+                 atSampleIndex:(NSUInteger)sampleIndex
+                   withBarrier:(BOOL)barrier {
+    if (_ended) return;
+    if (_pendingIndexedDrawCount > 0u) {
+        (void)[self _flushPendingIndexedDraws];
+    }
+    nmv2_counter_emit_sample(_cmdBuf, sampleBuffer, sampleIndex, barrier);
 }
 
 - (void)_resetSubEncoderState {
@@ -42278,6 +42331,13 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)setSampleMask:(NSUInteger)mask { (void)mask; }
 - (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count { (void)positions; (void)count; }
 - (void)setDepthStencilWriteDisabled:(BOOL)disabled { (void)disabled; }
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
+                 atSampleIndex:(NSUInteger)sampleIndex
+                   withBarrier:(BOOL)barrier {
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e sampleCountersInBuffer:sampleBuffer atSampleIndex:sampleIndex withBarrier:barrier];
+    }];
+}
 @end
 
 @implementation NMV2ParallelRenderCommandEncoder
@@ -42533,8 +42593,14 @@ static inline Class nm_v2_device_superclass(void) {
     return (primitiveType <= MTLPrimitiveTypeTriangleStrip);
 }
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint {
-    (void)samplingPoint;
-    return NO;
+    return nmv2_supports_counter_sampling(samplingPoint);
+}
+- (NSArray<id<MTLCounterSet>> *)counterSets {
+    return nmv2_counter_sets_for_device((id<MTLDevice>)self);
+}
+- (id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)descriptor
+                                                             error:(NSError **)error {
+    return nmv2_new_counter_sample_buffer((id<MTLDevice>)self, descriptor, error);
 }
 - (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount {
     (void)layerCount;
@@ -42559,9 +42625,8 @@ static inline Class nm_v2_device_superclass(void) {
     }
 }
 - (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp {
-    const uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (cpuTimestamp) *cpuTimestamp = (MTLTimestamp)ns;
-    if (gpuTimestamp) *gpuTimestamp = (MTLTimestamp)ns;
+    NMV2DeviceState *st = nm_v2_state(self);
+    nmv2_sample_timestamps(st ? st->_dev : nullptr, cpuTimestamp, gpuTimestamp);
 }
 // CRITICAL non-zero linear/IOSurface alignment SPIs: SkyLight/QuartzCore/CoreImage divide by
 // iosurfaceReadOnlyTextureAlignmentBytes (0 causes SIGFPE crash).
@@ -51114,6 +51179,51 @@ static void nm_v2_fill_base_limits(id device);
 }
 
 @end
+
+NmV2Device *nm_v2_get_ffi_device(id<MTLDevice> device) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    return st ? st->_dev : nullptr;
+}
+
+BOOL nm_v2_cb_write_timestamp_buffer(id<MTLCommandBuffer> cbObj, id<MTLBuffer> bufObj,
+                                     uint64_t offset, BOOL withBarrier) {
+    if (![cbObj isKindOfClass:[NMV2CommandBuffer class]] ||
+        ![bufObj isKindOfClass:[NMV2Buffer class]]) {
+        return NO;
+    }
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cbObj;
+    NMV2Buffer *buf = (NMV2Buffer *)bufObj;
+    if (!cb->_batch || (offset & 7ULL) != 0ULL || offset > buf->_length || 8ULL > buf->_length - offset) {
+        return NO;
+    }
+    nm_v2_cb_retain_fast(cb, buf);
+    std::vector<NMV2CmdPhysAccess> acc;
+    nm_v2_append_buffer_subrange_access(acc, buf, offset, 8ULL, YES);
+    if (![cb _recordCommandAccesses:acc allowSplit:(!cb->_inRenderPass) outDidSplit:nullptr]) {
+        return NO;
+    }
+    if (withBarrier) {
+        (void)nm_v2_batch_barrier(cb->_batch, 4u, 0u);
+    }
+    const int32_t rc = nm_v2_batch_write_timestamp(
+        cb->_batch, buf->_res.token_id, buf->_res.token_generation,
+        buf->_res.token_kind, buf->_res.token_flags, offset);
+    if (rc != NM_V2_OK) {
+        NMV2_LOCK(cb) {
+            if (!cb->_error) cb->_error = nm_make_error(rc, @"nm_v2_batch_write_timestamp failed");
+        }
+        return NO;
+    }
+    cb->_hasGpuCommands = YES;
+    return YES;
+}
+
+BOOL nm_v2_cb_emit_full_barrier(id<MTLCommandBuffer> cbObj) {
+    if (![cbObj isKindOfClass:[NMV2CommandBuffer class]]) return NO;
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cbObj;
+    if (!cb->_batch) return NO;
+    return nm_v2_batch_barrier(cb->_batch, 4u, 1u) == NM_V2_OK;
+}
 
 static void nm_v2_fill_base_limits(id device) {
     Class base = objc_getClass("_MTLDevice");

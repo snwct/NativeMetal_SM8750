@@ -514,6 +514,7 @@ def compile_cpp_and_objc(
         units.append((src, obj_dir / f"air_{src.stem}.o", air_flags))
     units.append((objc_dir / "NMV2BinaryArchiveCodec.cpp", obj_dir / "NMV2BinaryArchiveCodec.o", objc_cpp_flags))
     units.append((objc_dir / "NMV2BinaryArchiveKey.mm", obj_dir / "NMV2BinaryArchiveKey.o", objc_flags))
+    units.append((objc_dir / "NMV2CounterSampleBuffer.mm", obj_dir / "NMV2CounterSampleBuffer.o", objc_flags))
     units.append((objc_dir / "NativeAdrenoMetalV2.mm", obj_dir / "NativeAdrenoMetalV2.o", objc_flags))
 
     def _compile_one(item: tuple[Path, Path, list[str]]) -> Path:

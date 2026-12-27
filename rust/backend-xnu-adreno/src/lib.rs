@@ -3429,6 +3429,41 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Ok(ts.ticks)
     }
 
+    /// Lock-free snapshot of `(cpu_ns, gpu_ticks, clock_zero_ns)` aligned to the host monotonic
+    /// nanosecond timeline (`CLOCK_UPTIME_RAW` / `mach_absolute_time`).
+    /// On `Sm8750Gpu` (`0x4133` v3), `clock_zero_ns` is converted from `GpuPage::clock_zero` so
+    /// any hardware `CP_ALWAYS_ON_COUNTER` sample `t` converts via `clock_zero_ns + GpuTicksToNs(t)`.
+    pub fn query_clock_ns(&self) -> (u64, u64, u64) {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let now_abs = crate::transport::iokit::mach_now_abs();
+            let cpu_ns = crate::transport::iokit::abs_to_ns(now_abs);
+            if self.gpu_abi_v3 {
+                let clock_zero = self.v3_read_clock_zero().unwrap_or(0);
+                if clock_zero != 0 {
+                    // `GpuPage::clock_zero` is `cpu - ns_to_abs(gpu_ns)` in two's-complement u64,
+                    // which wraps negative when `CP_ALWAYS_ON_COUNTER` started before mach_absolute_time.
+                    let clock_zero_ns =
+                        crate::transport::iokit::signed_abs_to_ns(clock_zero as i64) as u64;
+                    let elapsed_ns =
+                        crate::transport::iokit::abs_to_ns(now_abs.wrapping_sub(clock_zero));
+                    let gpu_ticks = v3::ns_to_gpu_ticks(elapsed_ns);
+                    return (cpu_ns, gpu_ticks, clock_zero_ns);
+                }
+            }
+            return (cpu_ns, v3::ns_to_gpu_ticks(cpu_ns), 0);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            let clock_zero = if self.gpu_abi_v3 {
+                self.v3_read_clock_zero().unwrap_or(0)
+            } else {
+                0
+            };
+            (clock_zero, v3::ns_to_gpu_ticks(clock_zero), clock_zero)
+        }
+    }
+
     pub fn set_priority(&mut self, foreground: u32, background: u32) -> Result<(), XnuAdrenoError> {
         if self.direct_abi || self.gpu_abi_v3 {
             // Selector 17 on Sm8750Gpu v2 is DISPLAY_HOLD; v3 has no SET_PRIORITY.
