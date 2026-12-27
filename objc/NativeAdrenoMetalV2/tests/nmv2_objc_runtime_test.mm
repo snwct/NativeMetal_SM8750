@@ -350,7 +350,7 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     const char *const unsupported[] = {
         "supportsTessellation", "supportsIndirectTessellation", "supportsGFXIndirectCommandBuffers",
         "supportsCMPIndirectCommandBuffers", "supportsRaytracing", "supportsMeshShaders", "supportsSparseTextures",
-        "supportsSparseHeaps", "supportsPlacementSparse", "supportsRasterOrderGroups",
+        "supportsSparseHeaps", "supportsPlacementSparse",
         "areProgrammableSamplePositionsSupported",
     };
     for (const char *name : unsupported) {
@@ -364,6 +364,8 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     NMV2_CAP_CHECK(getBool("supportsBinaryArchives"));
     NMV2_CAP_CHECK(getBool("supportsArgumentBuffers"));
     // Metal 3 shader barycentric coordinates and pull-model interpolation are lowered in air-to-nir.
+    NMV2_CAP_CHECK(getBool("areRasterOrderGroupsSupported"));
+    NMV2_CAP_CHECK(getBool("supportsRasterOrderGroups"));
     NMV2_CAP_CHECK(getBool("areBarycentricCoordsSupported"));
     NMV2_CAP_CHECK(getBool("supportsShaderBarycentricCoordinates"));
     NMV2_CAP_CHECK(getBool("supportsPullModelInterpolation"));

@@ -21432,6 +21432,7 @@ static void nm_v2_populate_function_from_air_compiled(NMV2Function *fn,
         if (r.flags & NM_AIR_REFL_USES_SIMDGROUP_MATRIX) fn->_shaderFlags |= 1u << 6;
         if (r.flags & NM_AIR_REFL_CS_WGS_IDIV) fn->_shaderFlags |= 1u << 7;
         if (r.flags & NM_AIR_REFL_CS_WGS_LOOP) fn->_shaderFlags |= 1u << 8;
+        if (r.flags & NM_AIR_REFL_USES_ROG) fn->_shaderFlags |= 1u << 16;
         // Per @verifier-lead (#201) & tu_shader.cc:2570-2572, fs_mrt_regid[0] encodes HALF_REG_ID in bit 0x100.
         if ((r.fs_mrt_half_mask & 1u) ||
             (r.fs_mrt_regid[0] != NM_AIR_INVALID_REGID && (r.fs_mrt_regid[0] & 0x100u))) {
@@ -42704,7 +42705,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (NSUInteger)sparseTexturesSupport { return 0; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
-- (BOOL)areRasterOrderGroupsSupported { return NO; }
+- (BOOL)areRasterOrderGroupsSupported { return YES; }
 - (BOOL)areBarycentricCoordsSupported { return YES; }
 - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
 - (BOOL)supportsPullModelInterpolation { return YES; }
@@ -42806,7 +42807,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsSparseTextures { return NO; }
 - (BOOL)supportsSparseHeaps { return NO; }
 - (BOOL)supportsPlacementSparse { return NO; }
-- (BOOL)supportsRasterOrderGroups { return NO; }
+- (BOOL)supportsRasterOrderGroups { return YES; }
 - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
 - (BOOL)supportsVariableRateRasterization { return NO; }
 - (BOOL)areWritableHeapsEnabled { return NO; }
@@ -49789,12 +49790,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             CC_SHA256_Update(&ctx, fsFn->_texDescSlots, (CC_LONG)sizeof(fsFn->_texDescSlots));
             CC_SHA256_Update(&ctx, fsFn->_sampDescSlots, (CC_LONG)sizeof(fsFn->_sampDescSlots));
         }
-        const uint32_t linkMetaWords[35] = {
+        const uint32_t linkMetaWords[37] = {
             vsFn->_vpcStride, vsFn->_posLoc, vsFn->_psizeLoc, vsFn->_numNonposVar,
             vsFn->_vsOutCount, vsFn->_vfdVertexRegid, vsFn->_vfdInstanceRegid,
             vsFn->_immConstOffsetVec4, vsFn->_uboSlotMask, vsFn->_rwBufSlotMask,
             vsFn->_usesArgbufSlots ? 1u : 0u, vsFn->_hasBindingReflection ? 1u : 0u,
             (uint32_t)vsFn->_constsUboIdx, vsFn->_constantDataOffset, vsFn->_constantDataSize,
+            vsFn->_shaderFlags,
             fsFn->_fsLinkFlags, fsFn->_fsFragcoordCompmask, fsFn->_fsFaceRegid,
             fsFn->_fsSampleIdRegid, fsFn->_fsSampleMaskInRegid, fsFn->_fsCoordXyRegid,
             fsFn->_fsCoordZwRegid, fsFn->_fsDepthRegid, fsFn->_fsSmaskOutRegid,
@@ -49802,7 +49804,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             fsFn->_uboSlotMask, fsFn->_rwBufSlotMask,
             fsFn->_usesArgbufSlots ? 1u : 0u, fsFn->_hasBindingReflection ? 1u : 0u,
             (uint32_t)fsFn->_constsUboIdx, fsFn->_constantDataOffset, fsFn->_constantDataSize,
-            fsFn->_fsOutputConstMask,
+            fsFn->_fsOutputConstMask, fsFn->_shaderFlags,
         };
         CC_SHA256_Update(&ctx, linkMetaWords, (CC_LONG)sizeof(linkMetaWords));
         const uint64_t gfxRwTexMasks[4] = {

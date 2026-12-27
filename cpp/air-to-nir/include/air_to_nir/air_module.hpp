@@ -265,6 +265,7 @@ struct AirArgBufField {
     uint32_t tex_dim = 2;
     bool tex_array = false;
     bool tex_depth = false;
+    bool has_raster_order_group = false;
 };
 
 struct AirArgMeta {
@@ -288,6 +289,7 @@ struct AirArgMeta {
     bool sample_interp = false;
     bool centroid_interp = false;
     bool is_pull_interpolant = false;
+    bool has_raster_order_group = false;
     std::string stage_io_tag;    // e.g. "generated(2uvDv2_f)" or "user(locn0)"
     std::string type_name;
     std::string arg_name;
@@ -351,6 +353,7 @@ struct AirEntryPointMeta {
     std::vector<AirArgMeta> inputs;
     uint32_t reqd_workgroup_size[3] = {0, 0, 0};
     uint32_t max_total_threads_per_threadgroup = 0;
+    bool uses_raster_order_group = false;
 };
 
 struct AirModule {

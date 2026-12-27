@@ -4433,6 +4433,10 @@ impl CommandPlan {
                         if ((fs_flags >> 8) & 0xFF) != 0 {
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_FB_FETCH_BARRIER);
                         }
+                        if (fs_flags & (1u32 << 16)) != 0 {
+                            set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
+                            set_pass_flag(pass_flags, scan_pid, PASS_FLAG_COLOR_FEEDBACK);
+                        }
                     }
                     PlannedOp::ExplicitBarrier { fb_fetch_only, .. } if scan_pid != 0 => {
                         // OPT-NM1: General mid-pass barriers (memoryBarrierWithScope: /
@@ -13794,5 +13798,144 @@ mod occlusion_query_tests {
         uniq.sort_unstable();
         uniq.dedup();
         assert_eq!(uniq.len(), 4);
+    }
+
+    #[test]
+    fn raster_order_group_fs_flag_forces_sysmem_and_raster_order_feedback() {
+        use native_metal_schema::{BlendFactor, BlendOp, CullMode};
+
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut vis_rw = ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
+        vis_rw.gpu_access_mask = ACCESS_READ | ACCESS_WRITE | ACCESS_EXEC;
+        let rt = NmResourceToken { id: 1, generation: 1, kind: ResourceKind::Texture2D as u16, flags: 0 };
+        reg.register_resource(
+            NmResourceDescriptor {
+                token: rt,
+                gpu_addr: NmGpuAddress {
+                    va: ADRENO740_VA_START + 0x1000_0000,
+                    address_space_generation: 1,
+                    size_bytes: 256 * 256 * 4,
+                    align_bytes: 4096,
+                    flags: 0,
+                },
+                visibility: vis_rw,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: PixelFormat::Bgra8Unorm as u16,
+                width: 256,
+                height: 256,
+                stride_bytes: 256 * 4,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let vs = NmResourceToken { id: 2, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 };
+        let fs = NmResourceToken { id: 3, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 };
+        for (tok, off) in [(vs, 0x2000_0000u64), (fs, 0x2001_0000u64)] {
+            reg.register_resource(
+                NmResourceDescriptor {
+                    token: tok,
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + off,
+                        address_space_generation: 1,
+                        size_bytes: 4096,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: vis_rw,
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: PixelFormat::None as u16,
+                    width: 4096,
+                    height: 1,
+                    stride_bytes: 4096,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        }
+
+        let pso_rog = RenderPipelineState {
+            vs_shader: vs,
+            vs_offset: 0,
+            vs_constlen_vec4s: 8,
+            vs_instrlen: 2,
+            vs_full_regs: 4,
+            vs_half_regs: 0,
+            vs_branchstack: 1,
+            vs_flags: 0,
+            fs_shader: fs,
+            fs_offset: 0,
+            fs_constlen_vec4s: 8,
+            fs_instrlen: 2,
+            fs_full_regs: 4,
+            fs_half_regs: 0,
+            fs_branchstack: 1,
+            fs_flags: 1u32 << 16, // NM_AIR_REFL_USES_ROG
+            vpc_stride: 4,
+            pos_loc: 0,
+            psize_loc: 0xFC,
+            num_nonpos_var: 0,
+            vs_out_count: 1,
+            vfd_vertex_regid: 0xFC,
+            vfd_instance_regid: 0xFC,
+            ps_ij_persp_pixel_regid: 0xFC,
+            vs_out_reg: [0; 4],
+            vs_vpc_dst: [0; 4],
+            cull_mode: CullMode::None,
+            front_facing_cw: false,
+            sample_count: 1,
+            color_write_mask: 0xF,
+            blend_enable: false,
+            src_rgb_factor: BlendFactor::One,
+            dst_rgb_factor: BlendFactor::Zero,
+            rgb_blend_op: BlendOp::Add,
+            src_alpha_factor: BlendFactor::One,
+            dst_alpha_factor: BlendFactor::Zero,
+            alpha_blend_op: BlendOp::Add,
+            mrt0_format: PixelFormat::Bgra8Unorm as u16,
+            ps_output_regid: 0,
+            ps_sysval_regs: 0,
+        };
+
+        let mut plan = CommandPlan::new(
+            778,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::ALLOW_GMEM_BINNING | batch_flags::ALLOW_UBWC,
+        );
+        let rp = RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: rt,
+                load_action: LoadAction::Clear,
+                store_action: StoreAction::Store,
+                clear_value: [0; 4],
+                resolve_texture: None,
+            }],
+            depth_stencil_attachment: None,
+            render_width: 256,
+            render_height: 256,
+            sample_count: 1,
+            render_mode: RenderMode::Gmem,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        };
+        plan.begin_render_pass_with_desc(rp, true).unwrap();
+        plan.bind_render_pipeline(pso_rog).unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan.end_render_pass().unwrap();
+
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+        let bp = cmds
+            .iter()
+            .find(|c| c.opcode == CommandOpcode::BeginPass as u16)
+            .expect("BeginPass command present");
+        assert_ne!(
+            bp.inline_args[2] & begin_pass_flags::RASTER_ORDER_FEEDBACK,
+            0,
+            "ROG fragment shader must set RASTER_ORDER_FEEDBACK on BeginPass"
+        );
     }
 }

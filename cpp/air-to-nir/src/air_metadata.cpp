@@ -109,7 +109,12 @@ void parse_struct_type_info(const AirModule &mod,
                         f.tex_dim = sub.tex_dim;
                         f.tex_array = sub.tex_array;
                         f.tex_depth = sub.tex_depth;
+                        f.has_raster_order_group = f.has_raster_order_group || sub.has_raster_order_group;
                     }
+                } else if (tag == "air.raster_order_group") {
+                    f.has_raster_order_group = true;
+                    uint64_t dummy = 0;
+                    j += (j + 1 < ops.size() && md_is_uint(mod, ops[j + 1], dummy)) ? 2 : 1;
                 } else if (tag == "air.struct_type_info" && j + 1 < ops.size()) {
                     const AirMetadata *sub_sti = get_md(mod, ops[j + 1]);
                     j += 2;
@@ -270,6 +275,11 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::BarycentricCoord;
         } else if (key == "air.interpolation_function") {
             arg.is_pull_interpolant = true;
+        } else if (key == "air.raster_order_group") {
+            arg.has_raster_order_group = true;
+            if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
+                ++i;
+            }
         } else if (key == "air.render_target") {
             arg.kind = AirArgKind::RenderTargetInput;
             uint32_t gvid = UINT32_MAX;
@@ -493,7 +503,12 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                 for (uint32_t iid : ins_md->operands) {
                     const AirMetadata *im = get_md(mod, iid);
                     if (im && im->kind == MdKind::Node) {
-                        ep.inputs.push_back(parse_arg_node(mod, *im));
+                        AirArgMeta a = parse_arg_node(mod, *im);
+                        if (a.has_raster_order_group) ep.uses_raster_order_group = true;
+                        for (const auto &f : a.argbuf_fields) {
+                            if (f.has_raster_order_group) ep.uses_raster_order_group = true;
+                        }
+                        ep.inputs.push_back(std::move(a));
                     }
                 }
             }

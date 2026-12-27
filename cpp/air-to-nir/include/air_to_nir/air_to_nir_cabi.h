@@ -202,6 +202,7 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27, /* Compute divides by workgroup_size */
     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
     NM_AIR_REFL_PVTMEM_DOUBLE_PER_WAVE = 1u << 29, /* QCTDD10982019 (a8xx_gen1): double per-SP pvtmem in per-wave layout */
+    NM_AIR_REFL_USES_ROG           = 1u << 30, /* Fragment shader uses [[raster_order_group(N)]] */
 };
 
 typedef enum NmAirBindingKind {
