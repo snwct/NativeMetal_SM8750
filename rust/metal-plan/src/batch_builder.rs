@@ -5649,10 +5649,23 @@ impl CommandPlan {
                                     .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?;
                                 (rdesc.gpu_addr.va, ap)
                             } else {
-                                (
-                                    rdesc.gpu_addr.va,
-                                    rdesc.stride_bytes.saturating_mul(rdesc.height),
-                                )
+                                let raw = rdesc.stride_bytes.saturating_mul(rdesc.height);
+                                let ap = if array_len > 1 {
+                                    let padded_h = (rdesc.height.saturating_add(3)) & !3;
+                                    let padded = rdesc.stride_bytes.saturating_mul(padded_h);
+                                    let aligned_4k = padded.saturating_add(4095) & !4095;
+                                    if aligned_4k > 0
+                                        && u64::from(aligned_4k).saturating_mul(u64::from(array_len))
+                                            <= rdesc.gpu_addr.size_bytes
+                                    {
+                                        aligned_4k
+                                    } else {
+                                        raw
+                                    }
+                                } else {
+                                    raw
+                                };
+                                (rdesc.gpu_addr.va, ap)
                             };
                             pl.colors[i] = NmRenderPassAttachmentDesc {
                                 va: color_va,
@@ -5832,10 +5845,23 @@ impl CommandPlan {
                                     .unwrap_or_else(|| rdesc.stride_bytes.saturating_mul(rdesc.height));
                                 (rdesc.gpu_addr.va, ap)
                             } else {
-                                (
-                                    rdesc.gpu_addr.va,
-                                    rdesc.stride_bytes.saturating_mul(rdesc.height),
-                                )
+                                let raw = rdesc.stride_bytes.saturating_mul(rdesc.height);
+                                let ap = if array_len > 1 {
+                                    let padded_h = (rdesc.height.saturating_add(3)) & !3;
+                                    let padded = rdesc.stride_bytes.saturating_mul(padded_h);
+                                    let aligned_4k = padded.saturating_add(4095) & !4095;
+                                    if aligned_4k > 0
+                                        && u64::from(aligned_4k).saturating_mul(u64::from(array_len))
+                                            <= rdesc.gpu_addr.size_bytes
+                                    {
+                                        aligned_4k
+                                    } else {
+                                        raw
+                                    }
+                                } else {
+                                    raw
+                                };
+                                (rdesc.gpu_addr.va, ap)
                             };
                             gmem_checks.push(PassGmemAttachment {
                                 desc: rdesc,

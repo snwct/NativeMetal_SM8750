@@ -2659,7 +2659,22 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMirrorClampToEdgeSamplerMode")));
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supports32bpcMSAATextures")));
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsUnalignedVertexFetch")));
-    assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsTexture2DMultisampleArray")));
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsTexture2DMultisampleArray")));
+    {
+        MTLTextureDescriptor *msad = [[MTLTextureDescriptor alloc] init];
+        msad.textureType = MTLTextureType2DMultisampleArray;
+        msad.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        msad.width = 16; msad.height = 16; msad.arrayLength = 3; msad.sampleCount = 4;
+        msad.storageMode = MTLStorageModePrivate;
+        msad.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> msArr = [dev newTextureWithDescriptor:msad];
+        assert(msArr != nil && msArr.arrayLength == 3 && msArr.sampleCount == 4);
+        id<MTLTexture> msSlice1 = [msArr newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           textureType:MTLTextureType2DMultisample
+                                                                levels:NSMakeRange(0, 1)
+                                                                slices:NSMakeRange(1, 1)];
+        assert(msSlice1 != nil && msSlice1.sampleCount == 4);
+    }
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")));
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("isCustomBorderColorSupported")));
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMSAADepthResolve")));

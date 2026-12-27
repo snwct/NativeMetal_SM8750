@@ -17672,6 +17672,15 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         if (useStencilMipPlane) {
             overrideViewLayerSize = activeMip.layer_size_bytes;
         }
+    } else if (_layout == NM_LAYOUT_LINEAR && !_hasMipLayout &&
+               levelRange.location == 0 && levelRange.length == 1 && parentMips == 1 &&
+               sliceRange.length >= 1 && _layerSizeBytes > 0u) {
+        viewOffset = (uint64_t)sliceRange.location * (uint64_t)_layerSizeBytes;
+        viewBytes = (uint64_t)sliceRange.length * (uint64_t)_layerSizeBytes;
+        if (viewOffset >= parentRes.size_bytes || viewBytes == 0ULL ||
+            viewBytes > parentRes.size_bytes - viewOffset) {
+            return nil;
+        }
     } else if (levelRange.location != 0 || sliceRange.location != 0) {
         return nil;
     }
@@ -17692,6 +17701,14 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                         (unsigned long)pixelFormat, vrc, (unsigned)_layout,
                         (unsigned long long)viewOffset, (unsigned long long)viewBytes, detail);
         return nil;
+    }
+    const uint32_t parentHwSamples = nm_v2_tex_hw_sample_count(self);
+    if (parentHwSamples > 1u) {
+        if (nm_v2_resource_set_sample_count(dev, viewInfo.token_id, parentHwSamples) != NM_V2_OK) {
+            nm_v2_resource_destroy(dev, viewInfo.token_id, viewInfo.token_generation,
+                                   viewInfo.token_kind, viewInfo.token_flags);
+            return nil;
+        }
     }
     if (ubwcExplicitView) {
         const int32_t urc = nm_v2_resource_set_ubwc_explicit(
@@ -32438,8 +32455,10 @@ static inline uint32_t nm_v2_pack_sample_positions(const MTLSamplePosition *posi
             memcpy(subTex->_swizzle, tex->_swizzle, sizeof(subTex->_swizzle));
             tex = subTex;
         } else if (att.level > 0 || att.slice > 0) {
+            const MTLTextureType sliceTexType =
+                (tex->_desc && tex->_desc.sampleCount > 1) ? MTLTextureType2DMultisample : MTLTextureType2D;
             id<MTLTexture> subTex = [tex newTextureViewWithPixelFormat:tex.pixelFormat
-                                                           textureType:MTLTextureType2D
+                                                           textureType:sliceTexType
                                                                 levels:NSMakeRange(att.level, 1)
                                                                 slices:NSMakeRange(att.slice, 1)];
             if (![subTex isKindOfClass:[NMV2Texture class]]) {
@@ -32738,8 +32757,10 @@ static inline uint32_t nm_v2_pack_sample_positions(const MTLSamplePosition *posi
             }
             dtex = (NMV2Texture *)subD;
         } else if (depthAtt.level > 0 || depthAtt.slice > 0) {
+            const MTLTextureType dSliceTexType =
+                (dtex->_desc && dtex->_desc.sampleCount > 1) ? MTLTextureType2DMultisample : MTLTextureType2D;
             id<MTLTexture> subD = [dtex newTextureViewWithPixelFormat:dtex.pixelFormat
-                                                          textureType:MTLTextureType2D
+                                                          textureType:dSliceTexType
                                                                levels:NSMakeRange(depthAtt.level, 1)
                                                                slices:NSMakeRange(depthAtt.slice, 1)];
             if (![subD isKindOfClass:[NMV2Texture class]]) {
@@ -32963,8 +32984,10 @@ static inline uint32_t nm_v2_pack_sample_positions(const MTLSamplePosition *posi
             }
             stex = (NMV2Texture *)subS;
         } else if (stencilAtt.level > 0 || stencilAtt.slice > 0) {
+            const MTLTextureType sSliceTexType =
+                (stex->_desc && stex->_desc.sampleCount > 1) ? MTLTextureType2DMultisample : MTLTextureType2D;
             id<MTLTexture> subS = [stex newTextureViewWithPixelFormat:stex.pixelFormat
-                                                          textureType:MTLTextureType2D
+                                                          textureType:sSliceTexType
                                                                levels:NSMakeRange(stencilAtt.level, 1)
                                                                slices:NSMakeRange(stencilAtt.slice, 1)];
             if (![subS isKindOfClass:[NMV2Texture class]]) {
@@ -44082,7 +44105,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsPrimitiveRestartOverride { return YES; }
 - (BOOL)supportsMirrorClampToEdgeSamplerMode { return YES; }
 - (BOOL)supports32bpcMSAATextures { return YES; }
-- (BOOL)supportsTexture2DMultisampleArray { return NO; }
+- (BOOL)supportsTexture2DMultisampleArray { return YES; }
 - (BOOL)supportsCustomBorderColor { return YES; }
 - (BOOL)isCustomBorderColorSupported { return YES; }
 - (BOOL)supportsSamplerAddressModeClampToHalfBorder { return NO; }
