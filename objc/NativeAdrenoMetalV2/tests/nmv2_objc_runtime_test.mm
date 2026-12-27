@@ -7049,6 +7049,174 @@ static void test_counter_sample_buffer_and_timestamps(id<MTLDevice> dev) {
     printf("PASS: test_counter_sample_buffer_and_timestamps\n");
 }
 
+@interface NMV2TestIOScratch : NSObject <MTLIOScratchBuffer> {
+@public
+    id<MTLBuffer> _buffer;
+}
+@property(readonly) id<MTLBuffer> buffer;
+@end
+@implementation NMV2TestIOScratch
+- (id<MTLBuffer>)buffer { return _buffer; }
+@end
+
+@interface NMV2TestIOScratchAllocator : NSObject <MTLIOScratchBufferAllocator> {
+@public
+    id<MTLDevice> _dev;
+    BOOL _deny;
+    std::atomic<uint32_t> _calls;
+}
+@end
+@implementation NMV2TestIOScratchAllocator
+- (id<MTLIOScratchBuffer>)newScratchBufferWithMinimumSize:(NSUInteger)minimumSize {
+    _calls.fetch_add(1u, std::memory_order_relaxed);
+    if (_deny) return nil;
+    NMV2TestIOScratch *sb = [[NMV2TestIOScratch alloc] init];
+    sb->_buffer = [_dev newBufferWithLength:minimumSize options:MTLResourceStorageModeShared];
+    return sb;
+}
+@end
+
+static void test_metal3_io_command_queue_and_compression(id<MTLDevice> dev) {
+    NSError *err = nil;
+    // 1. Negative validation: missing file returns MTLIOErrorURLInvalid.
+    NSURL *missingUrl = [NSURL fileURLWithPath:@"/tmp/nmv2_nonexistent_io_test_file.bin"];
+    id<MTLIOFileHandle> badH = [dev newIOFileHandleWithURL:missingUrl error:&err];
+    assert(badH == nil && err != nil && [err.domain isEqualToString:MTLIOErrorDomain] &&
+           err.code == MTLIOErrorURLInvalid);
+
+    // 2. Create deterministic 12 KiB test file on disk.
+    char rawPath[] = "/tmp/nmv2_io_raw_XXXXXX";
+    int fd = mkstemp(rawPath);
+    assert(fd >= 0);
+    std::vector<uint8_t> expected(12288);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        expected[i] = static_cast<uint8_t>((i * 73u + (i >> 5) + 17u) & 0xFFu);
+    }
+    assert(write(fd, expected.data(), expected.size()) == static_cast<ssize_t>(expected.size()));
+    close(fd);
+
+    NSURL *rawUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:rawPath]];
+    err = nil;
+    id<MTLIOFileHandle> rawHandle = [dev newIOFileHandleWithURL:rawUrl error:&err];
+    assert(rawHandle != nil && err == nil);
+    rawHandle.label = @"raw-test";
+    assert([rawHandle.label isEqualToString:@"raw-test"]);
+
+    // 3. Create serial IO queue with custom scratch allocator.
+    NMV2TestIOScratchAllocator *alloc = [[NMV2TestIOScratchAllocator alloc] init];
+    alloc->_dev = dev;
+    alloc->_deny = NO;
+    alloc->_calls.store(0u, std::memory_order_relaxed);
+
+    MTLIOCommandQueueDescriptor *qd = [[MTLIOCommandQueueDescriptor alloc] init];
+    qd.type = MTLIOCommandQueueTypeSerial;
+    qd.priority = MTLIOPriorityHigh;
+    qd.maxCommandBufferCount = 16;
+    qd.scratchBufferAllocator = alloc;
+    err = nil;
+    id<MTLIOCommandQueue> iq = [dev newIOCommandQueueWithDescriptor:qd error:&err];
+    assert(iq != nil && err == nil);
+    iq.label = @"io-serial";
+
+    // 4. Test loadBytes, loadBuffer (Shared + Private), loadTexture, events, copyStatusToBuffer, handler.
+    std::vector<uint8_t> bytesOut(2048, 0);
+    id<MTLBuffer> sharedBuf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> privBuf = [dev newBufferWithLength:1024 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> statusBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    memset(statusBuf.contents, 0xCC, 64);
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:32 height:32 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+
+    id<MTLSharedEvent> evWait = [dev newSharedEvent];
+    id<MTLSharedEvent> evSig = [dev newSharedEvent];
+    assert(evWait && evSig);
+
+    std::atomic<bool> handlerRan{false};
+    std::atomic<bool> *handlerRanPtr = &handlerRan;
+    id<MTLIOCommandBuffer> cb = [iq commandBuffer];
+    [cb waitForEvent:evWait value:1];
+    [cb loadBytes:bytesOut.data() size:2048 sourceHandle:rawHandle sourceHandleOffset:333];
+    [cb loadBuffer:sharedBuf offset:128 size:3000 sourceHandle:rawHandle sourceHandleOffset:4096];
+    [cb loadBuffer:privBuf offset:0 size:1024 sourceHandle:rawHandle sourceHandleOffset:512];
+    [cb loadTexture:tex slice:0 level:0 size:MTLSizeMake(32, 32, 1)
+      sourceBytesPerRow:128 sourceBytesPerImage:4096 destinationOrigin:MTLOriginMake(0, 0, 0)
+           sourceHandle:rawHandle sourceHandleOffset:2048];
+    [cb addBarrier];
+    [cb signalEvent:evSig value:7];
+    [cb copyStatusToBuffer:statusBuf offset:8];
+    [cb addCompletedHandler:^(id<MTLIOCommandBuffer> doneCb) {
+        assert(doneCb.status == MTLIOStatusComplete);
+        handlerRanPtr->store(true, std::memory_order_release);
+    }];
+    [cb commit];
+    evWait.signaledValue = 1;
+    [cb waitUntilCompleted];
+
+    assert(cb.status == MTLIOStatusComplete && cb.error == nil);
+    assert(evSig.signaledValue == 7u);
+    assert(handlerRan.load(std::memory_order_acquire));
+    assert(alloc->_calls.load(std::memory_order_relaxed) >= 2u); // privBuf + tex
+    assert(memcmp(bytesOut.data(), expected.data() + 333, 2048) == 0);
+    assert(memcmp(static_cast<const uint8_t *>(sharedBuf.contents) + 128, expected.data() + 4096, 3000) == 0);
+    int64_t writtenStatus = -1;
+    memcpy(&writtenStatus, static_cast<const uint8_t *>(statusBuf.contents) + 8, sizeof(writtenStatus));
+    assert(writtenStatus == static_cast<int64_t>(MTLIOStatusComplete));
+
+    // 5. Test all 5 MTLIOCompressionMethod codecs with unaligned cross-chunk reads.
+    const MTLIOCompressionMethod methods[] = {
+        MTLIOCompressionMethodZlib,
+        MTLIOCompressionMethodLZFSE,
+        MTLIOCompressionMethodLZ4,
+        MTLIOCompressionMethodLZMA,
+        MTLIOCompressionMethodLZBitmap,
+    };
+    for (MTLIOCompressionMethod m : methods) {
+        char compPath[] = "/tmp/nmv2_io_comp_XXXXXX";
+        int cfd = mkstemp(compPath);
+        assert(cfd >= 0);
+        close(cfd);
+        MTLIOCompressionContext ctx = MTLIOCreateCompressionContext(compPath, m, 4096);
+        assert(ctx != nullptr);
+        MTLIOCompressionContextAppendData(ctx, expected.data(), expected.size());
+        assert(MTLIOFlushAndDestroyCompressionContext(ctx) == MTLIOCompressionStatusComplete);
+
+        NSURL *cUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:compPath]];
+        err = nil;
+        id<MTLIOFileHandle> ch = [dev newIOFileHandleWithURL:cUrl compressionMethod:m error:&err];
+        assert(ch != nil && err == nil);
+
+        std::vector<uint8_t> decOut(5555, 0);
+        id<MTLIOCommandBuffer> ccb = [iq commandBuffer];
+        [ccb loadBytes:decOut.data() size:decOut.size() sourceHandle:ch sourceHandleOffset:3000];
+        [ccb commit];
+        [ccb waitUntilCompleted];
+        assert(ccb.status == MTLIOStatusComplete && ccb.error == nil);
+        assert(memcmp(decOut.data(), expected.data() + 3000, decOut.size()) == 0);
+        unlink(compPath);
+    }
+
+    // 6. Test out-of-bounds read -> MTLIOStatusError, and denied scratch allocator -> MTLIOStatusCancelled.
+    id<MTLIOCommandBuffer> errCb = [iq commandBuffer];
+    [errCb loadBytes:bytesOut.data() size:2048 sourceHandle:rawHandle sourceHandleOffset:12000];
+    [errCb commit];
+    [errCb waitUntilCompleted];
+    assert(errCb.status == MTLIOStatusError && errCb.error != nil);
+
+    alloc->_deny = YES;
+    id<MTLIOCommandBuffer> cancelCb = [iq commandBuffer];
+    [cancelCb loadBuffer:privBuf offset:0 size:1024 sourceHandle:rawHandle sourceHandleOffset:0];
+    [cancelCb commit];
+    [cancelCb waitUntilCompleted];
+    assert(cancelCb.status == MTLIOStatusCancelled);
+
+    unlink(rawPath);
+    printf("PASS: test_metal3_io_command_queue_and_compression\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -7120,6 +7288,7 @@ int main() {
         NMV2_RUN_TEST(test_xr10_formats_and_color_helpers, dev);
         NMV2_RUN_TEST(test_ycbcr_color_helpers_and_raw_swizzle, dev);
         NMV2_RUN_TEST(test_counter_sample_buffer_and_timestamps, dev);
+        NMV2_RUN_TEST(test_metal3_io_command_queue_and_compression, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

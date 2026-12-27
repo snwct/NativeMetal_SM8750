@@ -515,6 +515,7 @@ def compile_cpp_and_objc(
     units.append((objc_dir / "NMV2BinaryArchiveCodec.cpp", obj_dir / "NMV2BinaryArchiveCodec.o", objc_cpp_flags))
     units.append((objc_dir / "NMV2BinaryArchiveKey.mm", obj_dir / "NMV2BinaryArchiveKey.o", objc_flags))
     units.append((objc_dir / "NMV2CounterSampleBuffer.mm", obj_dir / "NMV2CounterSampleBuffer.o", objc_flags))
+    units.append((objc_dir / "NMV2IOCommandQueue.mm", obj_dir / "NMV2IOCommandQueue.o", objc_flags))
     units.append((objc_dir / "NativeAdrenoMetalV2.mm", obj_dir / "NativeAdrenoMetalV2.o", objc_flags))
 
     def _compile_one(item: tuple[Path, Path, list[str]]) -> Path:
@@ -690,6 +691,7 @@ def main() -> int:
         *(str(lib) for lib in mesa_libs),
         *(tok for fw in frameworks for tok in ("-framework", fw)),
         "-lz",
+        "-lcompression",
         "-lobjc",
         "-lc++",
         "-lSystem",

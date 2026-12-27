@@ -159,6 +159,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NMV2BinaryArchiveCodec.h"
 #include "NMV2BinaryArchiveKey.h"
 #include "NMV2CounterSampleBuffer.h"
+#include "NMV2IOCommandQueue.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #if __has_include("air_to_nir/le_codec.hpp")
@@ -51017,6 +51018,27 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
                                                  error:(NSError **)error {
     return nmba_create_archive((id<MTLDevice>)self, descriptor, error);
+}
+
+- (id<MTLIOCommandQueue>)newIOCommandQueueWithDescriptor:(MTLIOCommandQueueDescriptor *)descriptor
+                                                   error:(NSError **)error {
+    return nmv2_new_io_command_queue((id<MTLDevice>)self, descriptor, error);
+}
+- (id<MTLIOFileHandle>)newIOFileHandleWithURL:(NSURL *)url error:(NSError **)error {
+    return nmv2_new_io_file_handle((id<MTLDevice>)self, url, error);
+}
+- (id<MTLIOFileHandle>)newIOFileHandleWithURL:(NSURL *)url
+                            compressionMethod:(MTLIOCompressionMethod)compressionMethod
+                                        error:(NSError **)error {
+    return nmv2_new_io_compressed_file_handle((id<MTLDevice>)self, url, compressionMethod, error);
+}
+- (id<MTLIOFileHandle>)newIOHandleWithURL:(NSURL *)url error:(NSError **)error {
+    return nmv2_new_io_file_handle((id<MTLDevice>)self, url, error);
+}
+- (id<MTLIOFileHandle>)newIOHandleWithURL:(NSURL *)url
+                        compressionMethod:(MTLIOCompressionMethod)compressionMethod
+                                    error:(NSError **)error {
+    return nmv2_new_io_compressed_file_handle((id<MTLDevice>)self, url, compressionMethod, error);
 }
 
 // nm03 P0-1: Populate `_MTLDevice`'s embedded limits struct (read directly by macOS IconRendering /

@@ -143,6 +143,7 @@ def main() -> int:
         for src in (
             objc_dir / "NMV2BinaryArchiveKey.mm",
             objc_dir / "NMV2CounterSampleBuffer.mm",
+            objc_dir / "NMV2IOCommandQueue.mm",
             objc_dir / "NativeAdrenoMetalV2.mm",
             objc_dir / "tests/nmv2_objc_runtime_test.mm",
         ):
@@ -201,6 +202,7 @@ def main() -> int:
                 "IOKit",
                 "-framework",
                 "OSLog",
+                "-lcompression",
                 "-Wl,-weak_framework,IOGPU",
                 "-o",
                 str(bin_path),
