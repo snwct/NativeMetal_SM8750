@@ -152,6 +152,7 @@ def main() -> int:
             objc_dir / "NMV2MeshPipeline.mm",
             objc_dir / "NMV2RayTracing.mm",
             objc_dir / "NMV2Metal31Support.mm",
+            objc_dir / "NMV2ResidencySet.mm",
             objc_dir / "NativeAdrenoMetalV2.mm",
             objc_dir / "tests/nmv2_objc_runtime_test.mm",
         ):

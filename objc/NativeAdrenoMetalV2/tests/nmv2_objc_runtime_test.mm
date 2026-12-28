@@ -33,6 +33,7 @@
 #import "../NativeMetalColorHelpers.h"
 #import "../NMV2CounterSampleBuffer.h"
 #import "../NMV2FunctionLinking.h"
+#import "../NMV2ResidencySet.h"
 #import "../NMV2IndirectCommandBuffer.h"
 #import "../NMV2ResourceStateCommandEncoder.h"
 #import "../NMV2Metal31Support.h"
@@ -456,7 +457,81 @@ static void test_residency_set_roundtrip(id<MTLDevice> dev) {
     dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
     [rs commit];
     assert(rs.allocationCount == 0 && rs.allocatedSize == 0);
-    printf("PASS: MTLResidencySet add/commit/remove (single and 8 threads)\n");
+
+    // Metal 3.2 atomic snapshot isolation, MTLAllocation conformance, multi-add/remove,
+    // requestResidency/endResidency, and batch-segment split replay.
+    id<MTLBuffer> bA = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bB = [dev newBufferWithLength:8192 options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *tDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                     width:16
+                                                                                    height:16
+                                                                                 mipmapped:NO];
+    tDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> tA = [dev newTextureWithDescriptor:tDesc];
+    MTLHeapDescriptor *hDesc = [[MTLHeapDescriptor alloc] init];
+    hDesc.size = 65536;
+    hDesc.storageMode = MTLStorageModePrivate;
+    id<MTLHeap> hA = [dev newHeapWithDescriptor:hDesc];
+    assert(bA != nil && bB != nil && tA != nil && hA != nil);
+    assert([bA conformsToProtocol:@protocol(MTLAllocation)] && bA.allocatedSize >= 4096);
+    assert([tA conformsToProtocol:@protocol(MTLAllocation)] && tA.allocatedSize > 0);
+    assert([hA conformsToProtocol:@protocol(MTLAllocation)] && hA.allocatedSize >= 65536);
+
+    const id<MTLAllocation> batchAdd[3] = {bA, tA, hA};
+    [rs addAllocations:batchAdd count:3];
+    assert(rs.allocationCount == 3);
+    assert([rs containsAllocation:hA]);
+    assert(rs.allocatedSize == 0); // uncommitted!
+    NMV2ResidencySet *nrs = (NMV2ResidencySet *)rs;
+    assert([nrs nmv2CommittedSnapshot].count == 0);
+    const uint64_t gen0 = nrs.currentGeneration;
+    assert(gen0 >= 3);
+    [rs commit];
+    assert(nrs.currentGeneration == gen0 + 1);
+    const uint64_t committedSz1 = rs.allocatedSize;
+    assert(committedSz1 >= bA.allocatedSize + tA.allocatedSize + hA.allocatedSize);
+    assert([nrs nmv2CommittedSnapshot].count == 3);
+
+    // Uncommitted add/remove must NOT alter committed snapshot or allocatedSize until next commit.
+    [rs addAllocation:bB];
+    [rs removeAllocation:bA];
+    assert(rs.allocationCount == 3);
+    assert([rs containsAllocation:bB] && ![rs containsAllocation:bA]);
+    assert(rs.allocatedSize == committedSz1);
+    assert([nrs nmv2CommittedSnapshot].count == 3);
+    assert([[nrs nmv2CommittedSnapshot] containsObject:bA]);
+    assert(![[nrs nmv2CommittedSnapshot] containsObject:bB]);
+
+    [rs requestResidency];
+    assert([nrs nmv2IsResident]);
+    [rs commit];
+    assert(nrs.currentGeneration == gen0 + 2);
+    assert([[nrs nmv2CommittedSnapshot] containsObject:bB]);
+    assert(![[nrs nmv2CommittedSnapshot] containsObject:bA]);
+    assert(rs.allocatedSize >= bB.allocatedSize + tA.allocatedSize + hA.allocatedSize);
+
+    // Queue batch add/remove + CB useResidencySets across split batch segment.
+    const id<MTLResidencySet> rsArr[1] = {rs};
+    [q addResidencySets:rsArr count:1];
+    id<MTLCommandBuffer> cbSplit = [q commandBuffer];
+    [cbSplit useResidencySets:rsArr count:1];
+    SEL sealSel = sel_registerName("_sealCurrentBatchSegment");
+    assert([cbSplit respondsToSelector:sealSel]);
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(cbSplit, sealSel)); // Replay residency snapshot onto fresh split segment.
+    [cbSplit commit];
+    [cbSplit waitUntilCompleted];
+    assert(cbSplit.status == MTLCommandBufferStatusCompleted);
+    [q removeResidencySets:rsArr count:1];
+
+    const id<MTLAllocation> batchRem[2] = {bB, hA};
+    [rs removeAllocations:batchRem count:2];
+    [rs removeAllocation:tA];
+    [rs commit];
+    [rs endResidency];
+    assert(![nrs nmv2IsResident]);
+    assert(rs.allocationCount == 0 && rs.allocatedSize == 0);
+
+    printf("PASS: MTLResidencySet add/commit/remove (single and 8 threads + atomic snapshot + split replay)\n");
 }
 
 @protocol NMV2SyntheticDefenseProto <NSObject>

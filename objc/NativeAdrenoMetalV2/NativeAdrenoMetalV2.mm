@@ -168,6 +168,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NMV2MeshPipeline.h"
 #include "NMV2RayTracing.h"
 #include "NMV2Metal31Support.h"
+#import "NMV2ResidencySet.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #if __has_include("air_to_nir/le_codec.hpp")
@@ -11403,19 +11404,6 @@ static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
 - (void)_reclaimAliasableRangeOffset:(uint64_t)offset size:(uint64_t)size;
 @end
 
-@interface NMV2ResidencySet : NMV2Object <MTLResidencySet> {
-@public
-    NMV2Lock _lock;
-    __weak id<MTLDevice> _device;
-    NSString *_label;
-    NSMutableOrderedSet<id<MTLAllocation>> *_pending;
-    NSArray<id<MTLAllocation>> *_committed;
-    uint64_t _allocatedSize;
-    BOOL _resident;
-}
-- (NSArray<id<MTLAllocation>> *)_snapshotAllocations;
-@end
-
 // ============================================================================
 // Shader / Pipeline / State / Sync Objects
 // ============================================================================
@@ -13427,6 +13415,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint32_t _diagMaxCsPvt;
     uint32_t _diagMaxCsRegs;
     NSMutableArray<NSArray<id<MTLAllocation>> *> *_residencySnapshots;
+    NSMutableArray<NMV2ResidencySet *> *_attachedResidencySets;
     MTLCommandBufferErrorOption _errorOptions;
     BOOL _profilingEnabled;
     BOOL _sharedIndirectionTable;
@@ -13454,6 +13443,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
 @property(copy, nullable) NSString *label;
 - (NSMutableDictionary *)userDictionary;
 - (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor;
+- (void)_refreshAttachedResidencySetsAtCommit;
 - (BOOL)_sealCurrentBatchSegment;
 - (void)_emitPendingGpuRotPresents;
 - (BOOL)_recordCommandAccesses:(const std::vector<NMV2CmdPhysAccess> &)accesses
@@ -18331,6 +18321,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     }
 }
 - (NSUInteger)currentAllocatedSize { return (NSUInteger)_res.size_bytes; }
+- (NSUInteger)allocatedSize { return _backingPurged ? 0u : (NSUInteger)_res.size_bytes; }
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment {
     if (_sparsePool) {
         const uint64_t avail = [_sparsePool freeBytes];
@@ -19569,108 +19560,6 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
                                                                 offset:(NSUInteger)offset {
     (void)descriptor; (void)offset;
     return nil;
-}
-@end
-
-@implementation NMV2ResidencySet
-+ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalResidencySet"; }
-- (instancetype)init {
-    self = [super init];
-    if (!self) return nil;
-    _pending = [[NSMutableOrderedSet alloc] init];
-    _committed = @[];
-    return self;
-}
-- (id<MTLDevice>)device { return _device; }
-- (NSString *)label { return _label; }
-// Sum of the allocations as of the last -commit (Metal semantics).
-- (uint64_t)allocatedSize {
-    NMV2_LOCK(self) {
-        return _allocatedSize;
-    }
-}
-- (void)requestResidency {
-    NMV2_LOCK(self) {
-        _resident = YES;
-    }
-}
-- (void)endResidency {
-    NMV2_LOCK(self) {
-        _resident = NO;
-    }
-}
-- (void)addAllocation:(id<MTLAllocation>)allocation {
-    if (!allocation) return;
-    NMV2_LOCK(self) {
-        if (!_pending) _pending = [[NSMutableOrderedSet alloc] init];
-        [_pending addObject:allocation];
-    }
-}
-- (void)addAllocations:(const id<MTLAllocation> _Nonnull[_Nonnull])allocations
-                 count:(NSUInteger)count {
-    if (!allocations || count == 0) return;
-    NMV2_LOCK(self) {
-        if (!_pending) _pending = [[NSMutableOrderedSet alloc] initWithCapacity:count];
-        for (NSUInteger i = 0; i < count; ++i) {
-            if (allocations[i]) [_pending addObject:allocations[i]];
-        }
-    }
-}
-- (void)removeAllocation:(id<MTLAllocation>)allocation {
-    if (!allocation) return;
-    NMV2_LOCK(self) {
-        [_pending removeObject:allocation];
-    }
-}
-- (void)removeAllocations:(const id<MTLAllocation> _Nonnull[_Nonnull])allocations
-                    count:(NSUInteger)count {
-    if (!allocations || count == 0) return;
-    NMV2_LOCK(self) {
-        for (NSUInteger i = 0; i < count; ++i) {
-            if (allocations[i]) [_pending removeObject:allocations[i]];
-        }
-    }
-}
-- (void)removeAllAllocations {
-    NMV2_LOCK(self) {
-        [_pending removeAllObjects];
-    }
-}
-- (BOOL)containsAllocation:(id<MTLAllocation>)anAllocation {
-    if (!anAllocation) return NO;
-    NMV2_LOCK(self) {
-        return [_pending containsObject:anAllocation];
-    }
-}
-- (NSArray<id<MTLAllocation>> *)allAllocations {
-    NMV2_LOCK(self) {
-        return _pending ? [_pending.array copy] : @[];
-    }
-}
-- (NSUInteger)allocationCount {
-    NMV2_LOCK(self) {
-        return _pending ? _pending.count : 0;
-    }
-}
-- (void)commit {
-    NMV2_LOCK(self) {
-        _committed = _pending ? [_pending.array copy] : @[];
-        uint64_t total = 0;
-        for (id<MTLAllocation> a in _committed) {
-            if ([a respondsToSelector:@selector(allocatedSize)]) {
-                total += (uint64_t)[a allocatedSize];
-            } else if ([a isKindOfClass:[NMV2Heap class]]) {
-                total += ((NMV2Heap *)a)->_res.size_bytes;
-            }
-        }
-        _allocatedSize = total;
-    }
-}
-- (NSArray<id<MTLAllocation>> *)_snapshotAllocations {
-    NMV2_LOCK(self) {
-        if (_committed) return _committed;
-        return _pending ? [_pending.array copy] : @[];
-    }
 }
 @end
 
@@ -26857,6 +26746,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     for (NMV2ResidencySet *rs in queueSets) {
         [cb useResidencySet:rs];
     }
+    [cb _refreshAttachedResidencySetsAtCommit];
     // #510 P1 #6: Register committed shadow write counts BEFORE returning from `commit`
     // (and outside `_queueCond` to maintain strict lock hierarchy!).
     [cb _registerCommittedShadowWritesIfNeeded];
@@ -27352,35 +27242,69 @@ static inline BOOL nm_v2_ws_display_hold_active_for_state(NMV2DeviceState *st) {
     return gNmWsDisplayHoldEnabled.load(std::memory_order_acquire) ? YES : NO;
 }
 
+static void nm_v2_apply_residency_alloc_one(NmV2CommandBatch *batch, id<MTLAllocation> a) {
+    if (!batch || !a) return;
+    if ([a isKindOfClass:[NMV2Buffer class]]) {
+        NMV2Buffer *b = (NMV2Buffer *)a;
+        if (b->_res.token_id != 0) {
+            nm_v2_latch_buffer_gpu_written(b);
+            nm_v2_batch_use_resource(batch, b->_res.token_id, b->_res.token_generation,
+                                     b->_res.token_kind, b->_res.token_flags, 1u);
+        }
+    } else if ([a isKindOfClass:[NMV2Texture class]]) {
+        NMV2Texture *t = (NMV2Texture *)a;
+        const uint32_t isWr = (t->_desc && (nm_v2_usage_is_shader_writable(t->_desc.usage) || (t->_desc.usage & MTLTextureUsageRenderTarget))) ? 1u : 0u;
+        if (t->_res.token_id != 0) {
+            nm_v2_batch_use_resource(batch, t->_res.token_id, t->_res.token_generation,
+                                     t->_res.token_kind, t->_res.token_flags, isWr);
+        }
+        if (t->_plane1Res.token_id != 0) {
+            nm_v2_batch_use_resource(batch, t->_plane1Res.token_id, t->_plane1Res.token_generation,
+                                     t->_plane1Res.token_kind, t->_plane1Res.token_flags, isWr);
+        }
+    } else if ([a isKindOfClass:[NMV2Heap class]]) {
+        NMV2Heap *h = (NMV2Heap *)a;
+        if (h->_res.token_id != 0) {
+            nm_v2_batch_use_resource(batch, h->_res.token_id, h->_res.token_generation,
+                                     h->_res.token_kind, h->_res.token_flags, 1u);
+        }
+    } else if ([a isKindOfClass:[NMV2AccelerationStructure class]]) {
+        NMV2AccelerationStructure *as = (NMV2AccelerationStructure *)a;
+        id<MTLBuffer> backing = [as nmv2BackingBuffer];
+        if (backing) nm_v2_apply_residency_alloc_one(batch, backing);
+        for (id<MTLAccelerationStructure> blas in [as nmv2ReferencedBLASes]) {
+            if ([blas isKindOfClass:[NMV2AccelerationStructure class]]) {
+                id<MTLBuffer> bb = [(NMV2AccelerationStructure *)blas nmv2BackingBuffer];
+                if (bb) nm_v2_apply_residency_alloc_one(batch, bb);
+            }
+        }
+    } else if ([a isKindOfClass:[NMV2IndirectCommandBuffer class]]) {
+        id<MTLBuffer> backing = [(NMV2IndirectCommandBuffer *)a backingBuffer];
+        if (backing) nm_v2_apply_residency_alloc_one(batch, backing);
+    } else if ([a isKindOfClass:[NMV2ComputePipelineState class]]) {
+        NMV2ComputePipelineState *cpso = (NMV2ComputePipelineState *)a;
+        if (cpso->_shaderRes.token_id != 0) {
+            nm_v2_batch_use_resource(batch, cpso->_shaderRes.token_id, cpso->_shaderRes.token_generation,
+                                     cpso->_shaderRes.token_kind, cpso->_shaderRes.token_flags, 0u);
+        }
+    } else if ([a isKindOfClass:[NMV2RenderPipelineState class]]) {
+        NMV2RenderPipelineState *rpso = (NMV2RenderPipelineState *)a;
+        if (rpso->_vsRes.token_id != 0) {
+            nm_v2_batch_use_resource(batch, rpso->_vsRes.token_id, rpso->_vsRes.token_generation,
+                                     rpso->_vsRes.token_kind, rpso->_vsRes.token_flags, 0u);
+        }
+        if (rpso->_fsRes.token_id != 0) {
+            nm_v2_batch_use_resource(batch, rpso->_fsRes.token_id, rpso->_fsRes.token_generation,
+                                     rpso->_fsRes.token_kind, rpso->_fsRes.token_flags, 0u);
+        }
+    }
+}
+
 static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
                                                   NSArray<id<MTLAllocation>> *allocs) {
     if (!batch || !allocs || allocs.count == 0) return;
     for (id<MTLAllocation> a in allocs) {
-        if ([a isKindOfClass:[NMV2Buffer class]]) {
-            NMV2Buffer *b = (NMV2Buffer *)a;
-            if (b->_res.token_id != 0) {
-                nm_v2_latch_buffer_gpu_written(b);
-                nm_v2_batch_use_resource(batch, b->_res.token_id, b->_res.token_generation,
-                                         b->_res.token_kind, b->_res.token_flags, 1u);
-            }
-        } else if ([a isKindOfClass:[NMV2Texture class]]) {
-            NMV2Texture *t = (NMV2Texture *)a;
-            const uint32_t isWr = (t->_desc && (nm_v2_usage_is_shader_writable(t->_desc.usage) || (t->_desc.usage & MTLTextureUsageRenderTarget))) ? 1u : 0u;
-            if (t->_res.token_id != 0) {
-                nm_v2_batch_use_resource(batch, t->_res.token_id, t->_res.token_generation,
-                                         t->_res.token_kind, t->_res.token_flags, isWr);
-            }
-            if (t->_plane1Res.token_id != 0) {
-                nm_v2_batch_use_resource(batch, t->_plane1Res.token_id, t->_plane1Res.token_generation,
-                                         t->_plane1Res.token_kind, t->_plane1Res.token_flags, isWr);
-            }
-        } else if ([a isKindOfClass:[NMV2Heap class]]) {
-            NMV2Heap *h = (NMV2Heap *)a;
-            if (h->_res.token_id != 0) {
-                nm_v2_batch_use_resource(batch, h->_res.token_id, h->_res.token_generation,
-                                         h->_res.token_kind, h->_res.token_flags, 0u);
-            }
-        }
+        nm_v2_apply_residency_alloc_one(batch, a);
     }
 }
 
@@ -27497,20 +27421,40 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     (void)group; (void)dashboard; (void)values; (void)indices; (void)count;
 }
 - (void)encodeConditionalAbortEvent:(id<MTLEvent>)event { (void)event; }
-- (void)useResidencySet:(id<MTLResidencySet>)residencySet {
-    if (!residencySet || ![residencySet isKindOfClass:[NMV2ResidencySet class]]) return;
-    NMV2ResidencySet *rs = (NMV2ResidencySet *)residencySet;
-    NSArray<id<MTLAllocation>> *allocs = [rs _snapshotAllocations];
-    if (allocs.count == 0) return;
+- (void)_applyResidencySnapshot:(NSArray<id<MTLAllocation>> *)allocs {
+    if (!allocs || allocs.count == 0) return;
     if (_batch) nm_v2_apply_residency_allocs_to_batch(_batch, allocs);
     for (NMV2CmdSegment *seg in _segments) {
         if (seg && seg->_batch) nm_v2_apply_residency_allocs_to_batch(seg->_batch, allocs);
     }
     NMV2_LOCK(self) {
         if (!_residencySnapshots) _residencySnapshots = [[NSMutableArray alloc] init];
-        [_residencySnapshots addObject:allocs];
-        [_retainedObjects addObject:allocs];
+        if ([_residencySnapshots indexOfObjectIdenticalTo:allocs] == NSNotFound) {
+            [_residencySnapshots addObject:allocs];
+            [_retainedObjects addObject:allocs];
+        }
     }
+}
+- (void)_refreshAttachedResidencySetsAtCommit {
+    NSArray<NMV2ResidencySet *> *attached = nil;
+    NMV2_LOCK(self) {
+        if (_attachedResidencySets.count > 0) attached = [_attachedResidencySets copy];
+    }
+    for (NMV2ResidencySet *rs in attached) {
+        [self _applyResidencySnapshot:[rs nmv2CommittedSnapshot]];
+    }
+}
+- (void)useResidencySet:(id<MTLResidencySet>)residencySet {
+    if (!residencySet || ![residencySet isKindOfClass:[NMV2ResidencySet class]]) return;
+    NMV2ResidencySet *rs = (NMV2ResidencySet *)residencySet;
+    NMV2_LOCK(self) {
+        if (!_attachedResidencySets) _attachedResidencySets = [[NSMutableArray alloc] init];
+        if ([_attachedResidencySets indexOfObjectIdenticalTo:rs] == NSNotFound) {
+            [_attachedResidencySets addObject:rs];
+            [_retainedObjects addObject:rs];
+        }
+    }
+    [self _applyResidencySnapshot:[rs nmv2CommittedSnapshot]];
 }
 - (void)useResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
     if (!residencySets) return;
@@ -27937,6 +27881,11 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         // re-mark the chunk CPU-dirty before the later segment commits.
         _dataArenaMarkedForBatch = NO;
         _descArenaMarkedForBatch = NO;
+        if (_residencySnapshots.count > 0) {
+            for (NSArray<id<MTLAllocation>> *snap in _residencySnapshots) {
+                nm_v2_apply_residency_allocs_to_batch(fresh, snap);
+            }
+        }
     }
     _hasGpuCommands = NO;
     return YES;
@@ -31076,6 +31025,7 @@ static inline void nm_v2_a830_dec_active_uncommitted_lockfree(NMV2IoSurfaceRoot 
     }
     [self _emitPendingGpuRotPresents];
     [self _runCommitTimeUboCopies];
+    [self _refreshAttachedResidencySetsAtCommit];
     [self _registerCommittedShadowWritesIfNeeded];
     BOOL shouldRun = NO;
     NMV2_LOCK(self) {
@@ -48234,18 +48184,10 @@ static NMV2Texture *nm_v2_finalize_ycbcr_iosurface_texture(id<MTLDevice> device,
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"MTLResidencySetDescriptor is nil");
         return nil;
     }
-    NMV2ResidencySet *rs = [[NMV2ResidencySet alloc] init];
-    if (!rs) {
-        if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate NMV2ResidencySet");
-        return nil;
+    id<MTLResidencySet> rs = nmv2_new_residency_set((id<MTLDevice>)self, desc, error);
+    if (!rs && error && !*error) {
+        *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate NMV2ResidencySet");
     }
-    rs->_device = (id<MTLDevice>)self;
-    if (desc.label) rs->_label = [desc.label copy];
-    if (desc.initialCapacity > 0) {
-        rs->_pending = [[NSMutableOrderedSet alloc] initWithCapacity:desc.initialCapacity];
-    }
-    if (!rs->_pending) rs->_pending = [[NSMutableOrderedSet alloc] init];
-    rs->_committed = @[];
     return rs;
 }
 
