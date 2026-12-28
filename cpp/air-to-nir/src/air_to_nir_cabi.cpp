@@ -2842,6 +2842,7 @@ static NmAirStatus nm_air_compile_impl(NmAirCompiler *compiler,
     out_shader->reflection.ubo_ranges = dup_vec(res.ubo_ranges, &out_shader->reflection.ubo_range_count, oom);
     out_shader->reflection.inline_samplers = dup_vec(res.meta.inline_samplers, &out_shader->reflection.inline_sampler_count, oom);
     out_shader->reflection.imm_words = dup_vec(res.imm_words, &out_shader->reflection.imm_word_count, oom);
+    out_shader->reflection.log_table_bytes = dup_vec(res.meta.log_table_bytes, &out_shader->reflection.log_table_size, oom);
     if (oom || (!res.disasm_text.empty() && !out_shader->disasm_utf8) ||
         (!res.nir_text.empty() && !out_shader->nir_utf8)) {
         nm_air_shader_free(out_shader);
@@ -2967,6 +2968,7 @@ static NmAirStatus nm_air_compile_mesh_passthrough_vs_impl(NmAirCompiler *compil
     out_shader->reflection.ubo_ranges = dup_vec(res.ubo_ranges, &out_shader->reflection.ubo_range_count, oom);
     out_shader->reflection.inline_samplers = dup_vec(res.meta.inline_samplers, &out_shader->reflection.inline_sampler_count, oom);
     out_shader->reflection.imm_words = dup_vec(res.imm_words, &out_shader->reflection.imm_word_count, oom);
+    out_shader->reflection.log_table_bytes = dup_vec(res.meta.log_table_bytes, &out_shader->reflection.log_table_size, oom);
     if (oom) {
         nm_air_shader_free(out_shader);
         return NM_AIR_ERR_OUT_OF_MEMORY;
@@ -3073,6 +3075,7 @@ void nm_air_shader_free(NmAirCompiledShader *shader) {
     std::free(shader->reflection.ubo_ranges);
     std::free(shader->reflection.inline_samplers);
     std::free(shader->reflection.imm_words);
+    std::free(shader->reflection.log_table_bytes);
     std::memset(shader, 0, sizeof(*shader));
 }
 

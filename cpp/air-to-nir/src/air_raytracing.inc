@@ -105,8 +105,10 @@
 
     static bool is_raytracing_intrinsic(const std::string &name) {
         return starts_with(name, "air.intersect.") ||
+               starts_with(name, "air.intersect_direct_access") ||
                name == "air.intersect" ||
                contains(name, "_intersection_query") ||
+               contains(name, "_intersection_result") ||
                contains(name, "_acceleration_structure") ||
                contains(name, "_intersection_function_table");
     }
@@ -993,6 +995,155 @@
                                 ") for " + name);
             }
             return true;
+        }
+
+        // 2b. MSL 3.2 Direct Access: air.intersect_direct_access.<tags>(...)
+        if (name == "air.intersect_direct_access" || starts_with(name, "air.intersect_direct_access.")) {
+            if (!rt_check_supported_tags(name)) return false;
+            const bool has_inst = contains(name, ".instancing");
+            const bool has_tri = contains(name, ".triangle_data");
+            const bool has_ws = contains(name, ".world_space_data");
+            const size_t min_args = has_inst ? 20u : 18u;
+            if (args.size() < min_args) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "air.intersect_direct_access argument count mismatch: " + name);
+            }
+            nir_def *orig = args[0].ssa;
+            nir_def *dir = args[1].ssa;
+            nir_def *tmin = args[2].ssa;
+            nir_def *tmax = args[3].ssa;
+            nir_def *accel_va = args[4].is_ptr ? materialize_rt_va(args[4].ptr) : nir_imm_int64(&b_, 0);
+            nir_def *ray_mask = has_inst ? args[5].ssa : nir_imm_int(&b_, -1);
+            const size_t pbase = has_inst ? 9u : 8u;
+            nir_def *winding = args[pbase + 0u].ssa;
+            nir_def *tri_cull = args[pbase + 1u].ssa;
+            nir_def *geom_cull = args[pbase + 2u].ssa;
+            nir_def *opac_cull = args[pbase + 3u].ssa;
+            nir_def *force_opac = args[pbase + 4u].ssa;
+            nir_def *accept_any = args[has_inst ? 19u : 17u].ssa;
+
+            const uint32_t qid = rt_alloc_query(has_inst, has_tri, has_ws);
+            RtQueryState &q = rt_queries_[qid];
+            rt_emit_reset(q, orig, dir, tmin, tmax, accel_va, ray_mask,
+                          winding, tri_cull, geom_cull, opac_cull, force_opac, accept_any);
+            (void)rt_emit_step_next(q, /*auto_commit_all=*/true);
+
+            AirVal ref_val{};
+            ref_val.is_ptr = true;
+            ref_val.ptr.kind = PtrKind::RayQuery;
+            ref_val.ptr.ray_query_id = qid;
+
+            if (inst.type_id < cur_mod_->types.size() &&
+                cur_mod_->types[inst.type_id].kind == TypeKind::Struct) {
+                const auto &fields = cur_mod_->types[inst.type_id].fields;
+                out.is_agg = true;
+                out.agg.reserve(fields.size());
+                if (!fields.empty()) {
+                    ref_val.type_id = fields[0];
+                    out.agg.push_back(std::move(ref_val));
+                }
+                for (size_t fi = 1u; fi < fields.size(); ++fi) {
+                    AirVal pv{};
+                    pv.type_id = fields[fi];
+                    pv.is_ptr = true;
+                    pv.ptr.kind = PtrKind::GlobalAddr;
+                    pv.ptr.global_va = nir_imm_int64(&b_, 0);
+                    out.agg.push_back(std::move(pv));
+                }
+            } else {
+                ref_val.type_id = inst.type_id;
+                out = std::move(ref_val);
+            }
+            return true;
+        }
+
+        // 2c. MSL 3.2 Direct Access result getters: air.*_intersection_result*
+        if (contains(name, "_intersection_result")) {
+            if (!rt_check_supported_tags(name)) return false;
+            if (args.empty() || !args[0].is_ptr || args[0].ptr.kind != PtrKind::RayQuery ||
+                args[0].ptr.ray_query_id >= rt_queries_.size()) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "intersection_result intrinsic missing valid result ref: " + name);
+            }
+            RtQueryState &q = rt_queries_[args[0].ptr.ray_query_id];
+            if (starts_with(name, "air.get_type_intersection_result")) {
+                out.ssa = nir_load_var(&b_, q.comm_type);
+                return true;
+            }
+            if (starts_with(name, "air.get_distance_intersection_result")) {
+                out.ssa = nir_load_var(&b_, q.comm_dist);
+                return true;
+            }
+            if (starts_with(name, "air.get_primitive_id_intersection_result")) {
+                out.ssa = nir_load_var(&b_, q.comm_prim_id);
+                return true;
+            }
+            if (starts_with(name, "air.get_geometry_id_intersection_result")) {
+                out.ssa = nir_load_var(&b_, q.comm_geom_id);
+                return true;
+            }
+            if (starts_with(name, "air.get_instance_id_intersection_result")) {
+                out.ssa = nir_load_var(&b_, q.comm_inst_id);
+                return true;
+            }
+            if (starts_with(name, "air.get_user_instance_id_intersection_result")) {
+                out.ssa = nir_load_var(&b_, q.comm_user_id);
+                return true;
+            }
+            if (starts_with(name, "air.get_instance_count_intersection_result")) {
+                out.ssa = q.has_instancing
+                              ? nir_b2i32(&b_, nir_ine_imm(&b_, nir_load_var(&b_, q.comm_type), 0))
+                              : nir_imm_int(&b_, 0);
+                return true;
+            }
+            if (starts_with(name, "air.get_triangle_barycentric_coord_intersection_result")) {
+                out.ssa = nir_load_var(&b_, q.comm_bary);
+                return true;
+            }
+            if (starts_with(name, "air.is_triangle_front_facing_intersection_result")) {
+                out.ssa = nir_load_var(&b_, q.comm_front);
+                return true;
+            }
+            if (starts_with(name, "air.get_primitive_data_intersection_result")) {
+                out.is_ptr = true;
+                out.ptr.kind = PtrKind::GlobalAddr;
+                out.ptr.global_va = nir_imm_int64(&b_, 0);
+                return true;
+            }
+            if (starts_with(name, "air.get_ray_origin_intersection_result")) {
+                out.ssa = nir_load_var(&b_, q.w_orig);
+                return true;
+            }
+            if (starts_with(name, "air.get_ray_direction_intersection_result")) {
+                out.ssa = nir_load_var(&b_, q.w_dir);
+                return true;
+            }
+            if (starts_with(name, "air.get_ray_min_distance_intersection_result")) {
+                out.ssa = nir_load_var(&b_, q.tmin);
+                return true;
+            }
+            if (starts_with(name, "air.get_object_to_world_transform_intersection_result") ||
+                starts_with(name, "air.get_world_to_object_transform_intersection_result")) {
+                const uint32_t mat_off = starts_with(name, "air.get_object_to_world_") ? 32u : 96u;
+                nir_def *cols[4];
+                rt_load_hit_matrix_or_identity(q, q.comm_type, q.comm_inst_slot, mat_off, cols);
+                if (inst.type_id >= cur_mod_->types.size() ||
+                    cur_mod_->types[inst.type_id].kind != TypeKind::Struct ||
+                    cur_mod_->types[inst.type_id].fields.size() != 4u) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unexpected transform return type: " + name);
+                }
+                const auto &f = cur_mod_->types[inst.type_id].fields;
+                out.is_agg = true;
+                out.agg.reserve(4u);
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    AirVal cv{};
+                    cv.type_id = f[c];
+                    cv.ssa = cols[c];
+                    out.agg.push_back(std::move(cv));
+                }
+                return true;
+            }
+            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported intersection_result intrinsic: " + name);
         }
 
         // 3. intersection_query lifecycle & accessors

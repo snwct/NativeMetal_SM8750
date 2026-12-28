@@ -6315,7 +6315,7 @@ static bool test_sha256_two_part_parity() {
 }
 
 static bool test_fc_cache_and_v12_cache_key_guards() {
-    if (NM_AIR_CABI_VERSION != 6u || NM_AIR_CACHE_FORMAT_VERSION != 12u ||
+    if (NM_AIR_CABI_VERSION != 7u || NM_AIR_CACHE_FORMAT_VERSION != 13u ||
         NM_AIR_MAX_UBO_DIV_SPECS != 8u) {
         std::fprintf(stderr, "[FAIL] unexpected ABI/cache versions: cabi=%u cache=%u max_ubo=%u\n",
                      NM_AIR_CABI_VERSION, NM_AIR_CACHE_FORMAT_VERSION, NM_AIR_MAX_UBO_DIV_SPECS);
@@ -6323,7 +6323,8 @@ static bool test_fc_cache_and_v12_cache_key_guards() {
     }
     if (NM_AIR_REFL_USES_SIMDGROUP_MATRIX != (1u << 26) ||
         NM_AIR_REFL_CS_WGS_IDIV != (1u << 27) ||
-        NM_AIR_REFL_CS_WGS_LOOP != (1u << 28)) {
+        NM_AIR_REFL_CS_WGS_LOOP != (1u << 28) ||
+        NM_AIR_REFL_USES_LOGGING != (1u << 31)) {
         std::fprintf(stderr, "[FAIL] unexpected reflection flag bit positions\n");
         return false;
     }
@@ -8972,6 +8973,279 @@ bool test_m3_p2_3_raytracing_ir3(struct ir3_compiler *ir3) {
     std::printf("[PASS] m3_p2_3 raytracing IR3 lowering: intersect.instancing.triangle_data.world_space_data + intersection_query loop + curve_data reject\n");
     return true;
 }
+
+static bool test_m32_logging_global_bindings_coherent_and_rt_direct(struct ir3_compiler *ir3) {
+    // 1. MSL 3.2 air.os_log + air.max_work_group_size + !air.global_bindings +
+    //    device_coherent texture read/write + device_coherent buffer load/store + atomic.fence.
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti8 = mb.t_int(8);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv2i = mb.t_vec(ti32, 2);
+        const uint32_t tv4f = mb.t_vec(tf32, 4);
+        const uint32_t tp_i8c = mb.t_ptr(ti8, 2);
+        const uint32_t tp_void0 = mb.t_ptr(ti8, 0);
+        const uint32_t tp_i32d = mb.t_ptr(ti32, 1);
+        const uint32_t tp_tex = mb.t_ptr(mb.t_opaque("struct._texture2d_t"), 1);
+        const uint32_t tp_smp = mb.t_ptr(mb.t_opaque("struct._sampler_t"), 2);
+        const uint32_t t_tex_ret = mb.t_struct({tv4f, ti8});
+
+        auto add_str_global = [&](const char *name, const char *txt) -> uint32_t {
+            const size_t n = std::strlen(txt) + 1u;
+            AirType arr_t{}; arr_t.kind = TypeKind::Array; arr_t.elem_type = ti8; arr_t.count = static_cast<uint32_t>(n);
+            const uint32_t t_arr = static_cast<uint32_t>(mb.mod.types.size());
+            mb.mod.types.push_back(arr_t);
+            AirConstant c{}; c.kind = ValueKind::ConstDataSeq; c.type_id = t_arr;
+            for (size_t i = 0; i < n; ++i) c.data.push_back(static_cast<uint8_t>(txt[i]));
+            const uint32_t c_vid = static_cast<uint32_t>(mb.mod.values.size());
+            mb.mod.constants.push_back(c);
+            mb.mod.values.push_back({ValueKind::ConstDataSeq, t_arr, static_cast<uint32_t>(mb.mod.constants.size() - 1u)});
+
+            AirGlobalVar gv{};
+            gv.name = name;
+            gv.value_id = static_cast<uint32_t>(mb.mod.values.size());
+            gv.value_type_id = t_arr;
+            gv.ptr_type_id = mb.t_ptr(t_arr, 2);
+            gv.addr_space = 2;
+            gv.is_const = true;
+            gv.init_val_id = c_vid + 1u;
+            mb.mod.globals.push_back(gv);
+            mb.mod.values.push_back({ValueKind::GlobalVar, gv.ptr_type_id, static_cast<uint32_t>(mb.mod.globals.size() - 1u)});
+            return gv.value_id;
+        };
+
+        const uint32_t g_sub = add_str_global(".str.sub", "com.nm.m32");
+        const uint32_t g_cat = add_str_global(".str.cat", "unit");
+        const uint32_t g_fmt = add_str_global(".str.fmt", "tid=%u");
+
+        // Global resource bindings (!air.global_bindings): buffer(0) & texture(0)
+        AirGlobalVar gb_buf{};
+        gb_buf.name = "g_out_buf";
+        gb_buf.value_id = static_cast<uint32_t>(mb.mod.values.size());
+        gb_buf.value_type_id = tp_i32d;
+        gb_buf.ptr_type_id = mb.t_ptr(tp_i32d, 2);
+        gb_buf.addr_space = 2;
+        gb_buf.is_const = true;
+        mb.mod.globals.push_back(gb_buf);
+        mb.mod.values.push_back({ValueKind::GlobalVar, gb_buf.ptr_type_id, static_cast<uint32_t>(mb.mod.globals.size() - 1u)});
+        AirArgMeta gb_buf_meta{};
+        gb_buf_meta.kind = AirArgKind::Buffer;
+        gb_buf_meta.location_index = 0;
+        gb_buf_meta.address_space = 1;
+        gb_buf_meta.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
+        gb_buf_meta.arg_name = "g_out_buf";
+        mb.mod.global_bindings[gb_buf.value_id] = gb_buf_meta;
+
+        AirGlobalVar gb_tex{};
+        gb_tex.name = "g_coh_tex";
+        gb_tex.value_id = static_cast<uint32_t>(mb.mod.values.size());
+        gb_tex.value_type_id = tp_tex;
+        gb_tex.ptr_type_id = mb.t_ptr(tp_tex, 2);
+        gb_tex.addr_space = 2;
+        gb_tex.is_const = true;
+        mb.mod.globals.push_back(gb_tex);
+        mb.mod.values.push_back({ValueKind::GlobalVar, gb_tex.ptr_type_id, static_cast<uint32_t>(mb.mod.globals.size() - 1u)});
+        AirArgMeta gb_tex_meta{};
+        gb_tex_meta.kind = AirArgKind::Texture;
+        gb_tex_meta.location_index = 0;
+        gb_tex_meta.tex_dim = 2;
+        gb_tex_meta.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
+        gb_tex_meta.arg_name = "g_coh_tex";
+        mb.mod.global_bindings[gb_tex.value_id] = gb_tex_meta;
+
+        const uint32_t f_oslog = mb.add_func("air.os_log", mb.t_fn(tv, {tp_i8c, tp_i8c, ti32, tp_i8c, tp_void0, ti64}), true);
+        const uint32_t f_rsmp = mb.add_func("air.get_read_sampler", mb.t_fn(tp_smp, {}), true);
+        const uint32_t f_rtex = mb.add_func("air.read_texture_2d.device_coherent.v4f32",
+                                            mb.t_fn(t_tex_ret, {tp_tex, tp_smp, tv2i, tv2i, ti32, ti32}), true);
+        const uint32_t f_wtex = mb.add_func("air.write_texture_2d.device_coherent.v4f32",
+                                            mb.t_fn(tv, {tp_tex, tv2i, tv4f, ti32, ti32}), true);
+        const uint32_t f_fence = mb.add_func("air.atomic.fence", mb.t_fn(tv, {ti32, ti32, ti32}), true);
+        const uint32_t f_cload = mb.add_func("air.load.device_coherent.i32.p1i32", mb.t_fn(ti32, {tp_i32d}), true);
+        const uint32_t f_cstore = mb.add_func("air.store.device_coherent.i32.p1i32", mb.t_fn(tv, {ti32, tp_i32d}), true);
+
+        const uint32_t fidx = mb.add_func("m32_combo_cs", mb.t_fn(tv, {ti32}), false);
+        mb.begin_func_body(fidx, 1);
+        const uint32_t tid_v = mb.mod.functions[fidx].arg_value_ids[0];
+        const uint32_t c_zero_i32 = mb.add_const_int(ti32, 0);
+        const uint32_t c_one_i32 = mb.add_const_int(ti32, 1);
+        const uint32_t c_two_i32 = mb.add_const_int(ti32, 2);
+        const uint32_t c_five_i32 = mb.add_const_int(ti32, 5);
+        const uint32_t c_three_i32 = mb.add_const_int(ti32, 3);
+        const uint32_t c_four_i64 = mb.add_const_int(ti64, 4);
+        const uint32_t c_null_ptr = mb.add_const_null(tp_void0);
+        const uint32_t c_z2 = mb.add_const_null(tv2i);
+
+        // Load global bindings
+        AirInst ld_buf{}; ld_buf.kind = InstKind::Load; ld_buf.type_id = tp_i32d; ld_buf.operands = {gb_buf.value_id};
+        const uint32_t bptr = mb.emit(fidx, 0, ld_buf);
+        AirInst ld_tex{}; ld_tex.kind = InstKind::Load; ld_tex.type_id = tp_tex; ld_tex.operands = {gb_tex.value_id};
+        const uint32_t tptr = mb.emit(fidx, 0, ld_tex);
+
+        // Coherent buffer load/store + device seq_cst fence
+        AirInst cl{}; cl.kind = InstKind::Call; cl.type_id = ti32;
+        cl.callee_val_id = mb.mod.functions[f_cload].value_id; cl.operands = {bptr};
+        const uint32_t bv = mb.emit(fidx, 0, cl);
+        AirInst cs{}; cs.kind = InstKind::Call; cs.type_id = tv;
+        cs.callee_val_id = mb.mod.functions[f_cstore].value_id; cs.operands = {bv, bptr};
+        (void)mb.emit(fidx, 0, cs, false);
+        AirInst fn_call{}; fn_call.kind = InstKind::Call; fn_call.type_id = tv;
+        fn_call.callee_val_id = mb.mod.functions[f_fence].value_id; fn_call.operands = {c_one_i32, c_five_i32, c_two_i32};
+        (void)mb.emit(fidx, 0, fn_call, false);
+
+        // Coherent texture read & write
+        AirInst gs{}; gs.kind = InstKind::Call; gs.type_id = tp_smp; gs.callee_val_id = mb.mod.functions[f_rsmp].value_id;
+        const uint32_t smp = mb.emit(fidx, 0, gs);
+        AirInst rt{}; rt.kind = InstKind::Call; rt.type_id = t_tex_ret;
+        rt.callee_val_id = mb.mod.functions[f_rtex].value_id;
+        rt.operands = {tptr, smp, c_z2, c_z2, c_zero_i32, c_three_i32};
+        const uint32_t rres = mb.emit(fidx, 0, rt);
+        AirInst ev{}; ev.kind = InstKind::ExtractValue; ev.type_id = tv4f; ev.operands = {rres}; ev.indices = {0};
+        const uint32_t col = mb.emit(fidx, 0, ev);
+        AirInst wt{}; wt.kind = InstKind::Call; wt.type_id = tv;
+        wt.callee_val_id = mb.mod.functions[f_wtex].value_id;
+        wt.operands = {tptr, c_z2, col, c_zero_i32, c_three_i32};
+        (void)mb.emit(fidx, 0, wt, false);
+
+        // Direct air.os_log call (type=1 -> MTLLogLevelInfo)
+        AirInst lg{}; lg.kind = InstKind::Call; lg.type_id = tv;
+        lg.callee_val_id = mb.mod.functions[f_oslog].value_id;
+        lg.operands = {g_sub, g_cat, c_one_i32, g_fmt, c_null_ptr, c_four_i64, tid_v};
+        (void)mb.emit(fidx, 0, lg, false);
+
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "m32_combo_cs";
+        ep.max_total_threads_per_threadgroup = 128u;
+        AirArgMeta a_tid{}; a_tid.arg_index = 0; a_tid.kind = AirArgKind::ThreadPosInGrid;
+        ep.inputs = {a_tid};
+
+        LoweringOptions opts{};
+        opts.bindless = true;
+        opts.capture_nir = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] m32_combo_cs failed: st=%d err=%s\n", res.status, res.error_detail.c_str());
+            return false;
+        }
+        if ((res.reflection.flags & NM_AIR_REFL_USES_LOGGING) == 0u ||
+            res.meta.log_table_bytes.size() < 24u ||
+            res.reflection.max_total_threads_per_threadgroup != 128u) {
+            std::fprintf(stderr, "[FAIL] m32_combo_cs reflection mismatch: flags=0x%x logSz=%zu maxTpg=%u\n",
+                         res.reflection.flags, res.meta.log_table_bytes.size(),
+                         res.reflection.max_total_threads_per_threadgroup);
+            return false;
+        }
+        if (res.nir_text.find("bindless_image_load") == std::string::npos ||
+            res.nir_text.find("bindless_image_store") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] m32_combo_cs expected coherent bindless_image_load+store in NIR\n%s\n",
+                         res.nir_text.c_str());
+            return false;
+        }
+        bool has_log_vatbl = false;
+        for (const auto &b : res.meta.bindings) {
+            if (b.desc_slot == 31u && b.buffer_size == 416u) has_log_vatbl = true;
+        }
+        if (!has_log_vatbl) {
+            std::fprintf(stderr, "[FAIL] m32_combo_cs missing 416-byte __nm_buf_va_table binding\n");
+            return false;
+        }
+    }
+
+    // 2. MSL 3.2 RT direct access (air.intersect_direct_access.triangle_data + *_intersection_result)
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv2f = mb.t_vec(tf32, 2);
+        const uint32_t tv3f = mb.t_vec(tf32, 3);
+        const uint32_t tp_as = mb.t_ptr(ti32, 1);
+        const uint32_t tp_ift = mb.t_ptr(ti32, 1);
+        const uint32_t tp_void = mb.t_ptr(mb.t_int(8), 0);
+        const uint32_t tp_ref = mb.t_ptr(ti32, 9);
+        const uint32_t tp_pay = mb.t_ptr(ti32, 5);
+        const uint32_t tp_out = mb.t_ptr(tf32, 1);
+        const uint32_t t_da_ret = mb.t_struct({tp_ref, tp_pay});
+
+        const uint32_t f_ift = mb.add_func("air.get_null_intersection_function_table", mb.t_fn(tp_ift, {}), true);
+        const uint32_t f_da = mb.add_func(
+            "air.intersect_direct_access.triangle_data",
+            mb.t_fn(t_da_ret, {tv3f, tv3f, tf32, tf32, tp_as, tp_ift, tp_void, ti64,
+                               ti32, ti32, ti32, ti32, ti32, ti32, ti32, ti32, ti32, ti1}),
+            true);
+        const uint32_t f_dist = mb.add_func("air.get_distance_intersection_result.triangle_data",
+                                            mb.t_fn(tf32, {tp_ref}), true);
+        const uint32_t f_bary = mb.add_func("air.get_triangle_barycentric_coord_intersection_result.triangle_data",
+                                            mb.t_fn(tv2f, {tp_ref}), true);
+        const uint32_t f_rel = mb.add_func("air.release_intersection_result.triangle_data",
+                                           mb.t_fn(tv, {tp_ref}), true);
+
+        const uint32_t fidx = mb.add_func("m32_rt_direct_cs", mb.t_fn(tv, {tp_as, tp_out}), false);
+        const uint32_t c_v3 = mb.add_const_null(tv3f);
+        const uint32_t c_f0 = mb.add_const_float(tf32, 0.0f);
+        const uint32_t c_f1 = mb.add_const_float(tf32, 100.0f);
+        const uint32_t c_i0 = mb.add_const_int(ti32, 0);
+        const uint32_t c_i64 = mb.add_const_int(ti64, 0);
+        const uint32_t c_b0 = mb.add_const_int(ti1, 0);
+        const uint32_t c_np = mb.add_const_null(tp_void);
+        mb.begin_func_body(fidx, 1);
+        const uint32_t as_v = mb.mod.functions[fidx].arg_value_ids[0];
+        const uint32_t out_v = mb.mod.functions[fidx].arg_value_ids[1];
+
+        AirInst gi{}; gi.kind = InstKind::Call; gi.type_id = tp_ift; gi.callee_val_id = mb.mod.functions[f_ift].value_id;
+        const uint32_t ift_v = mb.emit(fidx, 0, gi);
+        AirInst da{}; da.kind = InstKind::Call; da.type_id = t_da_ret; da.callee_val_id = mb.mod.functions[f_da].value_id;
+        da.operands = {c_v3, c_v3, c_f0, c_f1, as_v, ift_v, c_np, c_i64,
+                       c_i0, c_i0, c_i0, c_i0, c_i0, c_i0, c_i0, c_i0, c_i0, c_b0};
+        const uint32_t dares = mb.emit(fidx, 0, da);
+        AirInst ex{}; ex.kind = InstKind::ExtractValue; ex.type_id = tp_ref; ex.operands = {dares}; ex.indices = {0};
+        const uint32_t rref = mb.emit(fidx, 0, ex);
+        AirInst gd{}; gd.kind = InstKind::Call; gd.type_id = tf32; gd.callee_val_id = mb.mod.functions[f_dist].value_id;
+        gd.operands = {rref};
+        const uint32_t dist = mb.emit(fidx, 0, gd);
+        AirInst gb{}; gb.kind = InstKind::Call; gb.type_id = tv2f; gb.callee_val_id = mb.mod.functions[f_bary].value_id;
+        gb.operands = {rref};
+        const uint32_t bary = mb.emit(fidx, 0, gb);
+        AirInst bx{}; bx.kind = InstKind::ExtractElement; bx.type_id = tf32; bx.operands = {bary, c_i0};
+        const uint32_t bxv = mb.emit(fidx, 0, bx);
+        AirInst add{}; add.kind = InstKind::BinOp; add.type_id = tf32; add.opcode = 0; add.operands = {dist, bxv};
+        const uint32_t sum = mb.emit(fidx, 0, add);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {out_v, sum};
+        mb.emit(fidx, 0, st, false);
+        AirInst rl{}; rl.kind = InstKind::Call; rl.type_id = tv; rl.callee_val_id = mb.mod.functions[f_rel].value_id;
+        rl.operands = {rref};
+        (void)mb.emit(fidx, 0, rl, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "m32_rt_direct_cs";
+        AirArgMeta a0{}; a0.arg_index = 0; a0.kind = AirArgKind::PrimitiveAccelerationStructure; a0.location_index = 0;
+        AirArgMeta a1{}; a1.arg_index = 1; a1.kind = AirArgKind::Buffer; a1.location_index = 1; a1.address_space = 1; a1.access = 3;
+        ep.inputs = {a0, a1};
+        LoweringOptions opts{};
+        opts.bindless = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] m32_rt_direct_cs failed: st=%d err=%s\n", res.status, res.error_detail.c_str());
+            return false;
+        }
+    }
+
+    std::printf("[PASS] m32 MSL 3.2 IR3 lowering: air.os_log + !air.global_bindings + device_coherent tex/buf + max_work_group_size + RT direct_access\n");
+    return true;
+}
 #endif
 
 int main() {
@@ -9331,6 +9605,7 @@ int main() {
     if (!test_m3_p2_2_mesh_metadata_layout()) ++failures;
     if (!test_m3_p2_2_mesh_object_and_passthrough_vs_ir3(ir3)) ++failures;
     if (!test_m3_p2_3_raytracing_ir3(ir3)) ++failures;
+    if (!test_m32_logging_global_bindings_coherent_and_rt_direct(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

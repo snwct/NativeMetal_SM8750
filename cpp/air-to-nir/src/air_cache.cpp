@@ -676,6 +676,7 @@ void serialize_reflection_scalars(std::vector<uint8_t> &b, const NmAirReflection
         put_u32(b, r.idiv_ubo_slots[i]);
         put_u32(b, r.idiv_ubo_offsets[i]);
     }
+    put_u32(b, r.max_total_threads_per_threadgroup);
 }
 
 bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
@@ -734,6 +735,7 @@ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
     for (uint32_t i = 0; i < NM_AIR_MAX_UBO_DIV_SPECS && ok; ++i) {
         ok = rd.get_u32(r.idiv_ubo_slots[i]) && rd.get_u32(r.idiv_ubo_offsets[i]);
     }
+    ok = ok && rd.get_u32(r.max_total_threads_per_threadgroup);
     return ok;
 }
 
@@ -1078,13 +1080,15 @@ static NmAirCacheStatus encode_cache_blob(const NmAirCacheKey *key,
         r.binding_count > 4096u || r.input_count > 1024u || r.output_count > 1024u ||
         r.func_constant_count > 4096u || r.ubo_range_count > 4096u ||
         r.inline_sampler_count > 256u || r.imm_word_count > 65536u ||
+        r.log_table_size > 1048576u ||
         (r.binding_count > 0 && !r.bindings) ||
         (r.input_count > 0 && !r.inputs) ||
         (r.output_count > 0 && !r.outputs) ||
         (r.func_constant_count > 0 && !r.func_constants) ||
         (r.ubo_range_count > 0 && !r.ubo_ranges) ||
         (r.inline_sampler_count > 0 && !r.inline_samplers) ||
-        (r.imm_word_count > 0 && !r.imm_words)) {
+        (r.imm_word_count > 0 && !r.imm_words) ||
+        (r.log_table_size > 0 && !r.log_table_bytes)) {
         return NM_AIR_CACHE_ERR_INVALID;
     }
     const std::string rev = nm_air_compiler_revision();
@@ -1180,6 +1184,9 @@ static NmAirCacheStatus encode_cache_blob(const NmAirCacheKey *key,
     for (uint32_t i = 0; i < r.imm_word_count; ++i) {
         put_u32(payload, r.imm_words[i]);
     }
+    if (r.log_table_size > 0 && r.log_table_bytes) {
+        put_bytes(payload, r.log_table_bytes, r.log_table_size);
+    }
 
     // Build fixed 128-byte header; v3 authenticates header[0..96) || payload under file_sha
     if (payload.size() > kMaxCacheFileBytes - 128u) {
@@ -1200,7 +1207,7 @@ static NmAirCacheStatus encode_cache_blob(const NmAirCacheKey *key,
     put_u32(out_file_buf, r.ubo_range_count);
     put_u32(out_file_buf, r.inline_sampler_count);
     put_u32(out_file_buf, r.imm_word_count);
-    put_u32(out_file_buf, 0u); // reserved0
+    put_u32(out_file_buf, r.log_table_size); // log_table_size (v13)
     put_u32(out_file_buf, 0u); // reserved1
     put_bytes(out_file_buf, key->bytes, 32);
     if (out_file_buf.size() != 96) return NM_AIR_CACHE_ERR_INVALID;
@@ -1326,21 +1333,21 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
     uint32_t magic = 0, fmt_ver = 0, cabi_ver = 0, file_chip = 0;
     uint32_t payload_bytes = 0, rev_len = 0, ir3_len = 0;
     uint32_t n_bind = 0, n_in = 0, n_out = 0, n_fc = 0, n_ubo = 0, n_ismp = 0, n_imm = 0;
-    uint32_t rsv0 = 0, rsv1 = 0;
+    uint32_t n_log_bytes = 0, rsv1 = 0;
     uint8_t file_key[32]{}, file_sha[32]{};
     const bool hdr_ok =
         rd.get_u32(magic) && rd.get_u32(fmt_ver) && rd.get_u32(cabi_ver) && rd.get_u32(file_chip) &&
         rd.get_u32(payload_bytes) && rd.get_u32(rev_len) && rd.get_u32(ir3_len) &&
         rd.get_u32(n_bind) && rd.get_u32(n_in) && rd.get_u32(n_out) && rd.get_u32(n_fc) &&
         rd.get_u32(n_ubo) && rd.get_u32(n_ismp) && rd.get_u32(n_imm) &&
-        rd.get_u32(rsv0) && rd.get_u32(rsv1) &&
+        rd.get_u32(n_log_bytes) && rd.get_u32(rsv1) &&
         rd.get_bytes(file_key, 32) && rd.get_bytes(file_sha, 32);
     if (!hdr_ok || magic != kCacheMagic || rd.pos != 128) return NM_AIR_CACHE_ERR_CORRUPT;
     if (fmt_ver != NM_AIR_CACHE_FORMAT_VERSION || cabi_ver != NM_AIR_CABI_VERSION || file_chip != chip_id) {
         return NM_AIR_CACHE_ERR_MISMATCH;
     }
     if (std::memcmp(file_key, key->bytes, 32) != 0) return NM_AIR_CACHE_ERR_MISMATCH;
-    if (rsv0 != 0u || rsv1 != 0u) return NM_AIR_CACHE_ERR_CORRUPT;
+    if (n_log_bytes > 1048576u || rsv1 != 0u) return NM_AIR_CACHE_ERR_CORRUPT;
     if (payload_bytes != raw_size - 128u || ir3_len == 0 || ir3_len > payload_bytes || rev_len > 1024u) {
         return NM_AIR_CACHE_ERR_CORRUPT;
     }
@@ -1470,6 +1477,12 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
     r.imm_word_count = n_imm;
     for (uint32_t i = 0; i < n_imm; ++i) {
         if (!rd.get_u32(r.imm_words[i])) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+    }
+
+    if ((ast = alloc_arr(r.log_table_bytes, n_log_bytes, 1048576u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+    r.log_table_size = n_log_bytes;
+    if (n_log_bytes > 0u && !rd.get_bytes(r.log_table_bytes, n_log_bytes)) {
+        return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
     }
 
     if (rd.pos != raw_size) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);

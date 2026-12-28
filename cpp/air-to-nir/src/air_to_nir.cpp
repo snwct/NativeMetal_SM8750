@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir_internal.hpp"
+#include "air_to_nir/air_log_format.h"
 
 #include <algorithm>
 #include <cmath>
@@ -44,6 +45,7 @@ enum class PtrKind : uint8_t {
     MeshOutput, // Metal [[mesh]] metal::mesh<...> opaque handle
     RayQuery, // Metal raytracing intersection_query opaque handle
     IntersectionFuncTable, // Metal intersection_function_table opaque handle
+    GlobalBindingSlot, // MSL 3.2 module-scope !air.global_bindings slot (buffer/texture/sampler)
 };
 
 static const char *ptr_kind_name(PtrKind k) {
@@ -71,6 +73,7 @@ static const char *ptr_kind_name(PtrKind k) {
         case PtrKind::MeshOutput: return "MeshOutput";
         case PtrKind::RayQuery: return "RayQuery";
         case PtrKind::IntersectionFuncTable: return "IntersectionFuncTable";
+        case PtrKind::GlobalBindingSlot: return "GlobalBindingSlot";
     }
     return "Unknown";
 }
@@ -89,6 +92,7 @@ struct PointerRef {
     uint32_t access = 1;
     uint32_t address_space = 1; // Metal address space of the buffer (1 = device, 2 = constant)
     uint32_t fc_index = 0;
+    uint32_t global_binding_val_id = 0;
     uint32_t shared_base = 0;
     nir_def *dyn_shared_base = nullptr;
     nir_variable *local_var = nullptr;
@@ -710,6 +714,9 @@ public:
             return out;
         }
 
+        finalize_log_site_table();
+        meta_.max_total_threads_per_threadgroup = entry_.max_total_threads_per_threadgroup;
+
         if (uses_buffer_va_table_) {
             NmAirBinding vb{};
             vb.kind = NM_AIR_BIND_BUFFER_CONSTANT;
@@ -719,8 +726,11 @@ public:
             vb.desc_slot = 31u;
             vb.address_space = 2u;
             // The imageblock (Compute) / vertexAmp (Graphics) metadata follows the buffer
-            // addresses and dynamic threadgroup offsets.
-            vb.buffer_size = (imageblock_stride_ || uses_va_table_ext_) ? 400u : 384u;
+            // addresses and dynamic threadgroup offsets; MSL 3.2 shader logging appends
+            // {logBufVA, shaderLogId} at offset 400..415.
+            vb.buffer_size = uses_va_table_log_
+                ? NM_AIR_LOG_VA_TABLE_BYTES
+                : ((imageblock_stride_ || uses_va_table_ext_) ? 400u : 384u);
             vb.type_size = imageblock_stride_;
             std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_buf_va_table");
             meta_.bindings.push_back(vb);
@@ -792,6 +802,7 @@ private:
     };
 
     std::map<std::pair<const AirModule *, uint32_t>, PointerRef> const_global_ptrs_;
+    std::map<std::pair<const AirModule *, uint32_t>, AirVal> global_binding_vals_;
     std::map<std::pair<uint64_t, uint64_t>, uint32_t> inline_sampler_slot_by_raw_;
     std::unordered_map<const nir_variable *, std::vector<uint32_t>> const_global_shadow_;
     std::unordered_map<const nir_variable *, std::unordered_map<uint64_t, LocalPtrSlot>> local_alloca_ptrs_;
@@ -4639,6 +4650,15 @@ private:
             pr.byte_offset = nir_imm_int(&b_, 0);
             return pr;
         }
+        // MSL 3.2 module-scope resource binding (!air.global_bindings)
+        if (cur_mod_->global_bindings.find(val_id) != cur_mod_->global_bindings.end()) {
+            PointerRef pr;
+            pr.kind = PtrKind::GlobalBindingSlot;
+            pr.global_binding_val_id = val_id;
+            pr.pointee_tid = gv.value_type_id;
+            pr.byte_offset = nir_imm_int(&b_, 0);
+            return pr;
+        }
         const std::pair<const AirModule *, uint32_t> gkey{cur_mod_, val_id};
         if (auto it = const_global_ptrs_.find(gkey); it != const_global_ptrs_.end()) {
             PointerRef pr = it->second;
@@ -5169,11 +5189,32 @@ private:
         return (nc == 1) ? lanes[0] : nir_vec(&b_, lanes, nc);
     }
 
-    bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out, uint32_t load_val_id = 0u) {
+    bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out, uint32_t load_val_id = 0u, bool device_coherent = false) {
         if (!bf16_lowering_enabled() && type_uses_bfloat(res_tid)) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
         }
         out.type_id = res_tid;
+        if (ptr.kind == PtrKind::GlobalBindingSlot) {
+            const std::pair<const AirModule *, uint32_t> gkey{cur_mod_, ptr.global_binding_val_id};
+            if (auto it = global_binding_vals_.find(gkey); it != global_binding_vals_.end()) {
+                out = it->second;
+                out.type_id = res_tid;
+                return true;
+            }
+            auto bit = cur_mod_->global_bindings.find(ptr.global_binding_val_id);
+            if (bit == cur_mod_->global_bindings.end()) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "missing global_binding metadata entry");
+            }
+            std::unordered_set<uint32_t> dummy_frag;
+            uint32_t dummy_fv = 0u, dummy_va = 0u;
+            AirVal bound;
+            if (!bind_single_entry_arg(bit->second, res_tid, dummy_frag, dummy_fv, dummy_va, bound, false)) {
+                return false;
+            }
+            global_binding_vals_[gkey] = bound;
+            out = std::move(bound);
+            return true;
+        }
         if (ptr.kind == PtrKind::PredicatedOff ||
             (ptr.kind == PtrKind::Invalid && ptr.is_null_or_dead_const)) {
             out = make_zero_val(res_tid);
@@ -5672,11 +5713,13 @@ private:
         if (ptr.kind == PtrKind::GlobalAddr) {
             nir_def *addr = effective_global_va(ptr);
             const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
-            const enum gl_access_qualifier gacc = ptr.is_constant_space
-                ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
-                : (!(ptr.access & NM_AIR_ACCESS_WRITE)
-                       ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE)
-                       : static_cast<enum gl_access_qualifier>(0));
+            const enum gl_access_qualifier gacc = device_coherent
+                ? static_cast<enum gl_access_qualifier>(ACCESS_COHERENT)
+                : (ptr.is_constant_space
+                       ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
+                       : (!(ptr.access & NM_AIR_ACCESS_WRITE)
+                              ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE)
+                              : static_cast<enum gl_access_qualifier>(0)));
             nir_def *v = nullptr;
             if (nc <= 4u) {
                 struct _nir_load_global_indices gidx{};
@@ -5778,13 +5821,15 @@ private:
             }
             struct _nir_load_ssbo_indices idx{};
             const bool is_cfg_ro_direct =
-                !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
+                !device_coherent && !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
                 ((cfg_ro_direct_dev_mask_ & (1u << ptr.metal_index)) != 0u);
             const bool can_reorder_tp =
-                !ptr.is_promoted_lsu_ssbo &&
+                !device_coherent && !ptr.is_promoted_lsu_ssbo &&
                 ((ptr.address_space == 2u) || ptr.is_promoted_tp_argbuf ||
                  !module_has_device_writes_ || is_cfg_ro_direct);
-            if (ptr.is_promoted_lsu_ssbo) {
+            if (device_coherent) {
+                idx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT);
+            } else if (ptr.is_promoted_lsu_ssbo) {
                 // TP-saturated Fragment shader promoted SSBO: omit ACCESS_CAN_REORDER and tag
                 // ACCESS_COHERENT so Mesa ir3 routes through LSU `ldib.b.untyped.1d.*` (hardware
                 // bounds-checked via t# SSBO descriptor, executing in parallel with saturated TP).
@@ -6027,7 +6072,7 @@ private:
         }
     }
 
-    bool lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align) {
+    bool lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align, bool device_coherent = false) {
         if (!bf16_lowering_enabled() && type_uses_bfloat(val.type_id)) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
         }
@@ -6244,8 +6289,12 @@ private:
         if (ptr.kind == PtrKind::GlobalAddr) {
             nir_def *addr = effective_global_va(ptr);
             const uint32_t elem_bytes = std::max(1u, bs / 8u);
+            const enum gl_access_qualifier gacc = device_coherent
+                ? static_cast<enum gl_access_qualifier>(ACCESS_COHERENT)
+                : static_cast<enum gl_access_qualifier>(0);
             if (nc <= 4u) {
                 struct _nir_store_global_indices gidx{};
+                gidx.access = gacc;
                 gidx.write_mask = wrmask;
                 gidx.align_mul = eff_align;
                 gidx.align_offset = 0;
@@ -6258,6 +6307,7 @@ private:
                     for (uint32_t k = 0; k < chunk; ++k) clanes[k] = nir_channel(&b_, sv, ci + k);
                     nir_def *cv = (chunk == 1) ? clanes[0] : nir_vec(&b_, clanes, chunk);
                     struct _nir_store_global_indices gidx{};
+                    gidx.access = gacc;
                     gidx.write_mask = (1u << chunk) - 1u;
                     gidx.align_mul = eff_align;
                     gidx.align_offset = 0;
@@ -6331,6 +6381,7 @@ private:
                                ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
             struct _nir_store_ssbo_indices idx{};
+            if (device_coherent) idx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT);
             idx.write_mask = wrmask;
             idx.align_mul = eff_align;
             idx.align_offset = 0;
@@ -7149,6 +7200,7 @@ private:
                 (opts_.single_sample && (is_ms_write || dim == GLSL_SAMPLER_DIM_MS))
                     ? nir_imm_int(&b_, 0)
                     : sample_idx;
+            const bool is_device_coherent_write = contains(name, ".device_coherent.");
             if (opts_.bindless) {
                 nir_def *h = make_tex_mip_write_bindless_handle(tex_ptr, lod);
                 if (!h) return false;
@@ -7157,6 +7209,9 @@ private:
                 idx.image_array = is_array;
                 idx.format = PIPE_FORMAT_NONE;
                 idx.src_type = store_src_type;
+                if (is_device_coherent_write) {
+                    idx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT);
+                }
                 _nir_build_bindless_image_store(&b_, h, coord, eff_sample_idx, color, nir_imm_int(&b_, 0), idx);
             } else {
                 struct _nir_image_store_indices idx{};
@@ -7164,6 +7219,9 @@ private:
                 idx.image_array = is_array;
                 idx.format = PIPE_FORMAT_NONE;
                 idx.src_type = store_src_type;
+                if (is_device_coherent_write) {
+                    idx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT);
+                }
                 _nir_build_image_store(&b_, nir_imm_int(&b_, static_cast<int>(tex_ptr.metal_index)),
                                        coord, eff_sample_idx, color, lod, idx);
             }
@@ -7471,13 +7529,57 @@ private:
                 coord = nir_vec(&b_, lanes, ccomps);
             }
             nir_def *extra = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai].ssa) : nir_imm_int(&b_, 0);
+            const bool lower_ms_to_1x = (is_ms && opts_.single_sample);
+
+            // MSL 3.2 __HAVE_DEVICE_COHERENT_READ_WRITE_TEXTURES__:
+            // Lower air.read_texture_*.device_coherent.* through LSU image_load (ldib) with
+            // ACCESS_COHERENT instead of TP txf so cross-workgroup reads stay coherent with
+            // LSU image_store (stib) through Adreno UCHE L2!
+            if (contains(name, ".device_coherent.")) {
+                const enum glsl_sampler_dim load_dim = lower_ms_to_1x ? GLSL_SAMPLER_DIM_2D : dim;
+                nir_def *icoord = resize_vec(coord, 4);
+                nir_def *isamp = (is_ms && !lower_ms_to_1x) ? extra : nir_imm_int(&b_, 0);
+                nir_def *ilod = is_ms ? nir_imm_int(&b_, 0) : extra;
+                nir_def *img_v = nullptr;
+                if (opts_.bindless) {
+                    nir_def *h = make_tex_mip_write_bindless_handle(rtex_ptr, ilod);
+                    if (!h) return false;
+                    struct _nir_bindless_image_load_indices lidx{};
+                    lidx.image_dim = load_dim;
+                    lidx.image_array = is_array;
+                    lidx.format = PIPE_FORMAT_NONE;
+                    lidx.dest_type = dest_alu;
+                    lidx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT);
+                    img_v = _nir_build_bindless_image_load(&b_, 4, dbs, h, icoord, isamp, nir_imm_int(&b_, 0), lidx);
+                } else {
+                    struct _nir_image_load_indices lidx{};
+                    lidx.image_dim = load_dim;
+                    lidx.image_array = is_array;
+                    lidx.format = PIPE_FORMAT_NONE;
+                    lidx.dest_type = dest_alu;
+                    lidx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT);
+                    img_v = _nir_build_image_load(&b_, 4, dbs, nir_imm_int(&b_, static_cast<int>(rtex_ptr.metal_index)),
+                                                  icoord, isamp, ilod, lidx);
+                }
+                nir_def *color_res = (img_v->num_components == dnc) ? img_v : resize_vec(img_v, dnc);
+                out.type_id = inst.type_id;
+                if (returns_sparse_struct) {
+                    out.is_agg = true;
+                    AirVal cval; cval.type_id = color_tid; cval.ssa = color_res;
+                    AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1];
+                    rval.ssa = nir_imm_intN_t(&b_, 0, 8);
+                    out.agg = {cval, rval};
+                } else {
+                    out.ssa = color_res;
+                }
+                return true;
+            }
 
             std::vector<nir_tex_src> srcs;
             if (opts_.bindless) {
                 srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(rtex_ptr)));
             }
             srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, ccomps)));
-            const bool lower_ms_to_1x = (is_ms && opts_.single_sample);
             if (lower_ms_to_1x) {
                 srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0)));
             } else if (is_ms) {
@@ -7834,6 +7936,7 @@ private:
 #include "air_bf16.inc"
 #include "air_math_ext.inc"
 #include "air_simd_sgm.inc"
+#include "air_log.inc"
 
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
@@ -7862,8 +7965,12 @@ private:
         // No-op LLVM metadata/lifetime/hint intrinsics
         if (starts_with(name, "llvm.lifetime.") || starts_with(name, "llvm.dbg.") ||
             starts_with(name, "llvm.assume") || starts_with(name, "llvm.experimental.noalias") ||
-            starts_with(name, "air.alias")) {
+            starts_with(name, "llvm.va_start") || starts_with(name, "llvm.va_end") ||
+            starts_with(name, "llvm.va_copy") || starts_with(name, "air.alias")) {
             return true;
+        }
+        if (name == "air.os_log") {
+            return lower_direct_air_os_log(inst, args);
         }
 
         // Function constant predicates
@@ -8398,12 +8505,12 @@ private:
             return true;
         }
         if (starts_with(name, "air.store.device_coherent.") && args.size() >= 2) {
-            if (args[0].is_ptr) return lower_store(args[0].ptr, args[1], 4);
-            if (args[1].is_ptr) return lower_store(args[1].ptr, args[0], 4);
+            if (args[0].is_ptr) return lower_store(args[0].ptr, args[1], 4, true);
+            if (args[1].is_ptr) return lower_store(args[1].ptr, args[0], 4, true);
             return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing pointer");
         }
         if (starts_with(name, "air.load.device_coherent.") && !args.empty() && args[0].is_ptr) {
-            return lower_load(args[0].ptr, inst.type_id, 4, out);
+            return lower_load(args[0].ptr, inst.type_id, 4, out, inst.value_id, true);
         }
         if ((starts_with(name, "llvm.fshl.") || starts_with(name, "llvm.fshr.")) &&
             args.size() >= 3 && args[0].ssa && args[1].ssa && args[2].ssa) {
@@ -8430,10 +8537,10 @@ private:
             }
             const PointerRef &ptr = args[0].ptr;
             if (contains(name, ".load.")) {
-                return lower_load(ptr, inst.type_id, 4, out);
+                return lower_load(ptr, inst.type_id, 4, out, inst.value_id, !is_local);
             }
             if (contains(name, ".store.") && args.size() >= 2) {
-                return lower_store(ptr, args[1], 4);
+                return lower_store(ptr, args[1], 4, !is_local);
             }
             if (contains(name, ".cmpxchg.") && args.size() >= 3 && args[2].ssa) {
                 if (args[1].ssa) {
@@ -10141,13 +10248,28 @@ private:
         }
         // Metal Shading Language allows FP contraction (fmul+fadd -> fma/mad) by default even
         // when fast_math is disabled (#pragma STDC FP_CONTRACT ON), matching SPIR-V/Vulkan unless
-        // NoContraction is explicitly requested. Keep nir_fp_no_reassoc | nir_fp_no_transform when
-        // fast_math is off, without setting nir_fp_no_contract so ir3 emits mad.f32/mad.f16.
+        // NoContraction is explicitly requested. For MSL 3.2 MTLMathModeRelaxed, LLVM sets
+        // reassoc|nsz|arcp|contract|afn WITHOUT nnan (bit 1) or ninf (bit 2), so we preserve
+        // NaN and Inf precisely instead of collapsing every non-zero flags bitmask to fast_math!
         static constexpr nir_fp_math_control kNoFastMathAllowContract =
             static_cast<nir_fp_math_control>(nir_fp_no_reassoc | nir_fp_no_transform);
-        b_.fp_math_ctrl = (inst.flags != 0 || cur_mod_->fast_math_enabled)
-            ? nir_fp_fast_math
-            : kNoFastMathAllowContract;
+        // LLVM bitcode FastMathFlags bit layout:
+        //   0x01=fast (UnsafeAlgebra), 0x02=nnan, 0x04=ninf, 0x08=nsz,
+        //   0x10=arcp, 0x20=contract, 0x40=afn, 0x80=reassoc.
+        // Mesa nir_validate requires `nir_fp_no_transform` whenever `nir_fp_no_reassoc` is set.
+        if (cur_mod_->fast_math_enabled || (inst.flags & 0x01u) != 0u ||
+            ((inst.flags & 0x86u) == 0x86u)) {
+            b_.fp_math_ctrl = nir_fp_fast_math;
+        } else if (inst.flags != 0u) {
+            unsigned ctrl = 0u;
+            if ((inst.flags & 0x02u) == 0u) ctrl |= nir_fp_preserve_nan;
+            if ((inst.flags & 0x04u) == 0u) ctrl |= nir_fp_preserve_inf;
+            if ((inst.flags & 0x08u) == 0u) ctrl |= nir_fp_preserve_signed_zero;
+            if ((inst.flags & 0x80u) == 0u) ctrl |= (nir_fp_no_reassoc | nir_fp_no_transform);
+            b_.fp_math_ctrl = static_cast<nir_fp_math_control>(ctrl);
+        } else {
+            b_.fp_math_ctrl = kNoFastMathAllowContract;
+        }
         AirVal res;
         res.type_id = inst.type_id;
 
@@ -10731,6 +10853,12 @@ private:
             case InstKind::Gep: {
                 AirVal base = get_val(fn, vals, inst.operands[0]);
                 if (!base.is_ptr) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "GEP on non-pointer");
+                if (base.ptr.kind == PtrKind::GlobalBindingSlot) {
+                    res = base;
+                    res.type_id = inst.type_id;
+                    vals[inst.value_id] = std::move(res);
+                    return true;
+                }
                 if (base.ptr.is_promoted_tp_argbuf && base.ptr.has_folded_dyn_off) {
                     if (auto fit = folded_argbuf_dyn_geps_.find(inst.value_id);
                         fit != folded_argbuf_dyn_geps_.end()) {
@@ -10877,6 +11005,11 @@ private:
                 }
                 if (callee) {
                     if (!callee->is_declaration) {
+                        bool os_log_handled = false;
+                        if (!lower_os_log_wrapper_call(*callee_mod, *callee, inst, cargs, os_log_handled)) {
+                            return false;
+                        }
+                        if (os_log_handled) return true;
                         AirVal sub_ret;
                         if (!inline_call_target(*callee_mod, *callee, cargs, inst.type_id, sub_ret, nullptr)) return false;
                         if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);

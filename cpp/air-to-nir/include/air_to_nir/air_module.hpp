@@ -418,6 +418,8 @@ struct AirModule {
     std::unordered_map<uint32_t, uint32_t> global_to_fc_index;
     // Inline constexpr sampler global val_ids from !air.sampler_states (e.g. @__air_sampler_state)
     std::unordered_map<uint32_t, uint32_t> inline_sampler_global_idx;
+    // MSL 3.2 module-scope resource bindings from !air.global_bindings (global val_id -> AirArgMeta)
+    std::unordered_map<uint32_t, AirArgMeta> global_bindings;
 
     // Eagerly populated per-type-ID caches (immutable after parse_air_bitcode).
     std::vector<uint32_t> type_size_cache_;

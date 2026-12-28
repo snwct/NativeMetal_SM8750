@@ -15,7 +15,7 @@ extern "C" {
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
 #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
 #define NM_AIR_CHIP_ADRENO_830      UINT32_C(0x44050001)
-#define NM_AIR_CABI_VERSION         UINT32_C(6) /* v6: runtime UBO integer-divisor specialization + global_addr_buffer_mask + is_constant_buffer */
+#define NM_AIR_CABI_VERSION         UINT32_C(7) /* v7: MSL 3.2 shader logging table + max_total_threads_per_threadgroup */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_MAX_UBO_DIV_SPECS    UINT32_C(8)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
@@ -207,6 +207,7 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
     NM_AIR_REFL_PVTMEM_DOUBLE_PER_WAVE = 1u << 29, /* QCTDD10982019 (a8xx_gen1): double per-SP pvtmem in per-wave layout */
     NM_AIR_REFL_USES_ROG           = 1u << 30, /* Fragment shader uses [[raster_order_group(N)]] */
+    NM_AIR_REFL_USES_LOGGING       = 1u << 31, /* Shader uses MSL 3.2 metal::os_log (vaTable[400..415] + log_table_bytes) */
 };
 
 typedef enum NmAirBindingKind {
@@ -569,6 +570,11 @@ typedef struct NmAirReflection {
     uint32_t            idiv_ubo_count;
     uint32_t            idiv_ubo_slots[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t            idiv_ubo_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
+
+    /* Metal 3.2 shader metadata: max_work_group_size & serialized NMLT shader log-site table. */
+    uint32_t            max_total_threads_per_threadgroup;
+    uint8_t            *log_table_bytes;
+    uint32_t            log_table_size;
 } NmAirReflection;
 
 typedef struct NmAirCompiledShader {

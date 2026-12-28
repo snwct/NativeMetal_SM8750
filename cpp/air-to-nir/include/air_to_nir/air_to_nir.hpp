@@ -128,6 +128,9 @@ struct LoweredReflectionMeta {
     bool uses_shared_mem = false;
     bool has_imageblock_write = false;
     bool uses_simdgroup_matrix = false;
+    bool uses_logging = false;
+    uint32_t max_total_threads_per_threadgroup = 0;
+    std::vector<uint8_t> log_table_bytes;
 };
 
 struct LoweringResult {

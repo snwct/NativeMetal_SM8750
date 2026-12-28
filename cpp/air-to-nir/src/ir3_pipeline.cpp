@@ -13005,6 +13005,8 @@ static LoweringResult compile_built_nir_to_ir3(struct ir3_compiler *compiler,
     }
     if (v->frag_face)              refl.flags |= NM_AIR_REFL_FRAG_FACE;
     if (entry.uses_raster_order_group) refl.flags |= NM_AIR_REFL_USES_ROG;
+    if (res.meta.uses_logging) refl.flags |= NM_AIR_REFL_USES_LOGGING;
+    refl.max_total_threads_per_threadgroup = res.meta.max_total_threads_per_threadgroup;
     if (res.meta.uses_simdgroup_matrix) refl.flags |= NM_AIR_REFL_USES_SIMDGROUP_MATRIX;
     if (entry.stage == AirStage::Compute && (v->cs.force_linear_dispatch || res.meta.uses_subgroups || res.meta.uses_simdgroup_matrix)) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
     if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;

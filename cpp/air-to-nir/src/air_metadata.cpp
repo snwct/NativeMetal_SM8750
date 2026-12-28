@@ -661,7 +661,8 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                         ep.reqd_workgroup_size[1] = static_cast<uint32_t>(y);
                         ep.reqd_workgroup_size[2] = static_cast<uint32_t>(z);
                     }
-                } else if (tag == "air.max_total_threads_per_threadgroup" && extra->operands.size() >= 2) {
+                } else if ((tag == "air.max_total_threads_per_threadgroup" ||
+                            tag == "air.max_work_group_size") && extra->operands.size() >= 2) {
                     uint64_t max_t = 0;
                     if (md_is_uint(mod, extra->operands[1], max_t) && max_t > 0 && max_t <= 1024) {
                         ep.max_total_threads_per_threadgroup = static_cast<uint32_t>(max_t);
@@ -680,6 +681,7 @@ bool parse_air_metadata(AirModule &mod, std::string &err) {
     mod.entries.clear();
     mod.func_constants.clear();
     mod.global_to_fc_index.clear();
+    mod.global_bindings.clear();
 
     if (auto it = mod.named_metadata.find("air.version"); it != mod.named_metadata.end() && !it->second.empty()) {
         const AirMetadata *m = get_md(mod, it->second[0]);
@@ -787,6 +789,22 @@ bool parse_air_metadata(AirModule &mod, std::string &err) {
                     mod.inline_sampler_global_idx[gv_md->val_id] = next_idx++;
                 }
             }
+        }
+    }
+
+    // Parse !air.global_bindings (MSL 3.2 __HAVE_GLOBAL_RESOURCE_BINDINGS__):
+    //   !{!"air.global_binding", ptr @global_var, !arg_md}
+    if (auto it = mod.named_metadata.find("air.global_bindings"); it != mod.named_metadata.end()) {
+        for (uint32_t nid : it->second) {
+            const AirMetadata *m = get_md(mod, nid);
+            if (!m || m->kind != MdKind::Node || m->operands.size() < 3) continue;
+            std::string tag;
+            if (!md_is_string(mod, m->operands[0], tag) || tag != "air.global_binding") continue;
+            const AirMetadata *gv_md = get_md(mod, m->operands[1]);
+            const AirMetadata *arg_md = get_md(mod, m->operands[2]);
+            if (!gv_md || gv_md->kind != MdKind::Value || !arg_md || arg_md->kind != MdKind::Node) continue;
+            if (!mod.lookup_global(gv_md->val_id)) continue;
+            mod.global_bindings[gv_md->val_id] = parse_arg_node(mod, *arg_md);
         }
     }
 
