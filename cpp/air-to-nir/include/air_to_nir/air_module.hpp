@@ -293,6 +293,7 @@ struct AirArgMeta {
     uint32_t buffer_size = 0;
     bool unused = false;
     bool is_by_val_constant = false;
+    bool is_tensor = false;
     AirInterpMode interp = AirInterpMode::Smooth;
     bool sample_interp = false;
     bool centroid_interp = false;

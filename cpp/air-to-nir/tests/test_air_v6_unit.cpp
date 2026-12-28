@@ -8254,8 +8254,8 @@ static bool test_v122_vs_vertex_input_float_vs_int_reflection(ir3_compiler *ir3)
         return false;
     }
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strstr(rev, "air-to-nir-v124-") == nullptr) {
-        std::fprintf(stderr, "[FAIL] v122 expected compiler revision tag air-to-nir-v124-*, got %s\n",
+    if (!rev || std::strstr(rev, "air-to-nir-v125-") == nullptr) {
+        std::fprintf(stderr, "[FAIL] v122 expected compiler revision tag air-to-nir-v125-*, got %s\n",
                      rev ? rev : "(null)");
         return false;
     }
@@ -9674,6 +9674,389 @@ bool test_r2_qa_fixes_local_log_fmt_and_global_addr_alloca_and_simd_neginf(struc
     std::printf("[PASS] r2 QA fixes (local ConstExprGep/InstGep log fmt, GlobalAddr Select LocalPtrSlot, tpg=(32,1,1) -INF simd)\n");
     return true;
 }
+
+bool test_m4_tensor_and_matmul2d_ir3(struct ir3_compiler *ir3) {
+    // 1. Global metal::tensor (NMV2TensorGpuDesc 288B) extent + stride_bytes + data_pointer R/W
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti8 = mb.t_int(8);
+        const uint32_t ti16 = mb.t_int(16);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t ta2_i32 = mb.t_arr(ti32, 2);
+        const uint32_t tp_a2 = mb.t_ptr(ta2_i32, 0);
+        const uint32_t tp_i32_0 = mb.t_ptr(ti32, 0);
+        const uint32_t tp_i8_0 = mb.t_ptr(ti8, 0);
+        const uint32_t tp_i8_1 = mb.t_ptr(ti8, 1);
+        const uint32_t tp_f32_1 = mb.t_ptr(tf32, 1);
+        const uint32_t to_tens = static_cast<uint32_t>(mb.mod.types.size());
+        { AirType t{}; t.kind = TypeKind::Opaque; t.name = "struct._tensor_t"; mb.mod.types.push_back(t); }
+        const uint32_t tp_tens = mb.t_ptr(to_tens, 1);
+
+        const uint32_t f_ext = mb.add_func("air.get_extent_global_tensor.i32",
+                                           mb.t_fn(ti32, {tp_tens, ti16, ti16, ti16}), true);
+        const uint32_t f_stb = mb.add_func("air.get_stride_bytes_global_tensor.i32",
+                                           mb.t_fn(ti32, {tp_tens, ti16, ti16, ti16}), true);
+        const uint32_t f_dp = mb.add_func("air.get_data_pointer_global_tensor.s.i32.global",
+                                          mb.t_fn(tp_i8_1, {tp_tens, ti16, tp_i8_0, ti8, ti16}), true);
+        const uint32_t fidx = mb.add_func("m4_global_tensor_rw_cs",
+                                          mb.t_fn(tv, {tp_tens, tp_tens, ti32}), false);
+
+        const uint32_t c_i8_0 = mb.add_const_int(ti8, 0);
+        const uint32_t c_i16_0 = mb.add_const_int(ti16, 0);
+        const uint32_t c_i16_1 = mb.add_const_int(ti16, 1);
+        const uint32_t c_i16_2 = mb.add_const_int(ti16, 2);
+        const uint32_t c_i32_0 = mb.add_const_int(ti32, 0);
+        const uint32_t c_i32_1 = mb.add_const_int(ti32, 1);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_a2; al.aux_type_id = ta2_i32;
+        al.operands = {c_i32_1}; al.alignment = 4;
+        const uint32_t coords = mb.emit(fidx, 0, al);
+
+        AirInst g0{}; g0.kind = InstKind::Gep; g0.type_id = tp_i32_0; g0.aux_type_id = ta2_i32;
+        g0.operands = {coords, c_i32_0, c_i32_0};
+        const uint32_t p0 = mb.emit(fidx, 0, g0);
+        AirInst s0{}; s0.kind = InstKind::Store; s0.type_id = tv; s0.operands = {p0, args[2]};
+        mb.emit(fidx, 0, s0, false);
+
+        AirInst g1{}; g1.kind = InstKind::Gep; g1.type_id = tp_i32_0; g1.aux_type_id = ta2_i32;
+        g1.operands = {coords, c_i32_0, c_i32_1};
+        const uint32_t p1 = mb.emit(fidx, 0, g1);
+        AirInst s1{}; s1.kind = InstKind::Store; s1.type_id = tv; s1.operands = {p1, c_i32_0};
+        mb.emit(fidx, 0, s1, false);
+
+        AirInst bc_c{}; bc_c.kind = InstKind::Cast; bc_c.opcode = 11; bc_c.type_id = tp_i8_0;
+        bc_c.operands = {coords};
+        const uint32_t c_ptr = mb.emit(fidx, 0, bc_c);
+
+        AirInst ce{}; ce.kind = InstKind::Call; ce.type_id = ti32;
+        ce.callee_val_id = mb.mod.functions[f_ext].value_id;
+        ce.operands = {args[0], c_i16_2, c_i16_0, c_i16_0};
+        const uint32_t ext0 = mb.emit(fidx, 0, ce);
+
+        AirInst cs{}; cs.kind = InstKind::Call; cs.type_id = ti32;
+        cs.callee_val_id = mb.mod.functions[f_stb].value_id;
+        cs.operands = {args[0], c_i16_2, c_i16_1, c_i16_0};
+        const uint32_t stb1 = mb.emit(fidx, 0, cs);
+
+        AirInst add_meta{}; add_meta.kind = InstKind::BinOp; add_meta.opcode = 0; add_meta.type_id = ti32;
+        add_meta.operands = {ext0, stb1};
+        const uint32_t meta_i = mb.emit(fidx, 0, add_meta);
+        AirInst i2f{}; i2f.kind = InstKind::Cast; i2f.opcode = 6; /* UIToFP */ i2f.type_id = tf32;
+        i2f.operands = {meta_i};
+        const uint32_t meta_f = mb.emit(fidx, 0, i2f);
+
+        AirInst dp0{}; dp0.kind = InstKind::Call; dp0.type_id = tp_i8_1;
+        dp0.callee_val_id = mb.mod.functions[f_dp].value_id;
+        dp0.operands = {args[0], c_i16_2, c_ptr, c_i8_0, c_i16_0};
+        const uint32_t src_i8 = mb.emit(fidx, 0, dp0);
+        AirInst bc_src{}; bc_src.kind = InstKind::Cast; bc_src.opcode = 11; bc_src.type_id = tp_f32_1;
+        bc_src.operands = {src_i8};
+        const uint32_t src_f = mb.emit(fidx, 0, bc_src);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tf32; ld.operands = {src_f}; ld.alignment = 4;
+        const uint32_t val = mb.emit(fidx, 0, ld);
+        AirInst fadd{}; fadd.kind = InstKind::BinOp; fadd.opcode = 0; fadd.type_id = tf32;
+        fadd.operands = {val, meta_f};
+        const uint32_t out_v = mb.emit(fidx, 0, fadd);
+
+        AirInst dp1{}; dp1.kind = InstKind::Call; dp1.type_id = tp_i8_1;
+        dp1.callee_val_id = mb.mod.functions[f_dp].value_id;
+        dp1.operands = {args[1], c_i16_2, c_ptr, c_i8_0, c_i16_0};
+        const uint32_t dst_i8 = mb.emit(fidx, 0, dp1);
+        AirInst bc_dst{}; bc_dst.kind = InstKind::Cast; bc_dst.opcode = 11; bc_dst.type_id = tp_f32_1;
+        bc_dst.operands = {dst_i8};
+        const uint32_t dst_f = mb.emit(fidx, 0, bc_dst);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {dst_f, out_v}; st.alignment = 4;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "m4_global_tensor_rw_cs";
+        AirArgMeta a0 = make_buf_arg(0, 0, 1, 0, 288); a0.is_tensor = true;
+        AirArgMeta a1 = make_buf_arg(1, 1, 1, 0, 288); a1.is_tensor = true;
+        ep.inputs = {a0, a1, make_sys_arg(2, AirArgKind::ThreadIndexInThreadgroup)};
+
+        LoweringOptions opts{};
+        opts.bindless = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            res.disasm_text.find("getlast") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] m4_global_tensor_rw_cs compile failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+    }
+
+    // 2. Private inline tensor + slice + .MTL_SIZEAS dynamic alloca + mpp::tensor_ops::matmul2d _v3
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti8 = mb.t_int(8);
+        const uint32_t ti16 = mb.t_int(16);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t ta2_i32 = mb.t_arr(ti32, 2);
+        const uint32_t ta5_i32 = mb.t_arr(ti32, 5);
+        const uint32_t tp_a2 = mb.t_ptr(ta2_i32, 0);
+        const uint32_t tp_a5 = mb.t_ptr(ta5_i32, 0);
+        const uint32_t tp_i32_0 = mb.t_ptr(ti32, 0);
+        const uint32_t tp_i8_0 = mb.t_ptr(ti8, 0);
+        const uint32_t tp_i8_1 = mb.t_ptr(ti8, 1);
+        const uint32_t tp_f16_1 = mb.t_ptr(tf16, 1);
+        const uint32_t tp_f32_1 = mb.t_ptr(tf32, 1);
+        const uint32_t to_tens = static_cast<uint32_t>(mb.mod.types.size());
+        { AirType t{}; t.kind = TypeKind::Opaque; t.name = "struct._tensor_t"; mb.mod.types.push_back(t); }
+        const uint32_t tp_ptens = mb.t_ptr(to_tens, 0);
+
+        // Helper .MTL_SIZEAS functions mirroring Apple AIR 2.9 output
+        const uint32_t f_sg = mb.add_func("air.get_simdgroup_size.i32", mb.t_fn(ti32, {}), true);
+        const uint32_t f_dsz = mb.add_func("air.get_descriptor_size_tensor", mb.t_fn(ti16, {ti16, ti16}), true);
+        const uint32_t f_cdsz = mb.add_func(
+            "__tensorops_impl_matmul2d_op_cooperative_tensor_data_size_v3",
+            mb.t_fn(ti64, {ti32, ti32, ti32, ti32, ti8, ti8, ti8, ti32, ti32, ti32, ti32, ti32, tp_i8_0}), true);
+        const uint32_t f_init_pt = mb.add_func(
+            "air.init_strided_private_tensor.i32.global",
+            mb.t_fn(tv, {tp_ptens, ti16, tp_i8_1, tp_i8_0, tp_i8_0, ti8, tp_i8_1, ti32, ti8}), true);
+        const uint32_t f_slice_pt = mb.add_func(
+            "air.slice_private_tensor_private_tensor.s.i32",
+            mb.t_fn(tv, {tp_ptens, tp_ptens, ti16, tp_i8_0, tp_i8_0}), true);
+        const uint32_t f_cinit = mb.add_func(
+            "__tensorops_impl_matmul2d_op_cooperative_tensor_init_v3",
+            mb.t_fn(tv, {ti32, ti32, ti32, ti32, ti8, ti8, ti8, ti32, tp_i8_0, ti32, ti32, ti32, ti32, tp_i8_0}), true);
+        const uint32_t f_cgep = mb.add_func(
+            "__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer_v3",
+            mb.t_fn(tp_i8_0, {ti32, ti32, ti32, ti32, ti8, ti8, ti8, ti32, tp_i8_0, ti16, ti32, ti32, ti32, tp_i8_0}), true);
+        const uint32_t f_cval = mb.add_func(
+            "__tensorops_impl_matmul2d_op_cooperative_tensor_is_valid_element_v3",
+            mb.t_fn(ti1, {ti32, ti32, ti32, ti32, ti8, ti8, ti8, ti32, tp_i8_0, ti16, ti32, ti32, ti32, ti32, tp_i8_0}), true);
+        const uint32_t f_ccoord = mb.add_func(
+            "__tensorops_impl_matmul2d_op_cooperative_tensor_get_coordinate_v3",
+            mb.t_fn(tv, {ti32, ti32, ti32, ti32, ti8, ti8, ti8, ti32, tp_i8_0, ti16, tp_i8_0, ti32, ti32, ti32, ti32, ti32, tp_i8_0}), true);
+        const uint32_t f_crun = mb.add_func(
+            "__tensorops_impl_matmul2d_op_run_cooperative_dv_f16_dv_f16_f32_v3",
+            mb.t_fn(tv, {tp_i8_0, tp_i8_0, ti32, ti32, ti32, ti32, ti32, ti32,
+                         tp_i8_0, ti32, ti32, ti32, ti32, ti32, ti32, tp_i8_0, ti32, tp_i8_0}), true);
+        const uint32_t f_cstore = mb.add_func(
+            "__tensorops_impl_matmul2d_op_cooperative_tensor_store_dv_f32_v3",
+            mb.t_fn(tv, {ti32, ti32, ti32, ti32, ti8, ti8, ti8, ti32, tp_i8_0, tp_i8_0,
+                         ti32, ti32, ti32, ti32, ti32, tp_i8_0}), true);
+
+        const uint32_t f_sz_pt = mb.add_func("priv_tensor.MTL_SIZEAS", mb.t_fn(ti64, {}), false);
+        const uint32_t f_sz_ct = mb.add_func("coop_tensor.MTL_SIZEAS", mb.t_fn(ti64, {}), false);
+        const uint32_t fidx = mb.add_func("m4_matmul2d_coop_cs",
+                                          mb.t_fn(tv, {tp_f16_1, tp_f16_1, tp_f32_1}), false);
+
+        const uint32_t c_i8_0 = mb.add_const_int(ti8, 0);
+        const uint32_t c_i8_1 = mb.add_const_int(ti8, 1);
+        const uint32_t c_i8_ff = mb.add_const_int(ti8, 0xFF);
+        const uint32_t c_i16_0 = mb.add_const_int(ti16, 0);
+        const uint32_t c_i16_2 = mb.add_const_int(ti16, 2);
+        const uint32_t c_i16_4 = mb.add_const_int(ti16, 4);
+        const uint32_t c_i16_res = mb.add_const_int(ti16, 0xFFFF);
+        const uint32_t c_i32_0 = mb.add_const_int(ti32, 0);
+        const uint32_t c_i32_1 = mb.add_const_int(ti32, 1);
+        const uint32_t c_i32_2 = mb.add_const_int(ti32, 2);
+        const uint32_t c_i32_3 = mb.add_const_int(ti32, 3);
+        const uint32_t c_i32_4 = mb.add_const_int(ti32, 4);
+        const uint32_t c_i32_16 = mb.add_const_int(ti32, 16);
+        const uint32_t c_i32_neg1 = mb.add_const_int(ti32, 0xFFFFFFFFULL);
+        const uint32_t c_dt_f16 = mb.add_const_int(ti32, 0x10000010ULL);
+        const uint32_t c_dt_f32 = mb.add_const_int(ti32, 0x10000020ULL);
+        const uint32_t c_dt_i32 = mb.add_const_int(ti32, 0x20000020ULL);
+        const uint32_t c_null_p0 = mb.add_const_null(tp_i8_0);
+        const uint32_t c_null_p1 = mb.add_const_null(tp_i8_1);
+
+        // priv_tensor.MTL_SIZEAS() -> zext(air.get_descriptor_size_tensor(2, 4))
+        mb.begin_func_body(f_sz_pt, 1);
+        {
+            AirInst c0{}; c0.kind = InstKind::Call; c0.type_id = ti16;
+            c0.callee_val_id = mb.mod.functions[f_dsz].value_id; c0.operands = {c_i16_2, c_i16_4};
+            const uint32_t d16 = mb.emit(f_sz_pt, 0, c0);
+            AirInst z{}; z.kind = InstKind::Cast; z.opcode = 1; z.type_id = ti64; z.operands = {d16};
+            const uint32_t d64 = mb.emit(f_sz_pt, 0, z);
+            AirInst r{}; r.kind = InstKind::Ret; r.type_id = ti64; r.operands = {d64};
+            mb.emit(f_sz_pt, 0, r, false);
+        }
+        // coop_tensor.MTL_SIZEAS() -> data_size_v3(2, 16, 16, -1, 0,0,0, 0, f16, f16, f32, sg<<2, null)
+        mb.begin_func_body(f_sz_ct, 1);
+        {
+            AirInst sg{}; sg.kind = InstKind::Call; sg.type_id = ti32;
+            sg.callee_val_id = mb.mod.functions[f_sg].value_id;
+            const uint32_t sgv = mb.emit(f_sz_ct, 0, sg);
+            AirInst sh{}; sh.kind = InstKind::BinOp; sh.opcode = 7; /* shl */ sh.type_id = ti32;
+            sh.operands = {sgv, c_i32_2};
+            const uint32_t thr = mb.emit(f_sz_ct, 0, sh);
+            AirInst ds{}; ds.kind = InstKind::Call; ds.type_id = ti64;
+            ds.callee_val_id = mb.mod.functions[f_cdsz].value_id;
+            ds.operands = {c_i32_2, c_i32_16, c_i32_16, c_i32_neg1, c_i8_0, c_i8_0, c_i8_0,
+                           c_i32_0, c_dt_f16, c_dt_f16, c_dt_f32, thr, c_null_p0};
+            const uint32_t d64 = mb.emit(f_sz_ct, 0, ds);
+            AirInst r{}; r.kind = InstKind::Ret; r.type_id = ti64; r.operands = {d64};
+            mb.emit(f_sz_ct, 0, r, false);
+        }
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst sz_pt_c{}; sz_pt_c.kind = InstKind::Call; sz_pt_c.type_id = ti64;
+        sz_pt_c.callee_val_id = mb.mod.functions[f_sz_pt].value_id;
+        const uint32_t sz_pt = mb.emit(fidx, 0, sz_pt_c);
+        AirInst sz_ct_c{}; sz_ct_c.kind = InstKind::Call; sz_ct_c.type_id = ti64;
+        sz_ct_c.callee_val_id = mb.mod.functions[f_sz_ct].value_id;
+        const uint32_t sz_ct = mb.emit(fidx, 0, sz_ct_c);
+
+        auto emit_dyn_alloca = [&](uint32_t sz_v) {
+            AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_i8_0; al.aux_type_id = ti8;
+            al.operands = {sz_v}; al.alignment = 4;
+            return mb.emit(fidx, 0, al);
+        };
+        const uint32_t al_a = emit_dyn_alloca(sz_pt);
+        const uint32_t al_a_sl = emit_dyn_alloca(sz_pt);
+        const uint32_t al_b = emit_dyn_alloca(sz_pt);
+        const uint32_t al_c = emit_dyn_alloca(sz_pt);
+        const uint32_t al_coop = emit_dyn_alloca(sz_ct);
+
+        AirInst al_ext{}; al_ext.kind = InstKind::Alloca; al_ext.type_id = tp_a2; al_ext.aux_type_id = ta2_i32;
+        al_ext.operands = {c_i32_1}; al_ext.alignment = 4;
+        const uint32_t exts = mb.emit(fidx, 0, al_ext);
+        AirInst al_str{}; al_str.kind = InstKind::Alloca; al_str.type_id = tp_a2; al_str.aux_type_id = ta2_i32;
+        al_str.operands = {c_i32_1}; al_str.alignment = 4;
+        const uint32_t strs = mb.emit(fidx, 0, al_str);
+        AirInst al_desc{}; al_desc.kind = InstKind::Alloca; al_desc.type_id = tp_a5; al_desc.aux_type_id = ta5_i32;
+        al_desc.operands = {c_i32_1}; al_desc.alignment = 4;
+        const uint32_t desc = mb.emit(fidx, 0, al_desc);
+
+        auto st_arr2 = [&](uint32_t arr, uint32_t v0, uint32_t v1) {
+            AirInst g0{}; g0.kind = InstKind::Gep; g0.type_id = tp_i32_0; g0.aux_type_id = ta2_i32; g0.operands = {arr, c_i32_0, c_i32_0};
+            uint32_t p0 = mb.emit(fidx, 0, g0);
+            AirInst s0{}; s0.kind = InstKind::Store; s0.type_id = tv; s0.operands = {p0, v0}; mb.emit(fidx, 0, s0, false);
+            AirInst g1{}; g1.kind = InstKind::Gep; g1.type_id = tp_i32_0; g1.aux_type_id = ta2_i32; g1.operands = {arr, c_i32_0, c_i32_1};
+            uint32_t p1 = mb.emit(fidx, 0, g1);
+            AirInst s1{}; s1.kind = InstKind::Store; s1.type_id = tv; s1.operands = {p1, v1}; mb.emit(fidx, 0, s1, false);
+        };
+        st_arr2(exts, c_i32_16, c_i32_16);
+        st_arr2(strs, c_i32_1, c_i32_16);
+        // matmul2d_descriptor: m=16, n=16, k=-1, flags=0, mode=0
+        const uint32_t dwords[5] = {c_i32_16, c_i32_16, c_i32_neg1, c_i32_0, c_i32_0};
+        const uint32_t didxs[5] = {c_i32_0, c_i32_1, c_i32_2, c_i32_3, c_i32_4};
+        for (int wi = 0; wi < 5; ++wi) {
+            AirInst gd{}; gd.kind = InstKind::Gep; gd.type_id = tp_i32_0; gd.aux_type_id = ta5_i32;
+            gd.operands = {desc, c_i32_0, didxs[wi]};
+            uint32_t pd = mb.emit(fidx, 0, gd);
+            AirInst sd{}; sd.kind = InstKind::Store; sd.type_id = tv; sd.operands = {pd, dwords[wi]};
+            mb.emit(fidx, 0, sd, false);
+        }
+
+        auto bc_p = [&](uint32_t v, uint32_t dt) {
+            AirInst c{}; c.kind = InstKind::Cast; c.opcode = 11; c.type_id = dt; c.operands = {v};
+            return mb.emit(fidx, 0, c);
+        };
+        const uint32_t exts_i8 = bc_p(exts, tp_i8_0);
+        const uint32_t strs_i8 = bc_p(strs, tp_i8_0);
+        const uint32_t desc_i8 = bc_p(desc, tp_i8_0);
+        const uint32_t pt_a = bc_p(al_a, tp_ptens);
+        const uint32_t pt_a_sl = bc_p(al_a_sl, tp_ptens);
+        const uint32_t pt_b = bc_p(al_b, tp_ptens);
+        const uint32_t pt_c = bc_p(al_c, tp_ptens);
+
+        auto init_pt = [&](uint32_t dst_pt, uint32_t data_p, uint32_t et_code) {
+            AirInst c{}; c.kind = InstKind::Call; c.type_id = tv;
+            c.callee_val_id = mb.mod.functions[f_init_pt].value_id;
+            c.operands = {dst_pt, c_i16_2, bc_p(data_p, tp_i8_1), exts_i8, strs_i8, et_code, c_null_p1, c_i32_0, c_i8_ff};
+            mb.emit(fidx, 0, c, false);
+        };
+        init_pt(pt_a, args[0], c_i8_1);
+        init_pt(pt_b, args[1], c_i8_1);
+        init_pt(pt_c, args[2], c_i8_0);
+        {
+            AirInst sl{}; sl.kind = InstKind::Call; sl.type_id = tv;
+            sl.callee_val_id = mb.mod.functions[f_slice_pt].value_id;
+            sl.operands = {pt_a_sl, pt_a, c_i16_2, c_null_p0, c_null_p0};
+            mb.emit(fidx, 0, sl, false);
+        }
+
+        AirInst sg_c{}; sg_c.kind = InstKind::Call; sg_c.type_id = ti32;
+        sg_c.callee_val_id = mb.mod.functions[f_sg].value_id;
+        const uint32_t sgv = mb.emit(fidx, 0, sg_c);
+        AirInst thr_c{}; thr_c.kind = InstKind::BinOp; thr_c.opcode = 7; thr_c.type_id = ti32;
+        thr_c.operands = {sgv, c_i32_2};
+        const uint32_t thr = mb.emit(fidx, 0, thr_c);
+
+        {
+            AirInst ci{}; ci.kind = InstKind::Call; ci.type_id = tv;
+            ci.callee_val_id = mb.mod.functions[f_cinit].value_id;
+            ci.operands = {c_i32_2, c_i32_16, c_i32_16, c_i32_neg1, c_i8_0, c_i8_0, c_i8_0, c_i32_0,
+                           al_coop, c_dt_f16, c_dt_f16, c_dt_f32, thr, c_null_p0};
+            mb.emit(fidx, 0, ci, false);
+        }
+        {
+            AirInst cv{}; cv.kind = InstKind::Call; cv.type_id = ti1;
+            cv.callee_val_id = mb.mod.functions[f_cval].value_id;
+            cv.operands = {c_i32_2, c_i32_16, c_i32_16, c_i32_neg1, c_i8_0, c_i8_0, c_i8_0, c_i32_0,
+                           al_coop, c_i16_0, c_dt_f16, c_dt_f16, c_dt_f32, thr, c_null_p0};
+            (void)mb.emit(fidx, 0, cv);
+            AirInst cc{}; cc.kind = InstKind::Call; cc.type_id = tv;
+            cc.callee_val_id = mb.mod.functions[f_ccoord].value_id;
+            cc.operands = {c_i32_2, c_i32_16, c_i32_16, c_i32_neg1, c_i8_0, c_i8_0, c_i8_0, c_i32_0,
+                           al_coop, c_i16_0, exts_i8, c_dt_i32, thr, c_dt_f16, c_dt_f16, c_dt_f32, c_null_p0};
+            mb.emit(fidx, 0, cc, false);
+        }
+        AirInst cgep{}; cgep.kind = InstKind::Call; cgep.type_id = tp_i8_0;
+        cgep.callee_val_id = mb.mod.functions[f_cgep].value_id;
+        cgep.operands = {c_i32_2, c_i32_16, c_i32_16, c_i32_neg1, c_i8_0, c_i8_0, c_i8_0, c_i32_0,
+                         al_coop, c_i16_res, c_dt_f16, c_dt_f16, c_dt_f32, c_null_p0};
+        const uint32_t coop_base = mb.emit(fidx, 0, cgep);
+
+        {
+            AirInst cr{}; cr.kind = InstKind::Call; cr.type_id = tv;
+            cr.callee_val_id = mb.mod.functions[f_crun].value_id;
+            cr.operands = {desc_i8, al_a_sl, c_i32_2, c_i32_0, c_i32_0, c_i32_0, c_i32_neg1, c_i32_neg1,
+                           al_b, c_i32_2, c_i32_0, c_i32_0, c_i32_0, c_i32_neg1, c_i32_neg1,
+                           coop_base, thr, c_null_p0};
+            mb.emit(fidx, 0, cr, false);
+        }
+        {
+            AirInst cs{}; cs.kind = InstKind::Call; cs.type_id = tv;
+            cs.callee_val_id = mb.mod.functions[f_cstore].value_id;
+            cs.operands = {c_i32_2, c_i32_16, c_i32_16, c_i32_neg1, c_i8_0, c_i8_0, c_i8_0, c_i32_0,
+                           al_coop, al_c, c_i32_2, c_dt_f16, c_dt_f16, c_dt_f32, thr, c_null_p0};
+            mb.emit(fidx, 0, cs, false);
+        }
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "m4_matmul2d_coop_cs";
+        ep.inputs = {make_buf_arg(0, 0, 1), make_buf_arg(1, 1, 1), make_buf_arg(2, 2, 1)};
+
+        LoweringOptions opts{};
+        opts.bindless = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            (res.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS) == 0u ||
+            res.disasm_text.find("getlast") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] m4_matmul2d_coop_cs compile failed: st=%d err=%s flags=0x%x\n",
+                         res.status, res.error_detail.c_str(), res.reflection.flags);
+            return false;
+        }
+    }
+
+    std::printf("[PASS] m4_tensor_and_matmul2d_ir3 (global tensor R/W, inline tensor + slice, .MTL_SIZEAS, matmul2d_v3 -> A830 IR3 0 getlast)\n");
+    return true;
+}
 #endif
 
 int main() {
@@ -10036,6 +10419,7 @@ int main() {
     if (!test_m32_logging_global_bindings_coherent_and_rt_direct(ir3)) ++failures;
     if (!test_v123_branchless_virtual_simd32_no_getlast_loops(ir3)) ++failures;
     if (!test_r2_qa_fixes_local_log_fmt_and_global_addr_alloca_and_simd_neginf(ir3)) ++failures;
+    if (!test_m4_tensor_and_matmul2d_ir3(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

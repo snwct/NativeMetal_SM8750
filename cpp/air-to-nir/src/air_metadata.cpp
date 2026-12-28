@@ -152,6 +152,11 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
         ++i;
         if (key == "air.buffer") {
             arg.kind = AirArgKind::Buffer;
+        } else if (key == "air.tensor") {
+            arg.kind = AirArgKind::Buffer;
+            arg.is_tensor = true;
+            if (arg.address_space == 0u) arg.address_space = 1u;
+            if (arg.buffer_size == 0u) arg.buffer_size = 288u;
         } else if (key == "air.constant") {
             arg.kind = AirArgKind::Buffer;
             arg.address_space = 2u;

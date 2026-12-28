@@ -49740,6 +49740,19 @@ static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options,
             [args addObject:@"-I/System/Library/Frameworks/CoreImage.framework/Versions/A/Headers"];
         }
     }
+    const BOOL needsMppHeaders =
+        (major >= 4u) ||
+        (source && [source containsString:@"MetalPerformancePrimitives"]);
+    if (needsMppHeaders) {
+        static BOOL sHasMppHeaders = NO;
+        static dispatch_once_t sMppOnce;
+        dispatch_once(&sMppOnce, ^{
+            sHasMppHeaders = (access("/System/Library/Frameworks/MetalPerformancePrimitives.framework/Headers/MetalPerformancePrimitives.h", R_OK) == 0);
+        });
+        if (sHasMppHeaders) {
+            [args addObject:@"-F/System/Library/Frameworks"];
+        }
+    }
     if (outCacheKeyArgs) {
         *outCacheKeyArgs = [args componentsJoinedByString:@" "];
     }

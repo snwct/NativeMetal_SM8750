@@ -624,11 +624,13 @@ public:
                                     if (cg_seen.insert(cf).second) cg_worklist.push_back(cf);
                                 } else if (cf->name.find("atomic") != std::string::npos ||
                                            is_icb_intrinsic(cf->name) ||
+                                           starts_with(cf->name, "__tensorops_impl_") ||
                                            starts_with(cf->name, "llvm.memcpy") ||
                                            starts_with(cf->name, "llvm.memmove") ||
                                            starts_with(cf->name, "llvm.memset")) {
                                     // Only count memcpy/memset if dst pointer is addrspace(1) (not local alloca!).
                                     bool is_dev_intrinsic = (cf->name.find("atomic") != std::string::npos) ||
+                                                            starts_with(cf->name, "__tensorops_impl_") ||
                                                             (is_icb_intrinsic(cf->name) &&
                                                              cf->name != "air.get_size_command_buffer");
                                     if (!is_dev_intrinsic && !mi.operands.empty()) {
@@ -7995,6 +7997,7 @@ private:
 #include "air_math_ext.inc"
 #include "air_simd_sgm.inc"
 #include "air_log.inc"
+#include "air_metal4_tensor.inc"
 
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
@@ -8006,6 +8009,9 @@ private:
         if (maybe_lower_bf16_intrinsic(name, inst, args, out, bf16_ok)) {
             return bf16_ok;
         }
+
+        if (m4_is_tensor_intrinsic(name))
+            return lower_m4_tensor_intrinsic(name, inst, args, out);
 
         if (starts_with(name,"air.imageblock_") || starts_with(name,"air.get_imageblock_") ||
             starts_with(name,"air.write_imageblock_") || starts_with(name,"air.read_imageblock_"))
@@ -8108,6 +8114,10 @@ private:
             // Preserve tracked pointer slots when copying from LocalAlloca or ArgumentBuffer into LocalAlloca.
             if (dst_p.kind == PtrKind::LocalAlloca && dst_p.local_var &&
                 src_p.kind == PtrKind::LocalAlloca && src_p.local_var) {
+                if (m4_private_tensors_.count(src_p.local_var)) {
+                    if (!m4_copy_priv_tensor_slot(dst_p.local_var, src_p.local_var)) return false;
+                    return true;
+                }
                 nir_def *soff = src_p.byte_offset ? src_p.byte_offset : nir_imm_int(&b_, 0);
                 uint64_t sbo = 0;
                 if (eval_const_u64(soff, sbo)) {
@@ -10843,6 +10853,12 @@ private:
                     const AirConstant *nc = cur_mod_->lookup_constant(&fn, inst.operands[0]);
                     if (nc && nc->kind == ValueKind::ConstInt && nc->int_val > 1u && nc->int_val <= 65536u) {
                         alloc_count = static_cast<uint32_t>(nc->int_val);
+                    } else {
+                        uint64_t eval_sz = 0u;
+                        if (eval_mtl_sizeas_val(*cur_mod_, fn, inst.operands[0], eval_sz) &&
+                            eval_sz > 1u && eval_sz <= 65536u) {
+                            alloc_count = static_cast<uint32_t>(eval_sz);
+                        }
                     }
                 }
                 if (alloc_count == 1u && atid < cur_mod_->types.size()) {
@@ -11045,6 +11061,16 @@ private:
                 }
                 if (callee) {
                     if (!callee->is_declaration) {
+                        if (m4_ends_with(callee->name, ".MTL_SIZEAS") && inst.value_id != 0u) {
+                            uint64_t sz = 0u;
+                            if (eval_mtl_sizeas_val(*callee_mod, fn, inst.value_id, sz)) {
+                                AirVal sv{};
+                                sv.type_id = inst.type_id;
+                                sv.ssa = cast_sysval_to_type(nir_imm_int64(&b_, static_cast<int64_t>(sz)), inst.type_id);
+                                vals[inst.value_id] = std::move(sv);
+                                return true;
+                            }
+                        }
                         bool os_log_handled = false;
                         if (!lower_os_log_wrapper_call(*callee_mod, *callee, inst, cargs, os_log_handled)) {
                             return false;
@@ -11055,7 +11081,8 @@ private:
                         if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
                         return true;
                     }
-                    if (starts_with(callee->name, "air.") || starts_with(callee->name, "llvm.")) {
+                    if (starts_with(callee->name, "air.") || starts_with(callee->name, "llvm.") ||
+                        starts_with(callee->name, "__tensorops_impl_")) {
                         if (!lower_intrinsic_call(callee->name, inst, cargs, res)) return false;
                         if (inst.value_id != 0) vals[inst.value_id] = std::move(res);
                         return true;
