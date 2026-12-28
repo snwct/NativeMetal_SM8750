@@ -530,6 +530,8 @@ def compile_cpp_and_objc(
     units.append((objc_dir / "NMV2Metal4CommandBuffer.mm", obj_dir / "NMV2Metal4CommandBuffer.o", objc_flags))
     units.append((objc_dir / "NMV2Metal4CommandQueue.mm", obj_dir / "NMV2Metal4CommandQueue.o", objc_flags))
     units.append((objc_dir / "NMV2Metal4Encoders.mm", obj_dir / "NMV2Metal4Encoders.o", objc_flags))
+    units.append((objc_dir / "NMV2Metal4CounterHeap.mm", obj_dir / "NMV2Metal4CounterHeap.o", objc_flags))
+    units.append((objc_dir / "NMV2Metal4Compiler.mm", obj_dir / "NMV2Metal4Compiler.o", objc_flags))
     units.append((objc_dir / "NativeAdrenoMetalV2.mm", obj_dir / "NativeAdrenoMetalV2.o", objc_flags))
 
     def _compile_one(item: tuple[Path, Path, list[str]]) -> Path:

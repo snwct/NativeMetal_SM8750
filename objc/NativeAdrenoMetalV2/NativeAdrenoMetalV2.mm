@@ -175,6 +175,8 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #import "NMV2Metal4CommandBuffer.h"
 #import "NMV2Metal4CommandQueue.h"
 #import "NMV2Metal4Encoders.h"
+#import "NMV2Metal4CounterHeap.h"
+#import "NMV2Metal4Compiler.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #if __has_include("air_to_nir/le_codec.hpp")
@@ -54088,6 +54090,23 @@ static void nm_v2_fill_base_limits(id device);
                                                      error:(NSError **)error {
     return nmv2_m4_new_texture_view_pool((id<MTLDevice>)self, descriptor, error);
 }
+- (id<MTL4CounterHeap>)newCounterHeapWithDescriptor:(MTL4CounterHeapDescriptor *)descriptor
+                                              error:(NSError **)error {
+    return nmv2_m4_new_counter_heap((id<MTLDevice>)self, descriptor, error);
+}
+- (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type {
+    return nmv2_m4_size_of_counter_heap_entry(type);
+}
+- (id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor
+                                        error:(NSError **)error {
+    return nmv2_m4_new_compiler((id<MTLDevice>)self, descriptor, error);
+}
+- (id<MTL4Archive>)newArchiveWithURL:(NSURL *)url error:(NSError **)error {
+    return nmv2_m4_new_archive_with_url((id<MTLDevice>)self, url, error);
+}
+- (id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:(MTL4PipelineDataSetSerializerDescriptor *)descriptor {
+    return nmv2_m4_new_pipeline_dataset_serializer((id<MTLDevice>)self, descriptor);
+}
 #pragma clang diagnostic pop
 
 // A library of this device as an MTLDynamicLibrary, so clients can pass it in preloadedLibraries /
@@ -54219,8 +54238,9 @@ void nm_v2_m4_free_tier2_tex_slot_block(id<MTLDevice> device, uint32_t baseSlot,
 
 uint64_t nm_v2_m4_timestamp_frequency(id<MTLDevice> device) {
     (void)device;
-    // Adreno CP_ALWAYS_ON_COUNTER ticks at 19.2 MHz on Snapdragon 8 Gen 2/3/Elite (A740/A750/A830).
-    return 19200000ULL;
+    // Resolved timestamps (sampleTimestamps:gpuTimestamp:, MTLCounterSampleBuffer, MTL4CounterHeap)
+    // report calibrated nanoseconds (1 GHz), matching Apple Metal.
+    return 1000000000ULL;
 }
 
 BOOL nm_v2_m4_cb_emit_raw_timestamp(id<MTLCommandBuffer> cb,

@@ -158,6 +158,8 @@ def main() -> int:
             objc_dir / "NMV2Metal4CommandBuffer.mm",
             objc_dir / "NMV2Metal4CommandQueue.mm",
             objc_dir / "NMV2Metal4Encoders.mm",
+            objc_dir / "NMV2Metal4CounterHeap.mm",
+            objc_dir / "NMV2Metal4Compiler.mm",
             objc_dir / "NativeAdrenoMetalV2.mm",
             objc_dir / "tests/nmv2_objc_runtime_test.mm",
         ):

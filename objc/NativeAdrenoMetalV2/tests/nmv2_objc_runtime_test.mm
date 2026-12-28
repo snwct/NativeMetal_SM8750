@@ -8490,6 +8490,126 @@ static void test_metal4_core_execution_and_unified_encoders(id<MTLDevice> dev) {
         printf("PASS: test_metal4_core_execution_and_unified_encoders\n");
     }
 }
+
+static void test_metal4_compiler_archive_and_counter_heap(id<MTLDevice> dev) {
+    @autoreleasepool {
+        NSError *err = nil;
+
+        // 1. MTL4CounterHeap creation, sizeOfCounterHeapEntry, queryTimestampFrequency,
+        //    GPU writeTimestampIntoHeap + resolveCounterHeap + CPU resolve/invalidate.
+        assert([dev queryTimestampFrequency] == 1000000000ULL);
+        assert([dev sizeOfCounterHeapEntry:MTL4CounterHeapTypeTimestamp] == sizeof(MTL4TimestampHeapEntry));
+        assert([dev sizeOfCounterHeapEntry:MTL4CounterHeapTypeInvalid] == 0u);
+
+        MTL4CounterHeapDescriptor *badChd = [[MTL4CounterHeapDescriptor alloc] init];
+        badChd.type = MTL4CounterHeapTypeInvalid;
+        badChd.count = 4;
+        assert([dev newCounterHeapWithDescriptor:badChd error:&err] == nil && err != nil);
+        err = nil;
+
+        MTL4CounterHeapDescriptor *chd = [[MTL4CounterHeapDescriptor alloc] init];
+        chd.type = MTL4CounterHeapTypeTimestamp;
+        chd.count = 8;
+        id<MTL4CounterHeap> ch = [dev newCounterHeapWithDescriptor:chd error:&err];
+        assert(ch != nil && err == nil);
+        ch.label = @"m4_ts_heap";
+        assert([ch.label isEqualToString:@"m4_ts_heap"]);
+        assert(ch.count == 8u && ch.type == MTL4CounterHeapTypeTimestamp);
+
+        id<MTLBuffer> resolvedBuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        assert(resolvedBuf != nil && resolvedBuf.gpuAddress != 0ULL);
+        id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+        id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+        id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+        [cb4 beginCommandBufferWithAllocator:alloc];
+        [cb4 writeTimestampIntoHeap:ch atIndex:0];
+        id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
+        [ce writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:ch atIndex:1];
+        [ce endEncoding];
+        [cb4 resolveCounterHeap:ch
+                      withRange:NSMakeRange(0, 2)
+                     intoBuffer:MTL4BufferRangeMake(resolvedBuf.gpuAddress, 64)
+                      waitFence:nil
+                    updateFence:nil];
+        [cb4 endCommandBuffer];
+
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSError *commitErr = nil;
+        MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
+        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+            commitErr = feedback.error;
+            dispatch_semaphore_signal(sem);
+        }];
+        id<MTL4CommandBuffer> cbs[1] = { cb4 };
+        [q4 commit:cbs count:1 options:opts];
+        assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC)) == 0);
+        assert(commitErr == nil);
+
+        NSData *tsData = [ch resolveCounterRange:NSMakeRange(0, 2)];
+        assert(tsData != nil && tsData.length == 2u * sizeof(MTL4TimestampHeapEntry));
+        [ch invalidateCounterRange:NSMakeRange(0, 2)];
+        NSData *cleared = [ch resolveCounterRange:NSMakeRange(0, 2)];
+        assert(cleared != nil && cleared.length == 16u);
+        const uint64_t *zvals = (const uint64_t *)cleared.bytes;
+        assert(zvals[0] == 0ULL && zvals[1] == 0ULL);
+        assert([ch resolveCounterRange:NSMakeRange(7, 4)] == nil); // OOB rejected
+
+        // 2. MTL4PipelineDataSetSerializer + MTL4Compiler + honest ML rejection + MTL4Archive
+        MTL4PipelineDataSetSerializerDescriptor *serDesc =
+            [[MTL4PipelineDataSetSerializerDescriptor alloc] init];
+        serDesc.configuration =
+            MTL4PipelineDataSetSerializerConfigurationCaptureDescriptors |
+            MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+        id<MTL4PipelineDataSetSerializer> serializer =
+            [dev newPipelineDataSetSerializerWithDescriptor:serDesc];
+        assert(serializer != nil);
+
+        MTL4CompilerDescriptor *cDesc = [[MTL4CompilerDescriptor alloc] init];
+        cDesc.label = @"m4_compiler";
+        cDesc.pipelineDataSetSerializer = serializer;
+        id<MTL4Compiler> compiler = [dev newCompilerWithDescriptor:cDesc error:&err];
+        assert(compiler != nil && err == nil);
+        assert(compiler.device == dev);
+        assert([compiler.label isEqualToString:@"m4_compiler"]);
+        assert(compiler.pipelineDataSetSerializer == serializer);
+
+        // Async task & honest fail-closed ML pipeline
+        MTL4MachineLearningPipelineDescriptor *mlDesc =
+            [[MTL4MachineLearningPipelineDescriptor alloc] init];
+        assert([compiler newMachineLearningPipelineStateWithDescriptor:mlDesc error:&err] == nil && err != nil);
+        err = nil;
+
+        __block BOOL mlCbRan = NO;
+        __block NSError *mlCbErr = nil;
+        id<MTL4CompilerTask> mlTask =
+            [compiler newMachineLearningPipelineStateWithDescriptor:mlDesc
+                                                  completionHandler:^(id<MTL4MachineLearningPipelineState> pso, NSError *e) {
+                assert(pso == nil);
+                mlCbErr = e;
+                mlCbRan = YES;
+            }];
+        assert(mlTask != nil && mlTask.compiler == compiler);
+        [mlTask waitUntilCompleted];
+        assert(mlTask.status == MTL4CompilerTaskStatusFinished && mlCbRan && mlCbErr != nil);
+
+        // Pipeline script JSON + archive serialize/reload via MTL4Archive
+        NSData *script = [serializer serializeAsPipelinesScriptWithError:&err];
+        assert(script != nil && err == nil);
+        id parsed = [NSJSONSerialization JSONObjectWithData:script options:0 error:&err];
+        assert([parsed isKindOfClass:[NSDictionary class]] && err == nil);
+
+        NSURL *tmpUrl = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"nmv2_m4_arch_%d.nmba", getpid()]]];
+        assert([serializer serializeAsArchiveAndFlushToURL:tmpUrl error:&err] == YES && err == nil);
+        id<MTL4Archive> arch = [dev newArchiveWithURL:tmpUrl error:&err];
+        assert(arch != nil && err == nil);
+        arch.label = @"m4_reloaded_archive";
+        assert([arch.label isEqualToString:@"m4_reloaded_archive"]);
+        [[NSFileManager defaultManager] removeItemAtURL:tmpUrl error:nil];
+
+        printf("PASS: test_metal4_compiler_archive_and_counter_heap\n");
+    }
+}
 #pragma clang diagnostic pop
 
 int main() {
@@ -8573,6 +8693,7 @@ int main() {
         NMV2_RUN_TEST(test_metal32_log_state_shader_logging_and_binary_archive, dev);
         NMV2_RUN_TEST(test_qa_fifo_completion_and_vft_tpg_spec_guards, dev);
         NMV2_RUN_TEST(test_metal4_core_execution_and_unified_encoders, dev);
+        NMV2_RUN_TEST(test_metal4_compiler_archive_and_counter_heap, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
