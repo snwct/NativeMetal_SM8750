@@ -8733,6 +8733,59 @@ static void test_metal4_tensors_and_gpu_copy(id<MTLDevice> dev) {
         printf("PASS: test_metal4_tensors_and_gpu_copy\n");
     }
 }
+
+static void test_metal4_capabilities_and_sampler_reduction_mode(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // Honest Metal 4 capability alignment + permanent supportsMemorylessRenderTargets == NO red line
+        assert([dev supportsFamily:MTLGPUFamilyMetal4]);
+        assert([dev supportsFamily:MTLGPUFamilyMetal3]);
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMTL4CommandQueue")));
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMTL4CommandAllocator")));
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMTL4Compiler")));
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMTL4ComputeCommandEncoder")));
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMTL4RenderCommandEncoder")));
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMTL4Counters")));
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsTensors")));
+        assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMemorylessRenderTargets")));
+        assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsPlacementSparse")));
+
+        // MTLSamplerDescriptor.lodBias + reductionMode packed cleanly into Adreno sampler descriptors
+        MTLSamplerDescriptor *sAvg = [[MTLSamplerDescriptor alloc] init];
+        sAvg.minFilter = MTLSamplerMinMagFilterLinear;
+        sAvg.magFilter = MTLSamplerMinMagFilterLinear;
+        sAvg.mipFilter = MTLSamplerMipFilterLinear;
+        sAvg.lodBias = 0.0f;
+        sAvg.reductionMode = MTLSamplerReductionModeWeightedAverage;
+        id<MTLSamplerState> sampAvg = [dev newSamplerStateWithDescriptor:sAvg];
+
+        MTLSamplerDescriptor *sMax = [[MTLSamplerDescriptor alloc] init];
+        sMax.minFilter = MTLSamplerMinMagFilterLinear;
+        sMax.magFilter = MTLSamplerMinMagFilterLinear;
+        sMax.mipFilter = MTLSamplerMipFilterLinear;
+        sMax.lodBias = -1.5f;
+        sMax.reductionMode = MTLSamplerReductionModeMaximum;
+        id<MTLSamplerState> sampMax = [dev newSamplerStateWithDescriptor:sMax];
+        assert(sampAvg != nil && sampMax != nil);
+        assert(sampAvg.gpuResourceID._impl != 0 && sampMax.gpuResourceID._impl != 0);
+
+        // MTLDepthStencilState.gpuResourceID
+        MTLDepthStencilDescriptor *dsd = [[MTLDepthStencilDescriptor alloc] init];
+        dsd.depthCompareFunction = MTLCompareFunctionLess;
+        dsd.depthWriteEnabled = YES;
+        id<MTLDepthStencilState> dss = [dev newDepthStencilStateWithDescriptor:dsd];
+        assert(dss != nil && dss.gpuResourceID._impl != 0);
+
+        // MTLLanguageVersion4_0 + MPP framework flag in nm_v2_msl_compile_args
+        MTLCompileOptions *opt4 = [[MTLCompileOptions alloc] init];
+        opt4.languageVersion = MTLLanguageVersion4_0;
+        NSString *ck4 = nil;
+        NSString *args4 = nm_v2_host_test_msl_compile_args(opt4, &ck4);
+        assert([args4 containsString:@"-std=metal4.0"]);
+        assert([args4 containsString:@"-F/System/Library/Frameworks"]);
+
+        printf("PASS: test_metal4_capabilities_and_sampler_reduction_mode\n");
+    }
+}
 #pragma clang diagnostic pop
 
 int main() {
@@ -8818,6 +8871,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_core_execution_and_unified_encoders, dev);
         NMV2_RUN_TEST(test_metal4_compiler_archive_and_counter_heap, dev);
         NMV2_RUN_TEST(test_metal4_tensors_and_gpu_copy, dev);
+        NMV2_RUN_TEST(test_metal4_capabilities_and_sampler_reduction_mode, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

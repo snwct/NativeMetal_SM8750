@@ -339,6 +339,17 @@ void test_sampler_descriptor() {
     assert((d[2] & A8XX_TEX_SAMP_2_FASTBORDERCOLOREN) == 0u);
     assert(d[2] == A8XX_TEX_SAMP_2_BCOLOR(5u));
 
+    // Metal 4 sampler reductionMode (Minimum/Maximum) on A830 (word 1 bits 24..25) and A740 (word 2 bits 0..1).
+    s.reduction_mode = 1u;
+    assert(nm_a830_pack_sampler_descriptor(&s, d) == NM_EMIT_OK);
+    assert((d[1] & A8XX_TEX_SAMP_1_REDUCTION_MODE__MASK) == A8XX_TEX_SAMP_1_REDUCTION_MODE(A6XX_REDUCTION_MODE_MIN));
+    s.reduction_mode = 2u;
+    assert(nm_a830_pack_sampler_descriptor(&s, d) == NM_EMIT_OK);
+    assert((d[1] & A8XX_TEX_SAMP_1_REDUCTION_MODE__MASK) == A8XX_TEX_SAMP_1_REDUCTION_MODE(A6XX_REDUCTION_MODE_MAX));
+    uint32_t d740[16] = {};
+    assert(nm_a740_pack_sampler_descriptor(&s, d740) == NM_EMIT_OK);
+    assert((d740[2] & 0x3u) == 2u);
+
     uint8_t entry[128]{};
     const float fc[4] = {0.25f, 0.5f, 0.75f, 1.0f};
     uint32_t fb[4]{};

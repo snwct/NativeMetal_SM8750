@@ -45216,13 +45216,24 @@ static inline Class nm_v2_device_superclass(void) {
     return NO;
 #endif
 }
-- (BOOL)supportsMTL4CommandQueue { return NO; }
-- (BOOL)supportsMTL4CommandAllocator { return NO; }
-- (BOOL)supportsMTL4Compiler { return NO; }
-- (BOOL)supportsMTL4ComputeCommandEncoder { return NO; }
-- (BOOL)supportsMTL4RenderCommandEncoder { return NO; }
-- (BOOL)supportsMTL4Counters { return NO; }
-- (BOOL)supportsTensors { return NO; }
+static inline BOOL nm_v2_metal4_enabled(void) {
+    static const BOOL sEnableMetal4 = []() {
+        const char *dis = getenv("NM_V2_DISABLE_METAL4_FAMILY");
+        if (dis && dis[0] != '\0' && dis[0] != '0') return NO;
+        const char *e = getenv("NM_V2_ENABLE_METAL4_FAMILY");
+        if (e && e[0] != '\0' && e[0] == '0') return NO;
+        return YES;
+    }();
+    return sEnableMetal4;
+}
+
+- (BOOL)supportsMTL4CommandQueue { return nm_v2_metal4_enabled(); }
+- (BOOL)supportsMTL4CommandAllocator { return nm_v2_metal4_enabled(); }
+- (BOOL)supportsMTL4Compiler { return nm_v2_metal4_enabled(); }
+- (BOOL)supportsMTL4ComputeCommandEncoder { return nm_v2_metal4_enabled(); }
+- (BOOL)supportsMTL4RenderCommandEncoder { return nm_v2_metal4_enabled(); }
+- (BOOL)supportsMTL4Counters { return nm_v2_metal4_enabled(); }
+- (BOOL)supportsTensors { return nm_v2_metal4_enabled(); }
 - (BOOL)supportsDynamicAttributeStride { return YES; }
 - (BOOL)supportsSharedTextureHandles { return YES; }
 - (BOOL)supportsPrimitiveRestartOverride { return YES; }
@@ -45448,6 +45459,9 @@ static inline Class nm_v2_device_superclass(void) {
         case MTLGPUFamilyMac2:
 #endif
             return YES;
+        case (MTLGPUFamily)5002 /* MTLGPUFamilyMetal4 */: {
+            return nm_v2_metal4_enabled();
+        }
         case MTLGPUFamilyMetal3: {
 #if TARGET_OS_OSX
             // OPD2404 / Adreno 750 verified baseline advertises Metal3 by default; allow opt-out via
@@ -53712,6 +53726,15 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         sp.lod_min_clamp = descriptor.lodMinClamp;
         sp.lod_max_clamp = descriptor.lodMaxClamp;
+        const SEL lodBiasSel = sel_registerName("lodBias");
+        if ([descriptor respondsToSelector:lodBiasSel]) {
+            sp.lod_bias = ((float (*)(id, SEL))objc_msgSend)(descriptor, lodBiasSel);
+        }
+        const SEL redModeSel = sel_registerName("reductionMode");
+        if ([descriptor respondsToSelector:redModeSel]) {
+            const NSUInteger rm = ((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, redModeSel);
+            sp.reduction_mode = (rm <= 2u) ? (uint32_t)rm : 0u;
+        }
         s->_label = [descriptor.label copy];
     }
     if (nm_pack_sampler_descriptor_for_chip(nm_v2_state_chip_id(nm_v2_state(self)), &sp, s->_a740Descriptor) != NM_EMIT_OK) {

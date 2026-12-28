@@ -1477,12 +1477,18 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
              ? A6XX_TEX_SAMP_1_COMPARE_FUNC(map_sampler_compare(params->compare_func))
              : 0u);
 
+    enum a6xx_reduction_mode red_mode = A6XX_REDUCTION_MODE_AVERAGE;
+    if (params->reduction_mode == 1u) red_mode = A6XX_REDUCTION_MODE_MIN;
+    else if (params->reduction_mode == 2u) red_mode = A6XX_REDUCTION_MODE_MAX;
+
     if (params->border_color == NM_A740_BORDER_CUSTOM) {
         out_dwords[2] =
+            A6XX_TEX_SAMP_2_REDUCTION_MODE(red_mode) |
             A6XX_TEX_SAMP_2_BCOLOR(params->border_color_slot) |
             (params->chroma_linear ? A6XX_TEX_SAMP_2_CHROMA_LINEAR : 0u);
     } else {
         out_dwords[2] =
+            A6XX_TEX_SAMP_2_REDUCTION_MODE(red_mode) |
             A6XX_TEX_SAMP_2_FASTBORDERCOLOR(fast_bc) |
             A6XX_TEX_SAMP_2_FASTBORDERCOLOREN |
             (params->chroma_linear ? A6XX_TEX_SAMP_2_CHROMA_LINEAR : 0u);

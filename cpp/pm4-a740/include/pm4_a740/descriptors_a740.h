@@ -148,6 +148,7 @@ typedef struct NmA740SamplerDescParams {
     float    lod_max_clamp;
     float    lod_bias;
     uint32_t border_color_slot;    /* 128B slot index in TPL1_*_BORDER_COLOR_BASE table (when NM_A740_BORDER_CUSTOM) */
+    uint32_t reduction_mode;       /* 0=WeightedAverage, 1=Minimum, 2=Maximum (MTLSamplerReductionMode) */
 } NmA740SamplerDescParams;
 
 /* Pack a 128-byte Adreno A6XX/A7XX/A8XX hardware bcolor_entry (Mesa tu_util.h:400).

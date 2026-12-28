@@ -1260,7 +1260,7 @@ static void nmv2_m4_apply_render_snaps(id<MTLDevice> device,
     }];
 }
 
-- (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)argumentTable
+- (void)setArgumentTable:(id<MTL4ArgumentTable>)argumentTable
                 atStages:(MTLRenderStages)stages {
     NMV2Metal4ArgumentTable *tbl = [argumentTable isKindOfClass:[NMV2Metal4ArgumentTable class]]
         ? (NMV2Metal4ArgumentTable *)argumentTable
@@ -1741,7 +1741,7 @@ threadsPerObjectThreadgroup:threadsPerObjectThreadgroup
     _mlPipeline = pipelineState;
 }
 
-- (void)setArgumentTable:(nullable id<MTL4ArgumentTable>)argumentTable {
+- (void)setArgumentTable:(id<MTL4ArgumentTable>)argumentTable {
     _argTable = argumentTable;
 }
 

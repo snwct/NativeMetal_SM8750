@@ -1253,6 +1253,10 @@ NmEmitStatus nm_a830_pack_sampler_descriptor(const NmA740SamplerDescParams *para
         A8XX_TEX_SAMP_0_LOD_BIAS(lod_bias) |
         A8XX_TEX_SAMP_0_ANISO(aniso);
 
+    enum a6xx_reduction_mode red_mode = A6XX_REDUCTION_MODE_AVERAGE;
+    if (params->reduction_mode == 1u) red_mode = A6XX_REDUCTION_MODE_MIN;
+    else if (params->reduction_mode == 2u) red_mode = A6XX_REDUCTION_MODE_MAX;
+
     out_dwords[1] =
         A8XX_TEX_SAMP_1_MAX_LOD(max_lod) |
         A8XX_TEX_SAMP_1_MIN_LOD(min_lod) |
@@ -1260,7 +1264,8 @@ NmEmitStatus nm_a830_pack_sampler_descriptor(const NmA740SamplerDescParams *para
              ? A8XX_TEX_SAMP_1_COMPARE_FUNC(map_a830_sampler_compare(params->compare_func))
              : 0u) |
         (params->chroma_linear ? A8XX_TEX_SAMP_1_CHROMA_LINEAR : 0u) |
-        (params->unnormalized_coords ? A8XX_TEX_SAMP_1_UNNORM_COORDS : 0u);
+        (params->unnormalized_coords ? A8XX_TEX_SAMP_1_UNNORM_COORDS : 0u) |
+        A8XX_TEX_SAMP_1_REDUCTION_MODE(red_mode);
 
     if (params->border_color == NM_A740_BORDER_CUSTOM) {
         out_dwords[2] = A8XX_TEX_SAMP_2_BCOLOR(params->border_color_slot);
