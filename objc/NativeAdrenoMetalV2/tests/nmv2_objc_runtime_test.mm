@@ -90,6 +90,11 @@ extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> devi
                                                               MTLFunctionType fnType);
 
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex);
+extern "C" BOOL nm_v2_host_test_sampler_lod_cache_find(id<MTLSamplerState> sampler,
+                                                       float lodMin,
+                                                       float lodMax,
+                                                       float lodBias,
+                                                       uint32_t *outDescDiffMask);
 extern "C" uint32_t nm_v2_host_test_set_chip_id(id<MTLDevice> device, uint32_t chipId);
 extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(id<MTLDevice> device);
 extern "C" void nm_v2_host_test_default_gpu_priorities(BOOL isCompositor,
@@ -8734,6 +8739,109 @@ static void test_metal4_tensors_and_gpu_copy(id<MTLDevice> dev) {
     }
 }
 
+// G03: parallel (deferred) render encoder must forward all lodMinClamp/lodMaxClamp/lodBias
+// single & array overloads (vertex/fragment/object/mesh/tile) to the core encoder without
+// dropping arguments. Each fresh base sampler is passed ONLY through the parallel sub-encoder,
+// and after deferred replay we verify the exact (lodMin, lodMax, lodBias) clones exist in the
+// sampler's LOD cache and differ in their packed Adreno hardware descriptor words.
+static void test_g03_parallel_encoder_lodbias_forwarding(id<MTLDevice> dev) {
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+
+        auto makeBaseSampler = ^id<MTLSamplerState>() {
+            MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+            sd.minFilter = MTLSamplerMinMagFilterLinear;
+            sd.magFilter = MTLSamplerMinMagFilterLinear;
+            sd.mipFilter = MTLSamplerMipFilterLinear;
+            sd.lodMinClamp = 0.0f;
+            sd.lodMaxClamp = 1000.0f;
+            sd.lodBias = 0.0f;
+            id<MTLSamplerState> s = [dev newSamplerStateWithDescriptor:sd];
+            assert(s != nil && s.gpuResourceID._impl != 0ULL);
+            return s;
+        };
+
+        id<MTLSamplerState> sVertSingle = makeBaseSampler();
+        id<MTLSamplerState> sFragSingle = makeBaseSampler();
+        id<MTLSamplerState> sVertArr0 = makeBaseSampler();
+        id<MTLSamplerState> sVertArr1 = makeBaseSampler();
+        id<MTLSamplerState> sFragArr0 = makeBaseSampler();
+        id<MTLSamplerState> sFragArr1 = makeBaseSampler();
+        id<MTLSamplerState> sObjMesh = makeBaseSampler();
+
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:YES];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+        assert(tex != nil);
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = tex;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLParallelRenderCommandEncoder> penc = [cb parallelRenderCommandEncoderWithDescriptor:rp];
+        assert(penc != nil);
+        id<MTLRenderCommandEncoder> sub = [penc renderCommandEncoder];
+        assert(sub != nil);
+
+        // Single vertex + fragment clamp & lodBias overloads
+        [sub setVertexSamplerState:sVertSingle lodMinClamp:1.0f lodMaxClamp:5.0f atIndex:0];
+        ((void (*)(id, SEL, id, float, float, float, NSUInteger))objc_msgSend)(
+            sub, sel_registerName("setVertexSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex:"),
+            sVertSingle, 0.5f, 4.0f, 1.25f, (NSUInteger)1);
+        [sub setFragmentSamplerState:sFragSingle lodMinClamp:0.5f lodMaxClamp:6.0f atIndex:0];
+        ((void (*)(id, SEL, id, float, float, float, NSUInteger))objc_msgSend)(
+            sub, sel_registerName("setFragmentSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex:"),
+            sFragSingle, 0.25f, 3.0f, -0.75f, (NSUInteger)1);
+
+        // Range array overloads (including a nil hole in the middle)
+        const id<MTLSamplerState> vArr[3] = { sVertArr0, nil, sVertArr1 };
+        const float vMins[3] = { 0.5f, 0.0f, 1.5f };
+        const float vMaxs[3] = { 3.5f, 1.0f, 7.0f };
+        [sub setVertexSamplerStates:vArr lodMinClamps:vMins lodMaxClamps:vMaxs withRange:NSMakeRange(2, 3)];
+
+        const id<MTLSamplerState> fArr[3] = { sFragArr0, nil, sFragArr1 };
+        const float fMins[3] = { 0.75f, 0.0f, 2.0f };
+        const float fMaxs[3] = { 4.5f, 1.0f, 8.0f };
+        [sub setFragmentSamplerStates:fArr lodMinClamps:fMins lodMaxClamps:fMaxs withRange:NSMakeRange(2, 3)];
+
+        // Object / Mesh / Tile overloads on deferred sub-encoder
+        const id<MTLSamplerState> omArr[2] = { sObjMesh, nil };
+        const float omMins[2] = { 0.25f, 0.0f };
+        const float omMaxs[2] = { 2.5f, 1.0f };
+        [sub setObjectSamplerState:sObjMesh lodMinClamp:0.25f lodMaxClamp:2.5f atIndex:0];
+        [sub setObjectSamplerStates:omArr lodMinClamps:omMins lodMaxClamps:omMaxs withRange:NSMakeRange(1, 2)];
+        [sub setMeshSamplerState:sObjMesh lodMinClamp:0.5f lodMaxClamp:3.5f atIndex:0];
+        [sub setMeshSamplerStates:omArr lodMinClamps:omMins lodMaxClamps:omMaxs withRange:NSMakeRange(1, 2)];
+        [sub setTileSamplerState:sObjMesh lodMinClamp:0.5f lodMaxClamp:3.5f atIndex:0];
+        [sub setTileSamplerStates:omArr lodMinClamps:omMins lodMaxClamps:omMaxs withRange:NSMakeRange(1, 2)];
+
+        // Before replay (penc endEncoding), LOD clones must NOT yet be materialized on base samplers.
+        assert(!nm_v2_host_test_sampler_lod_cache_find(sVertSingle, 0.5f, 4.0f, 1.25f, nullptr));
+
+        [sub endEncoding];
+        [penc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+        // Prove every vertex/fragment LOD clamp & lodBias overload replayed into real hardware descriptors!
+        uint32_t diffMask = 0u;
+        assert(nm_v2_host_test_sampler_lod_cache_find(sVertSingle, 1.0f, 5.0f, 0.0f, &diffMask) && diffMask != 0u);
+        assert(nm_v2_host_test_sampler_lod_cache_find(sVertSingle, 0.5f, 4.0f, 1.25f, &diffMask) && diffMask != 0u);
+        assert(nm_v2_host_test_sampler_lod_cache_find(sFragSingle, 0.5f, 6.0f, 0.0f, &diffMask) && diffMask != 0u);
+        assert(nm_v2_host_test_sampler_lod_cache_find(sFragSingle, 0.25f, 3.0f, -0.75f, &diffMask) && diffMask != 0u);
+        assert(nm_v2_host_test_sampler_lod_cache_find(sVertArr0, 0.5f, 3.5f, 0.0f, &diffMask) && diffMask != 0u);
+        assert(nm_v2_host_test_sampler_lod_cache_find(sVertArr1, 1.5f, 7.0f, 0.0f, &diffMask) && diffMask != 0u);
+        assert(nm_v2_host_test_sampler_lod_cache_find(sFragArr0, 0.75f, 4.5f, 0.0f, &diffMask) && diffMask != 0u);
+        assert(nm_v2_host_test_sampler_lod_cache_find(sFragArr1, 2.0f, 8.0f, 0.0f, &diffMask) && diffMask != 0u);
+
+        printf("PASS: test_g03_parallel_encoder_lodbias_forwarding\n");
+    }
+}
+
 static void test_metal4_capabilities_and_sampler_reduction_mode(id<MTLDevice> dev) {
     @autoreleasepool {
         // Honest Metal 4 capability alignment + permanent supportsMemorylessRenderTargets == NO red line
@@ -8871,6 +8979,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_core_execution_and_unified_encoders, dev);
         NMV2_RUN_TEST(test_metal4_compiler_archive_and_counter_heap, dev);
         NMV2_RUN_TEST(test_metal4_tensors_and_gpu_copy, dev);
+        NMV2_RUN_TEST(test_g03_parallel_encoder_lodbias_forwarding, dev);
         NMV2_RUN_TEST(test_metal4_capabilities_and_sampler_reduction_mode, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }

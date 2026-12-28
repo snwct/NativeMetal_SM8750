@@ -37415,6 +37415,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             lodMinClamps:(const float [__nonnull])lodMinClamps
             lodMaxClamps:(const float [__nonnull])lodMaxClamps
                withRange:(NSRange)range {
+    if (!lodMinClamps || !lodMaxClamps || range.length == 0 || range.location > NSUIntegerMax - range.length) return;
     for (NSUInteger i = 0; i < range.length; ++i) {
         [self setSamplerState:nm_v2_sampler_with_lod(samplers ? samplers[i] : nil,
                                               lodMinClamps[i], lodMaxClamps[i], nullptr)
@@ -39758,6 +39759,7 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
                   lodMinClamps:(const float [__nonnull])lodMinClamps
                   lodMaxClamps:(const float [__nonnull])lodMaxClamps
                      withRange:(NSRange)range {
+    if (!lodMinClamps || !lodMaxClamps || range.length == 0 || range.location > NSUIntegerMax - range.length) return;
     for (NSUInteger i = 0; i < range.length; ++i) {
         [self setVertexSamplerState:nm_v2_sampler_with_lod(samplers ? samplers[i] : nil,
                                               lodMinClamps[i], lodMaxClamps[i], nullptr)
@@ -39781,6 +39783,7 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
                     lodMinClamps:(const float [__nonnull])lodMinClamps
                     lodMaxClamps:(const float [__nonnull])lodMaxClamps
                        withRange:(NSRange)range {
+    if (!lodMinClamps || !lodMaxClamps || range.length == 0 || range.location > NSUIntegerMax - range.length) return;
     for (NSUInteger i = 0; i < range.length; ++i) {
         [self setFragmentSamplerState:nm_v2_sampler_with_lod(samplers ? samplers[i] : nil,
                                               lodMinClamps[i], lodMaxClamps[i], nullptr)
@@ -43863,34 +43866,53 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
         }
     }];
 }
+// Shared DRY helper for deferred sampler-state range forwarding (G03, #107).
+- (void)_pushSamplerRange:(const id<MTLSamplerState> __nullable [__nonnull])samplers
+             lodMinClamps:(const float * _Nullable)lodMinClamps
+             lodMaxClamps:(const float * _Nullable)lodMaxClamps
+                withRange:(NSRange)range
+                    apply:(void (^)(NMV2RenderCommandEncoder *e, id<MTLSamplerState> _Nullable s,
+                                    float lodMin, float lodMax, NSUInteger idx))apply {
+    if (!samplers || range.length == 0 || range.location > NSUIntegerMax - range.length) return;
+    if ((lodMinClamps != nullptr) != (lodMaxClamps != nullptr)) return;
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:range.length];
+    for (NSUInteger i = 0; i < range.length; ++i) [arr addObject:(samplers[i] ? (id)samplers[i] : [NSNull null])];
+    NSData *minData = lodMinClamps ? [NSData dataWithBytes:lodMinClamps length:range.length * sizeof(float)] : nil;
+    NSData *maxData = lodMaxClamps ? [NSData dataWithBytes:lodMaxClamps length:range.length * sizeof(float)] : nil;
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        const float *mins = minData ? (const float *)minData.bytes : nullptr;
+        const float *maxs = maxData ? (const float *)maxData.bytes : nullptr;
+        for (NSUInteger i = 0; i < range.length; ++i) {
+            id obj = arr[i];
+            apply(e, (obj == [NSNull null] ? nil : (id<MTLSamplerState>)obj),
+                  mins ? mins[i] : 0.0f, maxs ? maxs[i] : 1000.0f, range.location + i);
+        }
+    }];
+}
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
     [self _push:^(NMV2RenderCommandEncoder *e) { [e setVertexSamplerState:sampler atIndex:index]; }];
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
-    (void)lodMinClamp; (void)lodMaxClamp;
-    [self setVertexSamplerState:sampler atIndex:index];
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setVertexSamplerState:sampler lodMinClamp:lodMinClamp lodMaxClamp:lodMaxClamp atIndex:index]; }];
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp lodBias:(float)lodBias atIndex:(NSUInteger)index {
-    (void)lodMinClamp; (void)lodMaxClamp; (void)lodBias;
-    [self setVertexSamplerState:sampler atIndex:index];
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setVertexSamplerState:sampler lodMinClamp:lodMinClamp lodMaxClamp:lodMaxClamp lodBias:lodBias atIndex:index]; }];
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
-    if (!samplers || range.length == 0) return;
-    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:range.length];
-    for (NSUInteger i = 0; i < range.length; ++i) [arr addObject:(samplers[i] ? (id)samplers[i] : [NSNull null])];
-    [self _push:^(NMV2RenderCommandEncoder *e) {
-        for (NSUInteger i = 0; i < range.length; ++i) {
-            id obj = arr[i];
-            [e setVertexSamplerState:(obj == [NSNull null] ? nil : (id<MTLSamplerState>)obj) atIndex:range.location + i];
-        }
+    [self _pushSamplerRange:samplers lodMinClamps:nullptr lodMaxClamps:nullptr withRange:range
+                      apply:^(NMV2RenderCommandEncoder *e, id<MTLSamplerState> s, float mn, float mx, NSUInteger idx) {
+        (void)mn; (void)mx; [e setVertexSamplerState:s atIndex:idx];
     }];
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
                   lodMinClamps:(const float [__nonnull])lodMinClamps
                   lodMaxClamps:(const float [__nonnull])lodMaxClamps
                      withRange:(NSRange)range {
-    (void)lodMinClamps; (void)lodMaxClamps;
-    [self setVertexSamplerStates:samplers withRange:range];
+    if (!lodMinClamps || !lodMaxClamps) return;
+    [self _pushSamplerRange:samplers lodMinClamps:lodMinClamps lodMaxClamps:lodMaxClamps withRange:range
+                      apply:^(NMV2RenderCommandEncoder *e, id<MTLSamplerState> s, float mn, float mx, NSUInteger idx) {
+        [e setVertexSamplerState:s lodMinClamp:mn lodMaxClamp:mx atIndex:idx];
+    }];
 }
 - (void)setVertexVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex {
     [self _push:^(NMV2RenderCommandEncoder *e) { [e setVertexVisibleFunctionTable:functionTable atBufferIndex:bufferIndex]; }];
@@ -43956,30 +43978,92 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     [self _push:^(NMV2RenderCommandEncoder *e) { [e setFragmentSamplerState:sampler atIndex:index]; }];
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
-    (void)lodMinClamp; (void)lodMaxClamp;
-    [self setFragmentSamplerState:sampler atIndex:index];
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setFragmentSamplerState:sampler lodMinClamp:lodMinClamp lodMaxClamp:lodMaxClamp atIndex:index]; }];
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp lodBias:(float)lodBias atIndex:(NSUInteger)index {
-    (void)lodMinClamp; (void)lodMaxClamp; (void)lodBias;
-    [self setFragmentSamplerState:sampler atIndex:index];
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setFragmentSamplerState:sampler lodMinClamp:lodMinClamp lodMaxClamp:lodMaxClamp lodBias:lodBias atIndex:index]; }];
 }
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
-    if (!samplers || range.length == 0) return;
-    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:range.length];
-    for (NSUInteger i = 0; i < range.length; ++i) [arr addObject:(samplers[i] ? (id)samplers[i] : [NSNull null])];
-    [self _push:^(NMV2RenderCommandEncoder *e) {
-        for (NSUInteger i = 0; i < range.length; ++i) {
-            id obj = arr[i];
-            [e setFragmentSamplerState:(obj == [NSNull null] ? nil : (id<MTLSamplerState>)obj) atIndex:range.location + i];
-        }
+    [self _pushSamplerRange:samplers lodMinClamps:nullptr lodMaxClamps:nullptr withRange:range
+                      apply:^(NMV2RenderCommandEncoder *e, id<MTLSamplerState> s, float mn, float mx, NSUInteger idx) {
+        (void)mn; (void)mx; [e setFragmentSamplerState:s atIndex:idx];
     }];
 }
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
                     lodMinClamps:(const float [__nonnull])lodMinClamps
                     lodMaxClamps:(const float [__nonnull])lodMaxClamps
                        withRange:(NSRange)range {
-    (void)lodMinClamps; (void)lodMaxClamps;
-    [self setFragmentSamplerStates:samplers withRange:range];
+    if (!lodMinClamps || !lodMaxClamps) return;
+    [self _pushSamplerRange:samplers lodMinClamps:lodMinClamps lodMaxClamps:lodMaxClamps withRange:range
+                      apply:^(NMV2RenderCommandEncoder *e, id<MTLSamplerState> s, float mn, float mx, NSUInteger idx) {
+        [e setFragmentSamplerState:s lodMinClamp:mn lodMaxClamp:mx atIndex:idx];
+    }];
+}
+- (void)setObjectSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setObjectSamplerState:sampler atIndex:index]; }];
+}
+- (void)setObjectSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setObjectSamplerState:sampler lodMinClamp:lodMinClamp lodMaxClamp:lodMaxClamp atIndex:index]; }];
+}
+- (void)setObjectSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+    [self _pushSamplerRange:samplers lodMinClamps:nullptr lodMaxClamps:nullptr withRange:range
+                      apply:^(NMV2RenderCommandEncoder *e, id<MTLSamplerState> s, float mn, float mx, NSUInteger idx) {
+        (void)mn; (void)mx; [e setObjectSamplerState:s atIndex:idx];
+    }];
+}
+- (void)setObjectSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
+                  lodMinClamps:(const float [__nonnull])lodMinClamps
+                  lodMaxClamps:(const float [__nonnull])lodMaxClamps
+                     withRange:(NSRange)range {
+    if (!lodMinClamps || !lodMaxClamps) return;
+    [self _pushSamplerRange:samplers lodMinClamps:lodMinClamps lodMaxClamps:lodMaxClamps withRange:range
+                      apply:^(NMV2RenderCommandEncoder *e, id<MTLSamplerState> s, float mn, float mx, NSUInteger idx) {
+        [e setObjectSamplerState:s lodMinClamp:mn lodMaxClamp:mx atIndex:idx];
+    }];
+}
+- (void)setMeshSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setMeshSamplerState:sampler atIndex:index]; }];
+}
+- (void)setMeshSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setMeshSamplerState:sampler lodMinClamp:lodMinClamp lodMaxClamp:lodMaxClamp atIndex:index]; }];
+}
+- (void)setMeshSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+    [self _pushSamplerRange:samplers lodMinClamps:nullptr lodMaxClamps:nullptr withRange:range
+                      apply:^(NMV2RenderCommandEncoder *e, id<MTLSamplerState> s, float mn, float mx, NSUInteger idx) {
+        (void)mn; (void)mx; [e setMeshSamplerState:s atIndex:idx];
+    }];
+}
+- (void)setMeshSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
+                lodMinClamps:(const float [__nonnull])lodMinClamps
+                lodMaxClamps:(const float [__nonnull])lodMaxClamps
+                   withRange:(NSRange)range {
+    if (!lodMinClamps || !lodMaxClamps) return;
+    [self _pushSamplerRange:samplers lodMinClamps:lodMinClamps lodMaxClamps:lodMaxClamps withRange:range
+                      apply:^(NMV2RenderCommandEncoder *e, id<MTLSamplerState> s, float mn, float mx, NSUInteger idx) {
+        [e setMeshSamplerState:s lodMinClamp:mn lodMaxClamp:mx atIndex:idx];
+    }];
+}
+- (void)setTileSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setTileSamplerState:sampler atIndex:index]; }];
+}
+- (void)setTileSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setTileSamplerState:sampler lodMinClamp:lodMinClamp lodMaxClamp:lodMaxClamp atIndex:index]; }];
+}
+- (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+    [self _pushSamplerRange:samplers lodMinClamps:nullptr lodMaxClamps:nullptr withRange:range
+                      apply:^(NMV2RenderCommandEncoder *e, id<MTLSamplerState> s, float mn, float mx, NSUInteger idx) {
+        (void)mn; (void)mx; [e setTileSamplerState:s atIndex:idx];
+    }];
+}
+- (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
+                lodMinClamps:(const float [__nonnull])lodMinClamps
+                lodMaxClamps:(const float [__nonnull])lodMaxClamps
+                   withRange:(NSRange)range {
+    if (!lodMinClamps || !lodMaxClamps) return;
+    [self _pushSamplerRange:samplers lodMinClamps:lodMinClamps lodMaxClamps:lodMaxClamps withRange:range
+                      apply:^(NMV2RenderCommandEncoder *e, id<MTLSamplerState> s, float mn, float mx, NSUInteger idx) {
+        [e setTileSamplerState:s lodMinClamp:mn lodMaxClamp:mx atIndex:idx];
+    }];
 }
 - (void)setFragmentVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex {
     [self _push:^(NMV2RenderCommandEncoder *e) { [e setFragmentVisibleFunctionTable:functionTable atBufferIndex:bufferIndex]; }];
@@ -56190,6 +56274,35 @@ extern "C" BOOL nm_v2_host_test_populate_wrapped_mip_table_rejected(id<MTLDevice
     return (fn->_hasAirCompiled && fn->_mipWriteSlotCount == 0u) ? YES : NO;
 }
 #endif
+extern "C" BOOL nm_v2_host_test_sampler_lod_cache_find(id<MTLSamplerState> sampler,
+                                                       float lodMin,
+                                                       float lodMax,
+                                                       float lodBias,
+                                                       uint32_t *outDescDiffMask) {
+    if (![sampler isKindOfClass:[NMV2SamplerState class]]) return NO;
+    NMV2SamplerState *src = (NMV2SamplerState *)sampler;
+    NMV2SamplerState *found = nil;
+    NMV2_LOCK_RAW(src->_lodCacheLock) {
+        const uint32_t n = src->_lodCacheCount;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (nm_v2_f32_bits_eq(src->_lodCacheMin[i], lodMin) &&
+                nm_v2_f32_bits_eq(src->_lodCacheMax[i], lodMax) &&
+                nm_v2_f32_bits_eq(src->_lodCacheBias[i], lodBias)) {
+                found = src->_lodCacheState[i];
+                break;
+            }
+        }
+    }
+    if (!found) return NO;
+    if (outDescDiffMask) {
+        uint32_t mask = 0u;
+        for (uint32_t i = 0; i < 16u; ++i) {
+            if (found->_a740Descriptor[i] != src->_a740Descriptor[i]) mask |= (1u << i);
+        }
+        *outDescDiffMask = mask;
+    }
+    return YES;
+}
 #endif
 
 #pragma clang diagnostic pop
