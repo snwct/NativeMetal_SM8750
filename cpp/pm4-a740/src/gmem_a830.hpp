@@ -80,16 +80,34 @@ NmEmitStatus emit_a830_bin_size(Gen8IbWriter &writer,
 // Switch all 9 A8XX VPC/PC GMEM carveout registers between GMEM and Sysmem partitions.
 NmEmitStatus emit_a830_vpc_gmem_buffers(Gen8IbWriter &writer, bool gmem);
 
+struct A830GmemTileStateRestore {
+    bool use_ib2 = false;
+    uint32_t ib2_offset = 0u;
+    uint32_t ib2_dwords = 0u;
+    const uint32_t *inline_words = nullptr;
+    uint32_t inline_dwords = 0u;
+};
+
 // Emit A830 GMEM render pass preamble: CCU clean/invalidate + RB_CCU_CACHE_CNTL(0x09CCCB4C) +
-// 9-reg GMEM VPC/PC carveouts + RB_BUFFER_CNTL(0) + RB_CLEAR_TARGET(GMEM) + MSAA/MRT/DS setup.
+// 9-reg GMEM VPC/PC carveouts + RB_BUFFER_CNTL(0) + RB_CLEAR_TARGET(GMEM). When
+// `emit_initial_attachments` is false, per-tile restore emits attachment/MSAA/DS/dynamic state.
 NmEmitStatus emit_a830_gmem_pass_preamble(Gen8IbWriter &writer,
                                           const NmRenderPassBeginPayload &rp,
                                           const NmA740GmemTilePlan &plan,
                                           bool raster_order_feedback = false,
-                                          const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
+                                          const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
+                                          bool emit_initial_attachments = true);
+
+// Emit per-tile GMEM render/SC/MSAA/8-MRT/sRGB/depth-stencil attachment state so every tile
+// stays self-contained across L1 SKIP_SAVE_RESTORE preemption boundaries.
+NmEmitStatus emit_a830_gmem_tile_attachment_state(Gen8IbWriter &writer,
+                                                  const NmRenderPassBeginPayload &rp,
+                                                  const NmA740GmemTilePlan &plan,
+                                                  bool raster_order_feedback = false,
+                                                  const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
 
 // A830 3-slice HW LRZ begin (programs GRAS_LRZ_BUFFER_SLICE_PITCH + A8XX layout + LRZ_CLEAR),
-// per-draw dynamic LRZ update, and disable/flush helpers.
+// per-tile LRZ restore (matching Mesa tu_lrz_before_tile), per-draw dynamic update, and disable.
 NmEmitStatus emit_a830_lrz_begin(Gen8IbWriter &writer,
                                  uint64_t lrz_scratch_va,
                                  uint32_t lrz_scratch_bytes,
@@ -97,6 +115,12 @@ NmEmitStatus emit_a830_lrz_begin(Gen8IbWriter &writer,
                                  A830LrzState &lrz_out,
                                  bool is_reuse = false,
                                  uint32_t saved_clear_depth_bits = 0x3F800000u);
+
+NmEmitStatus emit_a830_lrz_tile_restore(Gen8IbWriter &writer,
+                                        uint64_t lrz_scratch_va,
+                                        uint32_t lrz_scratch_bytes,
+                                        const NmRenderPassBeginPayload &rp,
+                                        uint32_t clear_depth_bits);
 
 NmEmitStatus emit_a830_lrz_update_for_draw(Gen8IbWriter &writer,
                                            A830LrzState &lrz,
@@ -124,9 +148,10 @@ NmEmitStatus emit_a830_binning_pass_end(Gen8IbWriter &writer,
                                         bool flush_lrz);
 
 // Per-tile begin (RM6_BIN_RENDER_START | USES_GMEM, A8XX bin size + 13 GMEM dimensions,
-// window offsets, 5-dword ABS_MASK CP_SET_BIN_DATA5_OFFSET when VSC active, BLIT_EVENT_LOAD
-// & BLIT_EVENT_CLEAR) and end (RM6_BIN_END_OF_DRAWS, RM6_BIN_RESOLVE, BLIT_EVENT_STORE +
-// A8XX TILE6_2 store_cp_blit using raw gmem_offset without gmem_base, RM6_BIN_RENDER_END).
+// window offsets, per-tile attachment/LRZ/dynamic-state restore, 5-dword ABS_MASK
+// CP_SET_BIN_DATA5_OFFSET when VSC active, BLIT_EVENT_LOAD & BLIT_EVENT_CLEAR) and end
+// (RM6_BIN_END_OF_DRAWS, RM6_BIN_RESOLVE, BLIT_EVENT_STORE + A8XX TILE6_2 store_cp_blit,
+// preemption-safe WFI, RM6_BIN_RENDER_END).
 NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
                                        const NmRenderPassBeginPayload &rp,
                                        const NmA740GmemTilePlan &plan,
@@ -140,7 +165,8 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
                                        bool emit_a2d_scissor = false,
                                        A830GmemTileCondSkip *partial_cond_skip = nullptr,
                                        bool fb_fetch_active = false,
-                                       const A830GmemClipRect *clip = nullptr);
+                                       const A830GmemClipRect *clip = nullptr,
+                                       const A830GmemTileStateRestore *tile_state = nullptr);
 
 NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
                                          const NmRenderPassBeginPayload &rp,

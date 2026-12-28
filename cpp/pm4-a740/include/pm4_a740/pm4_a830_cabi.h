@@ -164,6 +164,21 @@ typedef struct NmA830IcbPm4Template {
 
 NmEmitStatus nm_pm4_a830_fill_icb_pm4_template(NmA830IcbPm4Template *out_tpl);
 
+/* Build the Adreno 830 L1-preemption GMEM bin-restore preamble stream (`BIN_PREAMBLE_AMBLE_TYPE`)
+ * for either the BR (`is_bv == 0`) or BV (`is_bv != 0`) thread, matching Mesa `tu_emit_bin_preamble<A8XX>`.
+ * Required whenever the kernel programs `CP_CONTEXT_SWITCH_CNTL` with `LEVEL(1) | SKIP_SAVE_RESTORE`. */
+NmEmitStatus nm_pm4_a830_build_bin_preamble(int is_bv,
+                                            uint64_t border_color_va,
+                                            uint32_t *out_words,
+                                            uint32_t out_capacity_words,
+                                            uint32_t *out_word_count);
+
+/* Arm the calling thread's next Adreno 830 batch emit with persistent GPU-resident BR/BV
+ * `BIN_PREAMBLE_AMBLE_TYPE` streams (consumed and auto-cleared by `emit_command_batch`).
+ * Passing 0/0 disarms any pending thread-local bin preamble. */
+void nm_pm4_a830_bin_preamble_arm(uint64_t br_va, uint32_t br_dwords,
+                                  uint64_t bv_va, uint32_t bv_dwords);
+
 /* Export a SegmentedResult to a Mesa .rd file tagged with RD_CHIP_ID = 0x44050001 (A830)
  * for offline Mesa cffdump verification in authentic Gen8/A8XX decode mode. */
 NmEmitStatus nm_pm4_a830_write_rd(const NmPm4SegmentedResult *result, uint64_t base_ib_va,

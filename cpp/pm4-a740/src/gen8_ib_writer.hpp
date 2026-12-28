@@ -33,7 +33,7 @@ inline constexpr uint32_t kSysmemVpcPosBufOffset = 0x00AB0000u;
 inline constexpr uint32_t kSysmemVpcBvPosBufSize = 0x00008000u;  // 32 KiB
 inline constexpr uint32_t kSysmemVpcBvPosBufOffset = 0x00BD0000u;
 
-inline constexpr uint32_t kA830PreambleDwords = 72u;
+inline constexpr uint32_t kA830PreambleDwords = 200u;
 inline constexpr uint32_t kA830PostBarrierReserveDwords = 28u;
 inline constexpr uint32_t kA8303dStaticInitDwords = 140u;
 
@@ -1027,14 +1027,57 @@ public:
         return emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0u);
     }
 
-    // Lazily emit Gen8 CP_PROTECT-clean 3D static context init once per IB1 segment before any
-    // 3D render pass (Mesa 6faf5977 tu6_init_static_regs<A8XX> + a8xx_base_raw_magic_regs +
-    // emit_vpc_attr_buf<A8XX>(sysmem) + tu_init_hw_rp<A8XX>).
-    NmEmitStatus ensure_a830_3d_static_init() {
-        if (static_3d_init_done_) {
-            return NM_EMIT_OK;
-        }
-        static_3d_init_done_ = true;
+    // Emit the 9-register A8XX VPC/PC GMEM carveout CRB (Mesa fd6_gmem_cache.h).
+    // Shared between IB1 preamble (sysmem), GMEM pass begin/epilogue, and L1 bin_preamble (gmem).
+    NmEmitStatus emit_a830_vpc_gmem_buffers_inline(bool gmem) {
+        const uint32_t attr_sz = gmem ? 0x0000C000u : kSysmemVpcAttrBufSize;
+        const uint32_t attr_off = gmem ? 0x00B88000u : kSysmemVpcAttrBufOffset;
+        const uint32_t pos_sz = gmem ? 0x00006000u : kSysmemVpcPosBufSize;
+        const uint32_t pos_off = gmem ? 0x00B64000u : kSysmemVpcPosBufOffset;
+        const uint32_t bv_sz = gmem ? 0x00008000u : kSysmemVpcBvPosBufSize;
+        const uint32_t bv_off = gmem ? 0x00BD0000u : kSysmemVpcBvPosBufOffset;
+
+        const auto v_attr_sz = VPC_ATTR_BUF_GMEM_SIZE(A8XX, .vpc_attr_buf_gmem_size = attr_sz);
+        const auto v_attr_base = VPC_ATTR_BUF_GMEM_BASE(A8XX, .vpc_attr_buf_gmem_base = attr_off);
+        const auto p_attr_sz = PC_ATTR_BUF_GMEM_SIZE(A8XX, .pc_attr_buf_gmem_size = attr_sz);
+        const auto v_pos_sz = VPC_POS_BUF_GMEM_SIZE(A8XX, .vpc_pos_buf_gmem_size = pos_sz);
+        const auto v_pos_base = VPC_POS_BUF_GMEM_BASE(A8XX, .vpc_pos_buf_gmem_base = pos_off);
+        const auto p_pos_sz = PC_POS_BUF_GMEM_SIZE(A8XX, .pc_pos_buf_gmem_size = pos_sz);
+        const auto v_bv_base = VPC_BV_POS_BUF_GMEM_BASE(A8XX, .vpc_bv_pos_buf_gmem_base = bv_off);
+        const auto v_bv_sz = VPC_BV_POS_BUF_GMEM_SIZE(A8XX, .vpc_bv_pos_buf_gmem_size = bv_sz);
+        const auto p_bv_sz = PC_BV_POS_BUF_GMEM_SIZE(A8XX, .pc_bv_pos_buf_gmem_size = bv_sz);
+
+        const std::pair<uint32_t, uint32_t> vpc_crb[9] = {
+            {v_attr_sz.reg, static_cast<uint32_t>(v_attr_sz.value)},
+            {v_attr_base.reg, static_cast<uint32_t>(v_attr_base.value)},
+            {p_attr_sz.reg, static_cast<uint32_t>(p_attr_sz.value)},
+            {v_pos_sz.reg, static_cast<uint32_t>(v_pos_sz.value)},
+            {v_pos_base.reg, static_cast<uint32_t>(v_pos_base.value)},
+            {p_pos_sz.reg, static_cast<uint32_t>(p_pos_sz.value)},
+            {v_bv_base.reg, static_cast<uint32_t>(v_bv_base.value)},
+            {v_bv_sz.reg, static_cast<uint32_t>(v_bv_sz.value)},
+            {p_bv_sz.reg, static_cast<uint32_t>(p_bv_sz.value)},
+        };
+        return emit_context_reg_bunch(vpc_crb, 9u);
+    }
+
+    // Shared CP_PROTECT-clean A830 static register init (Mesa 6faf5977 tu6_init_static_regs<A8XX>
+    // + a8xx_base_raw_magic_regs). Used identically by IB1 open_segment() (BOTH threads),
+    // ensure_a830_3d_static_init() (preamble-free scratch), and L1 bin_preamble (BR & BV).
+    NmEmitStatus emit_a830_static_regs(uint64_t bcolor_va, bool include_hw_rp_regs) {
+        const auto sp_upd_all = SP_UPDATE_CNTL(
+            A8XX,
+            .vs_state = true,
+            .hs_state = true,
+            .ds_state = true,
+            .gs_state = true,
+            .fs_state = true,
+            .cs_state = true,
+        );
+        NmEmitStatus st = emit_reg32(sp_upd_all);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_reg32(A6XX_SP_CS_BINDLESS_INVALIDATE(.dword = 1u));
+        if (st != NM_EMIT_OK) return st;
 
         const auto gras_foveat_fdm0 = GRAS_BIN_FOVEAT_XY_FDM_OFFSET(A8XX, 0, .dword = 0u);
         const auto gras_foveat_fdm1 = GRAS_BIN_FOVEAT_XY_FDM_OFFSET(A8XX, 1, .dword = 0u);
@@ -1044,15 +1087,32 @@ public:
         const auto gras_foveat_fdm5 = GRAS_BIN_FOVEAT_XY_FDM_OFFSET(A8XX, 5, .dword = 0u);
 
         const auto rb_lrz2 = RB_LRZ_CNTL2(A8XX, .dword = 0u);
+        const auto rb_res5 = RB_RESOLVE_CNTL_5(A8XX, .dword = 1u);
+        const auto sp_ab01 = SP_UNKNOWN_AB01(A8XX, .dword = 0u);
+        const auto sp_hlsq_mode = SP_HLSQ_MODE_CNTL(A8XX, .shared_consts_enable = false);
+        const auto sp_ab23 = SP_UNKNOWN_AB23(A8XX, .dword = 0u);
         const auto pc_980b = PC_UNKNOWN_980B(A8XX, .dword = 0x00800280u);
         const auto pc_mode = PC_MODE_CNTL(A8XX, .dword = 0x00003f00u);
         const auto sp_usize = SP_GFX_USIZE(A8XX, .dword = 0u);
+        const auto sp_mode = A6XX_SP_MODE_CNTL(
+            .constant_demotion_enable = true,
+            .isammode = ISAMMODE_GL,
+            .shared_consts_enable = false,
+        );
         const auto vfd_mode = A6XX_VFD_MODE_CNTL(.vertex = true, .instance = true);
         const auto gras_mode = GRAS_MODE_CNTL(A8XX, .dword = 0x2u);
         const auto vpc_repl = VPC_REPLACE_MODE_CNTL(A8XX, .dword = 0u);
         const auto vpc_rot = VPC_ROTATION_CNTL(A8XX, .dword = 0u);
         const auto vpc_so = VPC_SO_OVERRIDE(A8XX, .disable = true);
         const auto gras_sc_sc_cntl = GRAS_SC_SCREEN_SCISSOR_CNTL(A8XX, .dword = 0u);
+        const auto tpl_mode = TPL1_MODE_CNTL(
+            A8XX,
+            .isammode = ISAMMODE_GL,
+            .texcoordroundmode = COORD_TRUNCATE,
+            .nearestmipsnap = CLAMP_ROUND_TRUNCATE,
+            .destdatatypeoverride = true,
+            .clamp_disable = true,
+        );
         const auto sp_prog3 = SP_REG_PROG_ID_3(A8XX, .dword = 0xfcu);
         const auto vfd_rm = A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS);
         const auto rb_alpha = A6XX_RB_ALPHA_TEST_CNTL(.dword = 0u);
@@ -1067,21 +1127,11 @@ public:
         const auto sp_vs_vgs = SP_VS_VGS_CNTL(A8XX, .dword = 0u);
         const auto sp_ps_vgs = SP_PS_VGS_CNTL(A8XX, .dword = 0u);
         const auto vpc_unk = VPC_UNKNOWN_CNTL(A8XX, .dword = 0u);
-        const auto rb_a2d_ap = RB_A2D_DEST_BUFFER_ARRAY_PITCH(A8XX, .dword = 0u);
+        const auto gras_fov = GRAS_BIN_FOVEAT(A8XX, .dword = 0u);
+        const auto rb_fov = RB_BIN_FOVEAT(A8XX, .dword = 0u);
         const auto gfx_bl_inv = A6XX_SP_GFX_BINDLESS_INVALIDATE(.dword = 1u);
 
-        // Exact A830 12 MiB Sysmem VPC + PC GMEM buffer carveouts (Mesa fd6_gmem_cache.h).
-        const auto vpc_attr_sz = VPC_ATTR_BUF_GMEM_SIZE(A8XX, .vpc_attr_buf_gmem_size = kSysmemVpcAttrBufSize);
-        const auto vpc_attr_base = VPC_ATTR_BUF_GMEM_BASE(A8XX, .vpc_attr_buf_gmem_base = kSysmemVpcAttrBufOffset);
-        const auto pc_attr_sz = PC_ATTR_BUF_GMEM_SIZE(A8XX, .pc_attr_buf_gmem_size = kSysmemVpcAttrBufSize);
-        const auto vpc_pos_sz = VPC_POS_BUF_GMEM_SIZE(A8XX, .vpc_pos_buf_gmem_size = kSysmemVpcPosBufSize);
-        const auto vpc_pos_base = VPC_POS_BUF_GMEM_BASE(A8XX, .vpc_pos_buf_gmem_base = kSysmemVpcPosBufOffset);
-        const auto pc_pos_sz = PC_POS_BUF_GMEM_SIZE(A8XX, .pc_pos_buf_gmem_size = kSysmemVpcPosBufSize);
-        const auto vpc_bv_pos_base = VPC_BV_POS_BUF_GMEM_BASE(A8XX, .vpc_bv_pos_buf_gmem_base = kSysmemVpcBvPosBufOffset);
-        const auto vpc_bv_pos_sz = VPC_BV_POS_BUF_GMEM_SIZE(A8XX, .vpc_bv_pos_buf_gmem_size = kSysmemVpcBvPosBufSize);
-        const auto pc_bv_pos_sz = PC_BV_POS_BUF_GMEM_SIZE(A8XX, .pc_bv_pos_buf_gmem_size = kSysmemVpcBvPosBufSize);
-
-        const std::pair<uint32_t, uint32_t> init_3d[] = {
+        const std::pair<uint32_t, uint32_t> static_crb[] = {
             {gras_foveat_fdm0.reg, static_cast<uint32_t>(gras_foveat_fdm0.value)},
             {gras_foveat_fdm1.reg, static_cast<uint32_t>(gras_foveat_fdm1.value)},
             {gras_foveat_fdm2.reg, static_cast<uint32_t>(gras_foveat_fdm2.value)},
@@ -1096,15 +1146,25 @@ public:
             {REG_A6XX_RB_UNKNOWN_881D, 0u},
             {REG_A6XX_RB_UNKNOWN_881E, 0u},
             {rb_lrz2.reg, static_cast<uint32_t>(rb_lrz2.value)},
+            {rb_res5.reg, static_cast<uint32_t>(rb_res5.value)},
+            {sp_ab01.reg, static_cast<uint32_t>(sp_ab01.value)},
+            {sp_hlsq_mode.reg, static_cast<uint32_t>(sp_hlsq_mode.value)},
+            {sp_ab23.reg, static_cast<uint32_t>(sp_ab23.value)},
             {pc_980b.reg, static_cast<uint32_t>(pc_980b.value)},
             {pc_mode.reg, static_cast<uint32_t>(pc_mode.value)},
             {sp_usize.reg, static_cast<uint32_t>(sp_usize.value)},
+            {REG_A6XX_TPL1_PS_ROTATION_CNTL, 0u},
+            {REG_A6XX_SP_UNKNOWN_A9A8, 0u},
+            {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
             {vfd_mode.reg, static_cast<uint32_t>(vfd_mode.value)},
+            {REG_A6XX_RB_MODE_CNTL, 0x10u},
             {gras_mode.reg, static_cast<uint32_t>(gras_mode.value)},
             {vpc_repl.reg, static_cast<uint32_t>(vpc_repl.value)},
             {vpc_rot.reg, static_cast<uint32_t>(vpc_rot.value)},
             {vpc_so.reg, static_cast<uint32_t>(vpc_so.value)},
+            {REG_A6XX_TPL1_PS_SWIZZLE_CNTL, 0u},
             {gras_sc_sc_cntl.reg, static_cast<uint32_t>(gras_sc_sc_cntl.value)},
+            {tpl_mode.reg, static_cast<uint32_t>(tpl_mode.value)},
             {sp_prog3.reg, static_cast<uint32_t>(sp_prog3.value)},
             {vfd_rm.reg, static_cast<uint32_t>(vfd_rm.value)},
             {rb_alpha.reg, static_cast<uint32_t>(rb_alpha.value)},
@@ -1119,25 +1179,70 @@ public:
             {sp_vs_vgs.reg, static_cast<uint32_t>(sp_vs_vgs.value)},
             {sp_ps_vgs.reg, static_cast<uint32_t>(sp_ps_vgs.value)},
             {vpc_unk.reg, static_cast<uint32_t>(vpc_unk.value)},
+            {gras_fov.reg, static_cast<uint32_t>(gras_fov.value)},
+            {rb_fov.reg, static_cast<uint32_t>(rb_fov.value)},
             {gfx_bl_inv.reg, static_cast<uint32_t>(gfx_bl_inv.value)},
-            {vpc_attr_sz.reg, static_cast<uint32_t>(vpc_attr_sz.value)},
-            {vpc_attr_base.reg, static_cast<uint32_t>(vpc_attr_base.value)},
-            {pc_attr_sz.reg, static_cast<uint32_t>(pc_attr_sz.value)},
-            {vpc_pos_sz.reg, static_cast<uint32_t>(vpc_pos_sz.value)},
-            {vpc_pos_base.reg, static_cast<uint32_t>(vpc_pos_base.value)},
-            {pc_pos_sz.reg, static_cast<uint32_t>(pc_pos_sz.value)},
-            {vpc_bv_pos_base.reg, static_cast<uint32_t>(vpc_bv_pos_base.value)},
-            {vpc_bv_pos_sz.reg, static_cast<uint32_t>(vpc_bv_pos_sz.value)},
-            {pc_bv_pos_sz.reg, static_cast<uint32_t>(pc_bv_pos_sz.value)},
         };
-        NmEmitStatus st = emit_context_reg_bunch(init_3d, sizeof(init_3d) / sizeof(init_3d[0]));
+        st = emit_context_reg_bunch(static_crb, sizeof(static_crb) / sizeof(static_crb[0]));
         if (st != NM_EMIT_OK) return st;
-        // Non-context registers (bit 10 == 1: SP_PERFCTR_SHADER_MASK 0xAE0F and
-        // RB_A2D_DEST_BUFFER_ARRAY_PITCH 0x8C34) MUST use PKT4, never CP_CONTEXT_REG_BUNCH.
+
+        // Non-context registers (bit 10 == 1) MUST use PKT4, never CP_CONTEXT_REG_BUNCH.
         const uint32_t perf_mask = 0x3fu;
         st = emit_pkt4(REG_A6XX_SP_PERFCTR_SHADER_MASK, &perf_mask, 1u);
         if (st != NM_EMIT_OK) return st;
-        return emit_reg32(rb_a2d_ap);
+        if (include_hw_rp_regs) {
+            st = emit_reg32(RB_A2D_DEST_BUFFER_ARRAY_PITCH(A8XX, .dword = 0u));
+            if (st != NM_EMIT_OK) return st;
+        }
+        if (bcolor_va != 0ULL && (bcolor_va & 0x7FULL) == 0ULL) {
+            st = emit_reg64(fd_reg_pair{.reg = REG_A6XX_TPL1_GFX_BORDER_COLOR_BASE, .value = 0ULL}, bcolor_va);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_reg64(fd_reg_pair{.reg = REG_A6XX_TPL1_CS_BORDER_COLOR_BASE, .value = 0ULL}, bcolor_va);
+            if (st != NM_EMIT_OK) return st;
+        }
+        return NM_EMIT_OK;
+    }
+
+    // Emit Mesa 6faf5977 tu_emit_bin_preamble<A8XX>(dev, cs, is_bv) for L1 SKIP_SAVE_RESTORE preemption.
+    NmEmitStatus emit_a830_bin_preamble_words(bool is_bv, uint64_t bcolor_va) {
+        NmEmitStatus st = emit_a830_static_regs(bcolor_va, /*include_hw_rp_regs=*/!is_bv);
+        if (st != NM_EMIT_OK) return st;
+        if (!is_bv) {
+            // Exact A830 12 MiB GMEM RB_CCU_CACHE_CNTL (0x09CCCB4C).
+            const auto ccu_gmem = RB_CCU_CACHE_CNTL(
+                A8XX,
+                .depth_cache_size = CCU_CACHE_SIZE_FULL,
+                .depth_offset = 0x009CC000u,
+                .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
+                .color_offset = 0x00B4C000u,
+            );
+            static_assert(
+                RB_CCU_CACHE_CNTL(A8XX, .depth_cache_size = CCU_CACHE_SIZE_FULL,
+                                  .depth_offset = 0x009CC000u,
+                                  .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
+                                  .color_offset = 0x00B4C000u)
+                    .value == 0x09CCCB4Cu,
+                "A830 GMEM RB_CCU_CACHE_CNTL must match 0x09CCCB4C");
+            st = emit_reg32(ccu_gmem);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_reg32(RB_BUFFER_CNTL(A8XX, .dword = 0u));
+            if (st != NM_EMIT_OK) return st;
+            st = emit_reg32(RB_CLEAR_TARGET(A8XX, .clear_mode = CLEAR_MODE_GMEM));
+            if (st != NM_EMIT_OK) return st;
+        }
+        return emit_a830_vpc_gmem_buffers_inline(true);
+    }
+
+    // Lazily emit Gen8 CP_PROTECT-clean 3D static context init once per IB1 segment when
+    // emit_ib1_preamble == false (normal IB1 segments already ran this on BOTH threads in open_segment).
+    NmEmitStatus ensure_a830_3d_static_init() {
+        if (static_3d_init_done_) {
+            return NM_EMIT_OK;
+        }
+        static_3d_init_done_ = true;
+        NmEmitStatus st = emit_a830_static_regs(nm_pm4_get_border_color_base(), /*include_hw_rp_regs=*/true);
+        if (st != NM_EMIT_OK) return st;
+        return emit_a830_vpc_gmem_buffers_inline(false);
     }
 
     NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count) {
@@ -1476,14 +1581,19 @@ private:
             return NM_EMIT_OK;
         }
 
-        const uint32_t set_mode0 = 0u;
-        NmEmitStatus st = emit_pkt7(CP_SET_MODE, &set_mode0, 1u);
+        // Match Mesa 6faf5977 tu_init_hw<A8XX> + TurnipMetal preemption invariants:
+        // 1. Word 0 MUST be CP_THREAD_CONTROL(BOTH) so BR & BV both run cache invalidates,
+        //    static init, sysmem CCU/VPC setup, draw-state disable, and CP_BV_BR_COUNT_OPS.
+        // 2. Register BR and BV BIN_PREAMBLE_AMBLE_TYPE streams and clear PREAMBLE/POSTAMBLE
+        //    so L1 SKIP_SAVE_RESTORE preemption cleanly restores GMEM state on switch-back.
+        // 3. Emit CP_WAIT_FOR_ME after the preamble WFI so CP never races past WFI into
+        //    subsequent dispatches and starves higher-priority ring preemption.
+        const uint32_t tc_both = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
+        NmEmitStatus st = emit_pkt7(CP_THREAD_CONTROL, &tc_both, 1u);
         if (st != NM_EMIT_OK) return st;
 
-        const uint32_t tc0 =
-            CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
-            CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
-        st = emit_pkt7(CP_THREAD_CONTROL, &tc0, 1u);
+        const uint32_t set_mode0 = 0u;
+        st = emit_pkt7(CP_SET_MODE, &set_mode0, 1u);
         if (st != NM_EMIT_OK) return st;
 
         st = emit_event(CCU_INVALIDATE_COLOR);
@@ -1495,33 +1605,10 @@ private:
         st = emit_event(CACHE_INVALIDATE7);
         if (st != NM_EMIT_OK) return st;
 
-        const auto sp_upd_all = SP_UPDATE_CNTL(
-            A8XX,
-            .vs_state = true,
-            .hs_state = true,
-            .ds_state = true,
-            .gs_state = true,
-            .fs_state = true,
-            .cs_state = true,
-        );
-        st = emit_reg32(sp_upd_all);
+        st = emit_a830_static_regs(nm_pm4_get_border_color_base(), /*include_hw_rp_regs=*/true);
         if (st != NM_EMIT_OK) return st;
-        st = emit_reg32(A6XX_SP_CS_BINDLESS_INVALIDATE(.dword = 1u));
-        if (st != NM_EMIT_OK) return st;
+        static_3d_init_done_ = true;
 
-        const auto sp_mode = A6XX_SP_MODE_CNTL(
-            .constant_demotion_enable = true,
-            .isammode = ISAMMODE_GL,
-            .shared_consts_enable = false,
-        );
-        const auto tpl_mode = TPL1_MODE_CNTL(
-            A8XX,
-            .isammode = ISAMMODE_GL,
-            .texcoordroundmode = COORD_TRUNCATE,
-            .nearestmipsnap = CLAMP_ROUND_TRUNCATE,
-            .destdatatypeoverride = true,
-            .clamp_disable = true,
-        );
         const auto rb_ccu = RB_CCU_CACHE_CNTL(
             A8XX,
             .depth_cache_size = CCU_CACHE_SIZE_FULL,
@@ -1536,40 +1623,70 @@ private:
                               .color_offset = kSysmemCcuColorOffset)
                 .value == kSysmemRbCcuCacheCntl,
             "A830 sysmem RB_CCU_CACHE_CNTL must match 0x087009F0");
-        const auto rb_res5 = RB_RESOLVE_CNTL_5(A8XX, .dword = 1u);
-        const auto sp_ab01 = SP_UNKNOWN_AB01(A8XX, .dword = 0u);
-        const auto sp_ab23 = SP_UNKNOWN_AB23(A8XX, .dword = 0u);
-        const auto sp_hlsq_mode = SP_HLSQ_MODE_CNTL(A8XX, .shared_consts_enable = false);
-
-        const std::pair<uint32_t, uint32_t> init_regs[11] = {
-            {sp_ab01.reg, static_cast<uint32_t>(sp_ab01.value)},
-            {sp_hlsq_mode.reg, static_cast<uint32_t>(sp_hlsq_mode.value)},
-            {sp_ab23.reg, static_cast<uint32_t>(sp_ab23.value)},
-            {REG_A6XX_SP_UNKNOWN_A9A8, 0u},
-            {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
-            {REG_A6XX_TPL1_PS_ROTATION_CNTL, 0u},
-            {REG_A6XX_TPL1_PS_SWIZZLE_CNTL, 0u},
-            {tpl_mode.reg, static_cast<uint32_t>(tpl_mode.value)},
-            {REG_A6XX_RB_MODE_CNTL, 0x10u},
-            {rb_res5.reg, static_cast<uint32_t>(rb_res5.value)},
-            {rb_ccu.reg, static_cast<uint32_t>(rb_ccu.value)},
-        };
-        st = emit_context_reg_bunch(init_regs, 11u);
+        st = emit_reg32(rb_ccu);
         if (st != NM_EMIT_OK) return st;
-
-        const uint64_t bcolor_va = nm_pm4_get_border_color_base();
-        if (bcolor_va != 0ULL && (bcolor_va & 0x7FULL) == 0ULL) {
-            st = emit_reg64(fd_reg_pair{.reg = REG_A6XX_TPL1_GFX_BORDER_COLOR_BASE, .value = 0ULL}, bcolor_va);
-            if (st != NM_EMIT_OK) return st;
-            st = emit_reg64(fd_reg_pair{.reg = REG_A6XX_TPL1_CS_BORDER_COLOR_BASE, .value = 0ULL}, bcolor_va);
-            if (st != NM_EMIT_OK) return st;
-        }
+        st = emit_a830_vpc_gmem_buffers_inline(false);
+        if (st != NM_EMIT_OK) return st;
 
         st = emit_disable_all_draw_states();
         if (st != NM_EMIT_OK) return st;
-        // Single WFI drains all 4 cache invalidates, SP_CS_BINDLESS_INVALIDATE, and context
-        // register init together (eliminating 2 redundant WFI stalls per IB1 submit).
+        // Single WFI + WFM drains all 4 cache invalidates, SP_CS_BINDLESS_INVALIDATE, and static
+        // register init on BOTH threads while keeping CP preemption latency bounded.
         st = emit_wfi();
+        if (st != NM_EMIT_OK) return st;
+        st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0u);
+        if (st != NM_EMIT_OK) return st;
+
+        const uint32_t bv_br_ops[2] = {
+            CP_BV_BR_COUNT_OPS_0_OP(PIPE_SET_BR_OFFSET),
+            1u,
+        };
+        st = emit_pkt7(CP_BV_BR_COUNT_OPS, bv_br_ops, 2u);
+        if (st != NM_EMIT_OK) return st;
+
+        const uint32_t tc_br =
+            CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+            CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
+        st = emit_pkt7(CP_THREAD_CONTROL, &tc_br, 1u);
+        if (st != NM_EMIT_OK) return st;
+
+        const bool has_br_amble =
+            limits_.a830_bin_preamble_br_va != 0ULL && limits_.a830_bin_preamble_br_dwords > 0u;
+        const uint32_t br_amble[3] = {
+            has_br_amble ? static_cast<uint32_t>(limits_.a830_bin_preamble_br_va & 0xFFFFFFFFu) : 0u,
+            has_br_amble ? static_cast<uint32_t>((limits_.a830_bin_preamble_br_va >> 32u) & 0xFFFFFFFFu) : 0u,
+            CP_SET_AMBLE_2_DWORDS(has_br_amble ? limits_.a830_bin_preamble_br_dwords : 0u) |
+                CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE),
+        };
+        st = emit_pkt7(CP_SET_AMBLE, br_amble, 3u);
+        if (st != NM_EMIT_OK) return st;
+
+        const uint32_t tc_bv = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BV);
+        st = emit_pkt7(CP_THREAD_CONTROL, &tc_bv, 1u);
+        if (st != NM_EMIT_OK) return st;
+
+        const bool has_bv_amble =
+            limits_.a830_bin_preamble_bv_va != 0ULL && limits_.a830_bin_preamble_bv_dwords > 0u;
+        const uint32_t bv_amble[3] = {
+            has_bv_amble ? static_cast<uint32_t>(limits_.a830_bin_preamble_bv_va & 0xFFFFFFFFu) : 0u,
+            has_bv_amble ? static_cast<uint32_t>((limits_.a830_bin_preamble_bv_va >> 32u) & 0xFFFFFFFFu) : 0u,
+            CP_SET_AMBLE_2_DWORDS(has_bv_amble ? limits_.a830_bin_preamble_bv_dwords : 0u) |
+                CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE),
+        };
+        st = emit_pkt7(CP_SET_AMBLE, bv_amble, 3u);
+        if (st != NM_EMIT_OK) return st;
+
+        st = emit_pkt7(CP_THREAD_CONTROL, &tc_both, 1u);
+        if (st != NM_EMIT_OK) return st;
+
+        const uint32_t clr_pre[3] = {0u, 0u, CP_SET_AMBLE_2_TYPE(PREAMBLE_AMBLE_TYPE)};
+        st = emit_pkt7(CP_SET_AMBLE, clr_pre, 3u);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t clr_post[3] = {0u, 0u, CP_SET_AMBLE_2_TYPE(POSTAMBLE_AMBLE_TYPE)};
+        st = emit_pkt7(CP_SET_AMBLE, clr_post, 3u);
+        if (st != NM_EMIT_OK) return st;
+
+        st = emit_pkt7(CP_THREAD_CONTROL, &tc_br, 1u);
         if (st != NM_EMIT_OK) return st;
 
         if (is_continuation && compute_state_.valid) {

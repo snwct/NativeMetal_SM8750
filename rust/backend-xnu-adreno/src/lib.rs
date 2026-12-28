@@ -583,8 +583,9 @@ fn owned_cpu_maint_forced() -> bool {
 }
 
 /// Encodes `NativeAdrenoAbiSubmitBuffer` slices into stack-backed `v3::GpuIb` entries with zero
-/// heap allocation. In `GpuAbiVersion = 2` (`0x41330002`), the first IB is marked `GPU_IB_BEGINS`
-/// while continuation IBs keep `0` so kernel preemption never splits mid-command-buffer state.
+/// heap allocation. In `GpuAbiVersion = 2` (`0x41330002`), every self-contained IB segment starts
+/// with `CP_THREAD_CONTROL(BOTH)`, so each IB is marked `GPU_IB_BEGINS` to let `A830Rings::submit`
+/// synchronize BR/BV outside the IB list between consecutive segments.
 fn encode_v3_ibs(
     buffers: &[NativeAdrenoAbiSubmitBuffer],
     out: &mut [v3::GpuIb; NATIVE_ADRENO_ABI_MAX_BUFFERS],
@@ -606,7 +607,7 @@ fn encode_v3_ibs(
         out[i] = v3::GpuIb {
             iova: b.iova,
             dwords,
-            zero: if abi_version >= 2 && i == 0 {
+            zero: if abi_version >= 2 {
                 v3::GPU_IB_BEGINS
             } else {
                 0
@@ -10645,10 +10646,10 @@ mod tests {
         assert_eq!(out[1].dwords, 16);
         assert_eq!(out[1].zero, 0);
 
-        // GpuAbiVersion = 2 marks IB 0 with GPU_IB_BEGINS and keeps continuation IBs at 0.
+        // GpuAbiVersion = 2 marks every self-contained IB segment with GPU_IB_BEGINS.
         assert_eq!(encode_v3_ibs(&good, &mut out, 2).unwrap(), 2);
         assert_eq!(out[0].zero, v3::GPU_IB_BEGINS);
-        assert_eq!(out[1].zero, 0);
+        assert_eq!(out[1].zero, v3::GPU_IB_BEGINS);
 
         let bad_align = [NativeAdrenoAbiSubmitBuffer { handle: 1, iova: 0x1002, bytes: 16 }];
         assert!(matches!(
@@ -10819,13 +10820,13 @@ mod tests {
             pages: 1,
         }]);
 
-        // Submit 2 IBs and verify GpuIbBegins on IB 0 only, with timeline advancing past the 4 binds.
+        // Submit 2 IBs and verify GpuIbBegins on both self-contained IBs, advancing past the 4 binds.
         let ib_words = [0x7000_0000u32; 4];
         let fence = b.submit_ibs(&[&ib_words, &ib_words], None, 0).unwrap();
         assert_eq!(fence.value, 5);
         assert_eq!(b.transport.v3_last_ibs.len(), 2);
         assert_eq!(b.transport.v3_last_ibs[0].zero, v3::GPU_IB_BEGINS);
-        assert_eq!(b.transport.v3_last_ibs[1].zero, 0);
+        assert_eq!(b.transport.v3_last_ibs[1].zero, v3::GPU_IB_BEGINS);
 
         // Reject unaligned offset and non-sparse destination BO.
         assert!(b.bind_sparse(sparse.token, &[(2048, 4096, None, 0)]).is_err());

@@ -1122,103 +1122,17 @@ NmEmitStatus emit_a830_bin_size(Gen8IbWriter &writer,
 }
 
 NmEmitStatus emit_a830_vpc_gmem_buffers(Gen8IbWriter &writer, bool gmem) {
-    const uint32_t attr_sz = gmem ? NM_A830_GMEM_VPC_ATTR_SIZE : kSysmemVpcAttrBufSize;
-    const uint32_t attr_off = gmem ? NM_A830_GMEM_VPC_ATTR_OFFSET : kSysmemVpcAttrBufOffset;
-    const uint32_t pos_sz = gmem ? NM_A830_GMEM_VPC_POS_SIZE : kSysmemVpcPosBufSize;
-    const uint32_t pos_off = gmem ? NM_A830_GMEM_VPC_POS_OFFSET : kSysmemVpcPosBufOffset;
-    const uint32_t bv_sz = gmem ? NM_A830_GMEM_VPC_BV_POS_SIZE : kSysmemVpcBvPosBufSize;
-    const uint32_t bv_off = gmem ? NM_A830_GMEM_VPC_BV_POS_OFFSET : kSysmemVpcBvPosBufOffset;
-
-    const auto v_attr_sz = VPC_ATTR_BUF_GMEM_SIZE(A8XX, .vpc_attr_buf_gmem_size = attr_sz);
-    const auto v_attr_base = VPC_ATTR_BUF_GMEM_BASE(A8XX, .vpc_attr_buf_gmem_base = attr_off);
-    const auto p_attr_sz = PC_ATTR_BUF_GMEM_SIZE(A8XX, .pc_attr_buf_gmem_size = attr_sz);
-    const auto v_pos_sz = VPC_POS_BUF_GMEM_SIZE(A8XX, .vpc_pos_buf_gmem_size = pos_sz);
-    const auto v_pos_base = VPC_POS_BUF_GMEM_BASE(A8XX, .vpc_pos_buf_gmem_base = pos_off);
-    const auto p_pos_sz = PC_POS_BUF_GMEM_SIZE(A8XX, .pc_pos_buf_gmem_size = pos_sz);
-    const auto v_bv_base = VPC_BV_POS_BUF_GMEM_BASE(A8XX, .vpc_bv_pos_buf_gmem_base = bv_off);
-    const auto v_bv_sz = VPC_BV_POS_BUF_GMEM_SIZE(A8XX, .vpc_bv_pos_buf_gmem_size = bv_sz);
-    const auto p_bv_sz = PC_BV_POS_BUF_GMEM_SIZE(A8XX, .pc_bv_pos_buf_gmem_size = bv_sz);
-
-    const std::pair<uint32_t, uint32_t> vpc_crb[9] = {
-        {v_attr_sz.reg, static_cast<uint32_t>(v_attr_sz.value)},
-        {v_attr_base.reg, static_cast<uint32_t>(v_attr_base.value)},
-        {p_attr_sz.reg, static_cast<uint32_t>(p_attr_sz.value)},
-        {v_pos_sz.reg, static_cast<uint32_t>(v_pos_sz.value)},
-        {v_pos_base.reg, static_cast<uint32_t>(v_pos_base.value)},
-        {p_pos_sz.reg, static_cast<uint32_t>(p_pos_sz.value)},
-        {v_bv_base.reg, static_cast<uint32_t>(v_bv_base.value)},
-        {v_bv_sz.reg, static_cast<uint32_t>(v_bv_sz.value)},
-        {p_bv_sz.reg, static_cast<uint32_t>(p_bv_sz.value)},
-    };
-    return writer.emit_context_reg_bunch(vpc_crb, 9u);
+    return writer.emit_a830_vpc_gmem_buffers_inline(gmem);
 }
 
-NmEmitStatus emit_a830_gmem_pass_preamble(Gen8IbWriter &writer,
-                                          const NmRenderPassBeginPayload &rp,
-                                          const NmA740GmemTilePlan &plan,
-                                          bool raster_order_feedback,
-                                          const NmRenderPassAttachmentDesc *sep_stencil) {
-    NmEmitStatus st = writer.ensure_a830_3d_static_init();
-    if (st != NM_EMIT_OK) return st;
-
-    // 1. Clean & invalidate CCU color/depth + resolve cache before switching RB_CCU_CACHE_CNTL
-    //    from Sysmem (0x870000/0x9F0000) to GMEM (0x9CC000/0xB4C000) because Sysmem CCU overlaps
-    //    the 0..0x9CC000 GMEM tile window.
-    st = writer.emit_event(CCU_CLEAN_COLOR);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_event(CCU_CLEAN_DEPTH);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_event(CCU_RESOLVE_CLEAN);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0u);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_wfi();
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_event(CCU_INVALIDATE_COLOR);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_event(CCU_INVALIDATE_DEPTH);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_wfi();
-    if (st != NM_EMIT_OK) return st;
-
-    // 2. Program A830 GMEM RB_CCU_CACHE_CNTL (NEVER write CP_PROTECT-blocked RB_CCU_CNTL 0x8e07!).
-    const auto ccu_gmem = RB_CCU_CACHE_CNTL(
-        A8XX,
-        .depth_cache_size = CCU_CACHE_SIZE_FULL,
-        .depth_offset = NM_A830_GMEM_DEPTH_CCU_OFFSET,
-        .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
-        .color_offset = NM_A830_GMEM_COLOR_CCU_OFFSET,
-    );
-    static_assert(
-        RB_CCU_CACHE_CNTL(A8XX, .depth_cache_size = CCU_CACHE_SIZE_FULL,
-                          .depth_offset = NM_A830_GMEM_DEPTH_CCU_OFFSET,
-                          .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
-                          .color_offset = NM_A830_GMEM_COLOR_CCU_OFFSET)
-            .value == kGmemRbCcuCacheCntl,
-        "A830 GMEM RB_CCU_CACHE_CNTL must match 0x09CCCB4C");
-    st = writer.emit_reg32(ccu_gmem);
-    if (st != NM_EMIT_OK) return st;
-
-    // 3. Switch 9-reg A8XX VPC/PC buffers to GMEM carveouts & configure GMEM buffer/clear modes.
-    st = emit_a830_vpc_gmem_buffers(writer, true);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(RB_BUFFER_CNTL(A8XX, .dword = 0u));
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(RB_CLEAR_TARGET(A8XX, .clear_mode = CLEAR_MODE_GMEM));
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(GRAS_BIN_FOVEAT(A8XX, .dword = 0u));
+NmEmitStatus emit_a830_gmem_tile_attachment_state(Gen8IbWriter &writer,
+                                                  const NmRenderPassBeginPayload &rp,
+                                                  const NmA740GmemTilePlan &plan,
+                                                  bool raster_order_feedback,
+                                                  const NmRenderPassAttachmentDesc *sep_stencil) {
+    NmEmitStatus st = writer.emit_reg32(GRAS_BIN_FOVEAT(A8XX, .dword = 0u));
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(RB_BIN_FOVEAT(A8XX, .dword = 0u));
-    if (st != NM_EMIT_OK) return st;
-
-    const uint32_t skip_off = 0u;
-    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_off, 1u);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_off, 1u);
-    if (st != NM_EMIT_OK) return st;
-
-    // 4. Reset Metal default dynamic state once before Tile 0.
-    st = emit_metal_default_dynamic_state(writer, rp.render_width, rp.render_height, NM_DYN_RESET_ALL);
     if (st != NM_EMIT_OK) return st;
 
     bool msaa_disable = true;
@@ -1575,6 +1489,80 @@ NmEmitStatus emit_a830_gmem_pass_preamble(Gen8IbWriter &writer,
     return writer.emit_reg32(A6XX_RB_STENCIL_GMEM_BASE(.dword = 0u));
 }
 
+NmEmitStatus emit_a830_gmem_pass_preamble(Gen8IbWriter &writer,
+                                          const NmRenderPassBeginPayload &rp,
+                                          const NmA740GmemTilePlan &plan,
+                                          bool raster_order_feedback,
+                                          const NmRenderPassAttachmentDesc *sep_stencil,
+                                          bool emit_initial_attachments) {
+    NmEmitStatus st = writer.ensure_a830_3d_static_init();
+    if (st != NM_EMIT_OK) return st;
+
+    // 1. Clean & invalidate CCU color/depth + resolve cache before switching RB_CCU_CACHE_CNTL
+    //    from Sysmem (0x870000/0x9F0000) to GMEM (0x9CC000/0xB4C000) because Sysmem CCU overlaps
+    //    the 0..0x9CC000 GMEM tile window.
+    st = writer.emit_event(CCU_CLEAN_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_event(CCU_CLEAN_DEPTH);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_event(CCU_RESOLVE_CLEAN);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0u);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_wfi();
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_event(CCU_INVALIDATE_COLOR);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_event(CCU_INVALIDATE_DEPTH);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_wfi();
+    if (st != NM_EMIT_OK) return st;
+
+    // 2. Program A830 GMEM RB_CCU_CACHE_CNTL (NEVER write CP_PROTECT-blocked RB_CCU_CNTL 0x8e07!).
+    const auto ccu_gmem = RB_CCU_CACHE_CNTL(
+        A8XX,
+        .depth_cache_size = CCU_CACHE_SIZE_FULL,
+        .depth_offset = NM_A830_GMEM_DEPTH_CCU_OFFSET,
+        .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
+        .color_offset = NM_A830_GMEM_COLOR_CCU_OFFSET,
+    );
+    static_assert(
+        RB_CCU_CACHE_CNTL(A8XX, .depth_cache_size = CCU_CACHE_SIZE_FULL,
+                          .depth_offset = NM_A830_GMEM_DEPTH_CCU_OFFSET,
+                          .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
+                          .color_offset = NM_A830_GMEM_COLOR_CCU_OFFSET)
+            .value == kGmemRbCcuCacheCntl,
+        "A830 GMEM RB_CCU_CACHE_CNTL must match 0x09CCCB4C");
+    st = writer.emit_reg32(ccu_gmem);
+    if (st != NM_EMIT_OK) return st;
+
+    // 3. Switch 9-reg A8XX VPC/PC buffers to GMEM carveouts & configure GMEM buffer/clear modes.
+    st = emit_a830_vpc_gmem_buffers(writer, true);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(RB_BUFFER_CNTL(A8XX, .dword = 0u));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(RB_CLEAR_TARGET(A8XX, .clear_mode = CLEAR_MODE_GMEM));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(GRAS_BIN_FOVEAT(A8XX, .dword = 0u));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(RB_BIN_FOVEAT(A8XX, .dword = 0u));
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t skip_off = 0u;
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_off, 1u);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_off, 1u);
+    if (st != NM_EMIT_OK) return st;
+
+    if (!emit_initial_attachments) {
+        return NM_EMIT_OK;
+    }
+
+    st = emit_metal_default_dynamic_state(writer, rp.render_width, rp.render_height, NM_DYN_RESET_ALL);
+    if (st != NM_EMIT_OK) return st;
+    return emit_a830_gmem_tile_attachment_state(writer, rp, plan, raster_order_feedback, sep_stencil);
+}
+
 NmEmitStatus emit_a830_lrz_disable_buffer(Gen8IbWriter &writer) {
     const auto lrz_base = __GRAS_LRZ_BUFFER_BASE<A8XX>({.qword = 0ULL});
     const auto lrz_pitch = GRAS_LRZ_BUFFER_PITCH(A8XX, .dword = 0u);
@@ -1682,6 +1670,56 @@ NmEmitStatus emit_a830_lrz_begin(Gen8IbWriter &writer,
     lrz_out.dirty = true;
     lrz_out.last_regs_valid = false;
     return NM_EMIT_OK;
+}
+
+NmEmitStatus emit_a830_lrz_tile_restore(Gen8IbWriter &writer,
+                                        uint64_t lrz_scratch_va,
+                                        uint32_t lrz_scratch_bytes,
+                                        const NmRenderPassBeginPayload &rp,
+                                        uint32_t clear_depth_bits) {
+    if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFULL) != 0ULL ||
+        lrz_scratch_bytes < NM_A830_LRZ_FC_LAYOUT_BYTES + 0x2000u ||
+        !rp.has_depth_stencil || rp.reserved > 1u ||
+        rp.depth_stencil.pixel_format == NM_FMT_STENCIL8) {
+        return emit_a830_lrz_disable_buffer(writer);
+    }
+    const enum a6xx_depth_format dfmt = a830_map_depth_fmt(rp.depth_stencil.pixel_format);
+    if (dfmt == DEPTH6_NONE) {
+        return emit_a830_lrz_disable_buffer(writer);
+    }
+    const uint32_t samples = rp.sample_count ? rp.sample_count : 1u;
+    NmA830LrzLayout layout{};
+    if (nm_a830_compute_lrz_layout(rp.render_width, rp.render_height, samples, 1u, &layout) != NM_EMIT_OK ||
+        !layout.fc_fully_covered || layout.lrz_total_size > lrz_scratch_bytes) {
+        return emit_a830_lrz_disable_buffer(writer);
+    }
+    const uint64_t lrz_va = lrz_scratch_va;
+    const uint64_t lrz_fc_va = lrz_scratch_va + layout.lrz_fc_offset;
+    const auto lrz_base = __GRAS_LRZ_BUFFER_BASE<A8XX>({.qword = lrz_va});
+    const auto lrz_pitch = GRAS_LRZ_BUFFER_PITCH(
+        A8XX, .pitch = layout.lrz_pitch * 2u, .array_pitch = layout.lrz_layer_size);
+    const auto lrz_fc_base = pack_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE({.qword = lrz_fc_va});
+    const auto lrz_dinfo = GRAS_LRZ_DEPTH_BUFFER_INFO(A8XX, .depth_format = dfmt);
+    const auto lrz_cb = GRAS_LRZ_CB_CNTL(A8XX, .double_buffer_pitch = layout.lrz_buffer_size);
+    const auto lrz_slice_pitch = GRAS_LRZ_BUFFER_SLICE_PITCH(
+        A8XX, .gras_lrz_buffer_slice_pitch = layout.lrz_slice_pitch);
+    const std::pair<uint32_t, uint32_t> lrz_crb[8] = {
+        {lrz_base.reg, static_cast<uint32_t>(lrz_base.value & 0xFFFFFFFFu)},
+        {lrz_base.reg + 1u, static_cast<uint32_t>((lrz_base.value >> 32u) & 0xFFFFFFFFu)},
+        {lrz_pitch.reg, static_cast<uint32_t>(lrz_pitch.value)},
+        {lrz_fc_base.reg, static_cast<uint32_t>(lrz_fc_base.value & 0xFFFFFFFFu)},
+        {lrz_fc_base.reg + 1u, static_cast<uint32_t>((lrz_fc_base.value >> 32u) & 0xFFFFFFFFu)},
+        {lrz_dinfo.reg, static_cast<uint32_t>(lrz_dinfo.value)},
+        {lrz_cb.reg, static_cast<uint32_t>(lrz_cb.value)},
+        {lrz_slice_pitch.reg, static_cast<uint32_t>(lrz_slice_pitch.value)},
+    };
+    NmEmitStatus st = writer.emit_context_reg_bunch(lrz_crb, 8u);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_GRAS_LRZ_VIEW_INFO(
+        .base_layer = 0u, .layer_count = 1u, .base_mip_level = 0u));
+    if (st != NM_EMIT_OK) return st;
+    return writer.emit_reg32(GRAS_LRZ_DEPTH_CLEAR(
+        A8XX, .gras_lrz_depth_clear = std::bit_cast<float>(clear_depth_bits)));
 }
 
 NmEmitStatus emit_a830_lrz_update_for_draw(Gen8IbWriter &writer,
@@ -2073,13 +2111,12 @@ static bool a830_need_tile_end_wfi(uint32_t cp_blit_store_mask,
                                    uint32_t cp_blit_resolve_mask,
                                    bool disable_sample_counter,
                                    bool fb_fetch_active) {
-    // Sm8750Gpu A830HwInit.h programs RB_CCU_CNTL = 0x68 (CONCURRENT_RESOLVE_MODE_2 |
-    // CONCURRENT_UNRESOLVE_MODE_FULL). Omitting per-tile CP_WAIT_FOR_IDLE lets Tile T's
-    // BLIT_EVENT_STORE overlap Tile T+1's BLIT_EVENT_LOAD/CLEAR and 3D shading across all 6 CCUs.
-    // NATIVE_METAL_TILE_END_WFI: 0=skip all eligible (default), 1=always WFI, 2=WFI on FB-fetch.
+    // Mesa 6faf5977 tu_cmd_buffer.cc:3861 unconditionally emits WFI before RM6_BIN_RENDER_END
+    // so GMEM BLIT_EVENT_STORE drains completely before L1 preemption yields GMEM to another ring.
+    // NATIVE_METAL_TILE_END_WFI: 1=always WFI (default, preemption-safe), 0=skip eligible, 2=FB-fetch.
     static const int sTileEndWfiMode = []() -> int {
         const char *e = std::getenv("NATIVE_METAL_TILE_END_WFI");
-        if (!e || e[0] == '\0') return 0;
+        if (!e || e[0] == '\0') return 1;
         return std::atoi(e);
     }();
     return cp_blit_store_mask != 0u ||
@@ -2102,7 +2139,8 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
                                        bool emit_a2d_scissor,
                                        A830GmemTileCondSkip *partial_cond_skip,
                                        bool fb_fetch_active,
-                                       const A830GmemClipRect *clip) {
+                                       const A830GmemClipRect *clip,
+                                       const A830GmemTileStateRestore *tile_state) {
     A830GmemResolveRects rects{};
     if (!a830_gmem_resolve_rects(rp, plan, clip, rects)) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -2111,6 +2149,12 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
     // 1. RM6_BIN_RENDER_START | A8XX_CP_SET_MARKER_0_USES_GMEM (0x80).
     const uint32_t m_start = pack_a830_set_marker(RM6_BIN_RENDER_START, true);
     NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_start, 1u);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t skip_off = 0u;
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_off, 1u);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_off, 1u);
     if (st != NM_EMIT_OK) return st;
 
     const bool hw_vsc = (vsc != nullptr && vsc->used_pipes > 0u);
@@ -2162,6 +2206,18 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
     };
     st = writer.emit_context_reg_bunch(win_offsets, 5u);
     if (st != NM_EMIT_OK) return st;
+
+    // 1.5. Restore per-tile MRT/DS/MSAA/sRGB/LRZ/default-dynamic-state so every tile is
+    //      self-contained after L1 SKIP_SAVE_RESTORE preemption.
+    if (tile_state != nullptr) {
+        if (tile_state->use_ib2 && tile_state->ib2_dwords > 0u) {
+            st = writer.emit_ib2_call(tile_state->ib2_offset, tile_state->ib2_dwords);
+            if (st != NM_EMIT_OK) return st;
+        } else if (tile_state->inline_words && tile_state->inline_dwords > 0u) {
+            st = writer.emit_raw_words(tile_state->inline_words, tile_state->inline_dwords);
+            if (st != NM_EMIT_OK) return st;
+        }
+    }
 
     // 2. HW VSC tile visibility select (A830 has_abs_bin_mask=true -> 5-dword CP_SET_BIN_DATA5_OFFSET).
     uint32_t tile_pipe = 0u;

@@ -58,6 +58,10 @@ struct IbLimits {
     uint32_t oq_scratch_bytes = 0u;
     NmResourceToken oq_scratch_token{};
     bool prefer_gmem_1x = false;
+    uint64_t a830_bin_preamble_br_va = 0ULL;
+    uint32_t a830_bin_preamble_br_dwords = 0u;
+    uint64_t a830_bin_preamble_bv_va = 0ULL;
+    uint32_t a830_bin_preamble_bv_dwords = 0u;
 };
 
 // Optional 64-byte POD compute shader reflection payload passed via

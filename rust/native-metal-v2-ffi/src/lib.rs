@@ -296,6 +296,20 @@ unsafe extern "C" {
         out_capacity_words: u32,
         out_word_count: *mut u32,
     ) -> i32;
+    fn nm_pm4_a830_build_bin_preamble(
+        is_bv: i32,
+        border_color_va: u64,
+        out_words: *mut u32,
+        out_capacity_words: u32,
+        out_word_count: *mut u32,
+    ) -> i32;
+    fn nm_pm4_a830_bin_preamble_arm(
+        br_va: u64,
+        br_dwords: u32,
+        bv_va: u64,
+        bv_dwords: u32,
+    );
+    fn nm_pm4_get_border_color_base() -> u64;
     fn nm_pm4_a740_profile_arm(ts_bo_va: u64, max_slots: u32);
     fn nm_pm4_a740_profile_take(
         out_entries: *mut NmPm4PassProfileEntry,
@@ -588,9 +602,14 @@ struct DeviceInner {
     /// Binning (BV + BR): `(as_generation, token, gpu_va, size_bytes)`.
     vsc_bo: Option<(u64, NmResourceToken, u64, u32)>,
     vsc_last_used: Option<std::time::Instant>,
-    /// Active commits that captured `vsc_bo` VA in Phase 1 before Phase 3 fence push.
+    /// Active commits that captured `vsc_bo` or `a830_bin_preamble_bo` VA before Phase 3 fence push.
     vsc_commit_pins: u32,
     pending_vsc_bo_frees: Vec<NmResourceToken>,
+    /// Lazily allocated persistent 4 KiB BO holding Adreno 830 L1-preemption GMEM bin-restore
+    /// preambles (`BIN_PREAMBLE_AMBLE_TYPE`: BR @ +0x000, BV @ +0x400):
+    /// `(as_generation, token, gpu_va, br_dwords, bv_dwords, border_color_va)`.
+    #[allow(dead_code)]
+    a830_bin_preamble_bo: Option<(u64, NmResourceToken, u64, u32, u32, u64)>,
     /// Lazily allocated 16 KiB BO for NATIVE_METAL_PROFILE_PASSES=1 hardware CP timestamps:
     /// `(as_generation, token, gpu_va, cpu_ptr_usize)`.
     profile_ts_bo: Option<(u64, NmResourceToken, u64, usize, u64)>,
@@ -810,6 +829,9 @@ impl Drop for DeviceInner {
             let _ = self.backend.free_bo(tok);
         }
         if let Some((_, tok, _, _)) = self.vsc_bo.take() {
+            let _ = self.backend.free_bo(tok);
+        }
+        if let Some((_, tok, _, _, _, _)) = self.a830_bin_preamble_bo.take() {
             let _ = self.backend.free_bo(tok);
         }
         for tok in core::mem::take(&mut self.pending_vsc_bo_frees) {
@@ -1907,6 +1929,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             vsc_last_used: None,
             vsc_commit_pins: 0,
             pending_vsc_bo_frees: Vec::new(),
+            a830_bin_preamble_bo: None,
             profile_ts_bo: None,
             linear_fb_adapt: LinearFbAdaptTracker::default(),
             pending_lrz_invalidations: Vec::new(),
@@ -11714,7 +11737,7 @@ fn batch_commit_impl(
         } else {
             None
         };
-        let (as_gen, mut opt_prepared, mut bl_cpu_ptrs, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg) = {
+        let (as_gen, mut opt_prepared, mut bl_cpu_ptrs, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, a830_bin_pre, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg) = {
             let Ok(mut g) = d.inner.lock() else {
                 if let Some(s) = opt_scratch.take() {
                     d.checkin_prepare_scratch(s);
@@ -12347,13 +12370,139 @@ fn batch_commit_impl(
                     ([0u64; 16], 0u32, [0u64; 16], 0u32, 0u64)
                 }
             };
+            let a830_bin_pre: (u64, u32, u64, u32) = {
+                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+                {
+                    if d.profile.gpu_gen == native_metal_schema::GpuGen::A8xx as u32 {
+                        const BIN_PRE_BO_BYTES: u64 = 4096;
+                        const BV_OFF_BYTES: usize = 1024;
+                        let cur_bcolor = unsafe { nm_pm4_get_border_color_base() };
+                        let cached = match g.a830_bin_preamble_bo {
+                            Some((saved_gen, _, va, br_dw, bv_dw, saved_bc))
+                                if saved_gen == as_gen
+                                    && saved_bc == cur_bcolor
+                                    && va != 0
+                                    && br_dw > 0
+                                    && bv_dw > 0 =>
+                            {
+                                Some((va, br_dw, va + BV_OFF_BYTES as u64, bv_dw))
+                            }
+                            _ => None,
+                        };
+                        if let Some(hit) = cached {
+                            hit
+                        } else {
+                            let mut br_words = [0u32; 256];
+                            let mut bv_words = [0u32; 256];
+                            let mut br_dw = 0u32;
+                            let mut bv_dw = 0u32;
+                            let br_ok = unsafe {
+                                nm_pm4_a830_build_bin_preamble(
+                                    0,
+                                    cur_bcolor,
+                                    br_words.as_mut_ptr(),
+                                    br_words.len() as u32,
+                                    &mut br_dw,
+                                ) == 0
+                            };
+                            let bv_ok = unsafe {
+                                nm_pm4_a830_build_bin_preamble(
+                                    1,
+                                    cur_bcolor,
+                                    bv_words.as_mut_ptr(),
+                                    bv_words.len() as u32,
+                                    &mut bv_dw,
+                                ) == 0
+                            };
+                            if br_ok && bv_ok && br_dw > 0 && bv_dw > 0 {
+                                let req = ResourceAllocRequest {
+                                    kind: ResourceKind::Buffer as u16,
+                                    size_bytes: BIN_PRE_BO_BYTES,
+                                    align_bytes: 4096,
+                                    layout: ImageLayout::Linear as u16,
+                                    pixel_format: 0,
+                                    width: BIN_PRE_BO_BYTES as u32,
+                                    height: 1,
+                                    stride_bytes: BIN_PRE_BO_BYTES as u32,
+                                    visibility: NmVisibilityContract {
+                                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                                        cpu_access_mask: 3,
+                                        gpu_access_mask: 3,
+                                        capability_flags: 0,
+                                    },
+                                    external_handle: None,
+                                };
+                                if let Ok(desc) = g.backend.allocate_or_import(&req) {
+                                    if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
+                                        if !ptr.is_null() && len >= BIN_PRE_BO_BYTES as usize {
+                                            unsafe {
+                                                core::ptr::write_bytes(ptr, 0, BIN_PRE_BO_BYTES as usize);
+                                                core::ptr::copy_nonoverlapping(
+                                                    br_words.as_ptr() as *const u8,
+                                                    ptr,
+                                                    (br_dw as usize) * 4,
+                                                );
+                                                core::ptr::copy_nonoverlapping(
+                                                    bv_words.as_ptr() as *const u8,
+                                                    ptr.add(BV_OFF_BYTES),
+                                                    (bv_dw as usize) * 4,
+                                                );
+                                            }
+                                            let _ = g.backend.make_gpu_visible(desc.token);
+                                            if let Some((_, old_tok, _, _, _, _)) =
+                                                g.a830_bin_preamble_bo.replace((
+                                                    as_gen,
+                                                    desc.token,
+                                                    desc.gpu_addr.va,
+                                                    br_dw,
+                                                    bv_dw,
+                                                    cur_bcolor,
+                                                ))
+                                            {
+                                                if g.vsc_commit_pins > 0
+                                                    || !g.submitted_fences.is_empty()
+                                                    || g.backend.free_bo(old_tok).is_err()
+                                                {
+                                                    g.queue_vsc_bo_free(old_tok);
+                                                }
+                                            }
+                                            (
+                                                desc.gpu_addr.va,
+                                                br_dw,
+                                                desc.gpu_addr.va + BV_OFF_BYTES as u64,
+                                                bv_dw,
+                                            )
+                                        } else {
+                                            let _ = g.backend.free_bo(desc.token);
+                                            (0, 0, 0, 0)
+                                        }
+                                    } else {
+                                        let _ = g.backend.free_bo(desc.token);
+                                        (0, 0, 0, 0)
+                                    }
+                                } else {
+                                    (0, 0, 0, 0)
+                                }
+                            } else {
+                                (0, 0, 0, 0)
+                            }
+                        }
+                    } else {
+                        (0, 0, 0, 0)
+                    }
+                }
+                #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+                {
+                    (0, 0, 0, 0)
+                }
+            };
             if lrz_va != 0 {
                 g.lrz_commit_pins = g.lrz_commit_pins.saturating_add(1);
             }
-            if vsc_va != 0 {
+            if vsc_va != 0 || a830_bin_pre.0 != 0 {
                 g.vsc_commit_pins = g.vsc_commit_pins.saturating_add(1);
             }
-            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg)
+            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, a830_bin_pre, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg)
         };
         struct LrzCommitPin<'a> {
             inner: &'a std::sync::Mutex<DeviceInner>,
@@ -12409,7 +12558,7 @@ fn batch_commit_impl(
         };
         let mut vsc_commit_pin = VscCommitPin {
             inner: &d.inner,
-            active: vsc_bo_va != 0,
+            active: vsc_bo_va != 0 || a830_bin_pre.0 != 0,
         };
         struct CommitScratchGuard<'a> {
             dev: &'a NmV2Device,
@@ -12550,6 +12699,7 @@ fn batch_commit_impl(
             lrz_invals,
             vsc_bo_va,
             vsc_bo_bytes,
+            a830_bin_pre,
             build_nm_pm4_oq_config(oq_scratch),
         );
 
@@ -12711,6 +12861,18 @@ fn batch_commit_impl(
                     if fb_adapt_cfg.4 != 0 { 32 } else { 0 },
                 );
             }
+            unsafe {
+                if a830_bin_pre.0 != 0 && a830_bin_pre.1 > 0 {
+                    nm_pm4_a830_bin_preamble_arm(
+                        a830_bin_pre.0,
+                        a830_bin_pre.1,
+                        a830_bin_pre.2,
+                        a830_bin_pre.3,
+                    );
+                } else {
+                    nm_pm4_a830_bin_preamble_arm(0, 0, 0, 0);
+                }
+            }
             let rc = unsafe {
                 if let Some(ref oq) = oq_cfg {
                     nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
@@ -12733,6 +12895,7 @@ fn batch_commit_impl(
             };
             if rc != 0 {
                 unsafe {
+                    nm_pm4_a830_bin_preamble_arm(0, 0, 0, 0);
                     nm_pm4_a740_linear_fb_adapt_take(core::ptr::null_mut(), 0, core::ptr::null_mut());
                 }
                 let pm4_detail = unsafe {
