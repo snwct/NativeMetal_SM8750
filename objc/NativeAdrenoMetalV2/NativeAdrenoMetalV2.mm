@@ -177,6 +177,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #import "NMV2Metal4Encoders.h"
 #import "NMV2Metal4CounterHeap.h"
 #import "NMV2Metal4Compiler.h"
+#import "NMV2Metal4Tensor.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #if __has_include("air_to_nir/le_codec.hpp")
@@ -15684,6 +15685,14 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
                                bytesPerRow:(NSUInteger)bytesPerRow {
     return [self newLinearTextureWithDescriptor:desc offset:offset bytesPerRow:bytesPerRow bytesPerImage:0];
 }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+- (id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor
+                                  offset:(NSUInteger)offset
+                                   error:(NSError **)error {
+    return nmv2_m4_new_tensor_from_buffer(_device, (id<MTLBuffer>)self, descriptor, offset, error);
+}
+#pragma clang diagnostic pop
 - (void)dealloc {
     NM_CPUPROF_SCOPE(kNmProfDeallocBuf);
     nm_v2_argbuf_vft_forget(self);
@@ -15896,14 +15905,9 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
         _deallocator = nil;
     }
 }
-// Remote (cross-GPU) views and MTLTensor are not supported (supportsTensors == NO).
+// Remote (cross-GPU) views are not supported.
 - (id<MTLBuffer>)newRemoteBufferViewForDevice:(id<MTLDevice>)device {
     (void)device;
-    return nil;
-}
-- (id)newTensorWithDescriptor:(id)descriptor offset:(NSUInteger)offset error:(NSError **)error {
-    (void)descriptor; (void)offset;
-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLTensor is unsupported");
     return nil;
 }
 @end
@@ -37338,6 +37342,23 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                             withRange:(NSRange)range {
     nmv2_blit_optimize_icb((id<MTLBlitCommandEncoder>)self, indirectCommandBuffer, range);
 }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+- (void)copyFromTensor:(id<MTLTensor>)sourceTensor
+          sourceOrigin:(MTLTensorExtents *)sourceOrigin
+      sourceDimensions:(MTLTensorExtents *)sourceDimensions
+              toTensor:(id<MTLTensor>)destinationTensor
+     destinationOrigin:(MTLTensorExtents *)destinationOrigin
+ destinationDimensions:(MTLTensorExtents *)destinationDimensions {
+    NSError *err = nil;
+    if (!nmv2_m4_blit_copy_tensor((id<MTLBlitCommandEncoder>)self,
+                                  sourceTensor, sourceOrigin, sourceDimensions,
+                                  destinationTensor, destinationOrigin, destinationDimensions,
+                                  &err) && _cmdBuf) {
+        nm_v2_m4_cb_record_error(_cmdBuf, err.localizedDescription ?: @"copyFromTensor failed");
+    }
+}
+#pragma clang diagnostic pop
 @end
 
 @implementation NMV2ComputeCommandEncoder
@@ -54107,6 +54128,27 @@ static void nm_v2_fill_base_limits(id device);
 - (id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:(MTL4PipelineDataSetSerializerDescriptor *)descriptor {
     return nmv2_m4_new_pipeline_dataset_serializer((id<MTLDevice>)self, descriptor);
 }
+- (MTLSizeAndAlign)tensorSizeAndAlignWithDescriptor:(MTLTensorDescriptor *)descriptor {
+    return nmv2_m4_tensor_size_and_align(descriptor);
+}
+- (id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor error:(NSError **)error {
+    return nmv2_m4_new_tensor((id<MTLDevice>)self, descriptor, error);
+}
+#if defined(__MAC_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_27_0
+- (id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor
+                       bufferAttachments:(MTLTensorBufferAttachments *)bufferAttachments
+                                   error:(NSError **)error {
+    if (!bufferAttachments) {
+        return nmv2_m4_new_tensor((id<MTLDevice>)self, descriptor, error);
+    }
+    id<MTLBuffer> dataBuf = [bufferAttachments bufferForPlane:MTLTensorPlaneTypeData];
+    const NSUInteger dataOff = [bufferAttachments offsetForPlane:MTLTensorPlaneTypeData];
+    if (!dataBuf) {
+        return nmv2_m4_new_tensor((id<MTLDevice>)self, descriptor, error);
+    }
+    return nmv2_m4_new_tensor_from_buffer((id<MTLDevice>)self, dataBuf, descriptor, dataOff, error);
+}
+#endif
 #pragma clang diagnostic pop
 
 // A library of this device as an MTLDynamicLibrary, so clients can pass it in preloadedLibraries /

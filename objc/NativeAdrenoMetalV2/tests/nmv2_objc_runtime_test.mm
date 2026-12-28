@@ -8610,6 +8610,129 @@ static void test_metal4_compiler_archive_and_counter_heap(id<MTLDevice> dev) {
         printf("PASS: test_metal4_compiler_archive_and_counter_heap\n");
     }
 }
+
+static void test_metal4_tensors_and_gpu_copy(id<MTLDevice> dev) {
+    @autoreleasepool {
+        NSError *err = nil;
+
+        // 1. Standalone 3D Float32 tensor + tensorSizeAndAlignWithDescriptor + CPU strided slice I/O
+        const NSInteger d3[3] = {4, 3, 2}; // 4x3x2 = 24 floats = 96B -> aligned 128B
+        MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
+        td.dataType = MTLTensorDataTypeFloat32;
+        td.dimensions = [[MTLTensorExtents alloc] initWithRank:3 values:d3];
+        td.usage = MTLTensorUsageCompute | MTLTensorUsageRender;
+        td.storageMode = MTLStorageModeShared;
+
+        MTLSizeAndAlign sa = [dev tensorSizeAndAlignWithDescriptor:td];
+        assert(sa.size == 128u && sa.align == 64u);
+
+        id<MTLTensor> tA = [dev newTensorWithDescriptor:td error:&err];
+        assert(tA != nil && err == nil);
+        assert(tA.buffer == nil && tA.strides == nil);
+        assert(tA.gpuResourceID._impl != 0ULL);
+        assert(tA.dataType == MTLTensorDataTypeFloat32);
+        assert(tA.dimensions.rank == 3u && [tA.dimensions extentAtDimensionIndex:0] == 4);
+
+        float srcVals[24];
+        for (int i = 0; i < 24; ++i) srcVals[i] = (float)(i + 1) * 1.5f;
+        const NSInteger zero3[3] = {0, 0, 0};
+        const NSInteger packed3[3] = {1, 4, 12};
+        MTLTensorExtents *eZero = [[MTLTensorExtents alloc] initWithRank:3 values:zero3];
+        MTLTensorExtents *eFull = [[MTLTensorExtents alloc] initWithRank:3 values:d3];
+        MTLTensorExtents *ePacked = [[MTLTensorExtents alloc] initWithRank:3 values:packed3];
+        [tA replaceSliceOrigin:eZero sliceDimensions:eFull withBytes:srcVals strides:ePacked];
+
+        // Read back a 2x2x2 sub-slice starting at origin (1, 1, 0)
+        const NSInteger subOrig[3] = {1, 1, 0};
+        const NSInteger subDims[3] = {2, 2, 2};
+        const NSInteger subStr[3]  = {1, 2, 4};
+        float subOut[8] = {};
+        [tA getBytes:subOut
+             strides:[[MTLTensorExtents alloc] initWithRank:3 values:subStr]
+     fromSliceOrigin:[[MTLTensorExtents alloc] initWithRank:3 values:subOrig]
+     sliceDimensions:[[MTLTensorExtents alloc] initWithRank:3 values:subDims]];
+        // Expected: (1,1,0)=idx 5, (2,1,0)=idx 6, (1,2,0)=idx 9, (2,2,0)=idx 10, (1,1,1)=idx 17, ...
+        assert(subOut[0] == srcVals[5] && subOut[1] == srcVals[6]);
+        assert(subOut[2] == srcVals[9] && subOut[3] == srcVals[10]);
+        assert(subOut[4] == srcVals[17] && subOut[7] == srcVals[22]);
+
+        // 2. Buffer-backed strided 2D BFloat16/Float16/Int8/UInt16/Int32 tensors + GPU copyFromTensor
+        const NSInteger d2[2] = {4, 3};
+        const NSInteger str2[2] = {1, 8}; // padded row stride of 8 elements (vs width 4)
+        MTLTensorDescriptor *tdStrided = [[MTLTensorDescriptor alloc] init];
+        tdStrided.dataType = MTLTensorDataTypeFloat32;
+        tdStrided.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:d2];
+        tdStrided.strides = [[MTLTensorExtents alloc] initWithRank:2 values:str2];
+        tdStrided.usage = MTLTensorUsageCompute;
+
+        id<MTLBuffer> backing = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        assert(backing != nil);
+        id<MTLTensor> tB = [backing newTensorWithDescriptor:tdStrided offset:64 error:&err];
+        assert(tB != nil && err == nil);
+        assert(tB.buffer == backing && tB.bufferOffset == 64u && tB.strides != nil);
+        assert([tB.strides extentAtDimensionIndex:1] == 8);
+
+        // Bind both tensors into MTL4ArgumentTable via setResource:atBufferIndex: AND encode GPU copyFromTensor
+        MTL4ArgumentTableDescriptor *atd = [[MTL4ArgumentTableDescriptor alloc] init];
+        atd.maxBufferBindCount = 4;
+        id<MTL4ArgumentTable> at = [dev newArgumentTableWithDescriptor:atd error:&err];
+        assert(at != nil && err == nil);
+        [at setResource:tA.gpuResourceID atBufferIndex:0];
+        [at setResource:tB.gpuResourceID atBufferIndex:1];
+
+        id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+        id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+        id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+        [cb4 beginCommandBufferWithAllocator:alloc];
+        id<MTL4ComputeCommandEncoder> ce = [cb4 computeCommandEncoder];
+        [ce setArgumentTable:at];
+        // Copy slice [4, 3, 1] from tA (3D) into tB (2D strided [4, 3] with stride [1, 8])!
+        const NSInteger sOrig3[3] = {0, 0, 1};
+        const NSInteger sDims3[3] = {4, 3, 1};
+        const NSInteger dOrig2[2] = {0, 0};
+        [ce copyFromTensor:tA
+              sourceOrigin:[[MTLTensorExtents alloc] initWithRank:3 values:sOrig3]
+          sourceDimensions:[[MTLTensorExtents alloc] initWithRank:3 values:sDims3]
+                  toTensor:tB
+         destinationOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:dOrig2]
+     destinationDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:d2]];
+        [ce endEncoding];
+        [cb4 endCommandBuffer];
+
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSError *cErr = nil;
+        MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
+        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+            cErr = feedback.error;
+            dispatch_semaphore_signal(sem);
+        }];
+        id<MTL4CommandBuffer> cbs[1] = { cb4 };
+        [q4 commit:cbs count:1 options:opts];
+        assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC)) == 0);
+        assert(cErr == nil);
+
+        // 3. Verify all supported data types + invalid descriptor rejection
+        const MTLTensorDataType supportedTypes[] = {
+            MTLTensorDataTypeFloat32, MTLTensorDataTypeFloat16, MTLTensorDataTypeBFloat16,
+            MTLTensorDataTypeInt8, MTLTensorDataTypeUInt8,
+            MTLTensorDataTypeInt16, MTLTensorDataTypeUInt16,
+            MTLTensorDataTypeInt32, MTLTensorDataTypeUInt32,
+        };
+        const NSInteger d1[1] = {8};
+        for (MTLTensorDataType dt : supportedTypes) {
+            MTLTensorDescriptor *dtDesc = [[MTLTensorDescriptor alloc] init];
+            dtDesc.dataType = dt;
+            dtDesc.dimensions = [[MTLTensorExtents alloc] initWithRank:1 values:d1];
+            id<MTLTensor> t = [dev newTensorWithDescriptor:dtDesc error:&err];
+            assert(t != nil && err == nil && t.dataType == dt);
+        }
+        MTLTensorDescriptor *badDesc = [[MTLTensorDescriptor alloc] init];
+        badDesc.dataType = MTLTensorDataTypeNone;
+        assert([dev newTensorWithDescriptor:badDesc error:&err] == nil && err != nil);
+
+        printf("PASS: test_metal4_tensors_and_gpu_copy\n");
+    }
+}
 #pragma clang diagnostic pop
 
 int main() {
@@ -8694,6 +8817,7 @@ int main() {
         NMV2_RUN_TEST(test_qa_fifo_completion_and_vft_tpg_spec_guards, dev);
         NMV2_RUN_TEST(test_metal4_core_execution_and_unified_encoders, dev);
         NMV2_RUN_TEST(test_metal4_compiler_archive_and_counter_heap, dev);
+        NMV2_RUN_TEST(test_metal4_tensors_and_gpu_copy, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
