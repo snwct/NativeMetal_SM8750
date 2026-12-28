@@ -1059,6 +1059,15 @@ int main(int argc, char **argv) {
                "Mesa 6faf5977 A830 ir3_compiler hardware properties & QCTDD10982019 quirk")) {
         ++failures;
     }
+    if (!check(c750.ir3->delay_slots.alu_to_alu == 2u &&
+               c750.ir3->delay_slots.non_alu == 5u &&
+               c750.ir3->delay_slots.cat3_src2_read == 1u &&
+               c830.ir3->delay_slots.alu_to_alu == 3u &&
+               c830.ir3->delay_slots.non_alu == 6u &&
+               c830.ir3->delay_slots.cat3_src2_read == 2u,
+               "Gen7 uses 2/5/1 delay_slots while Gen8 (A830) retains 3/6/2 per Mesa 02a4cc622d")) {
+        ++failures;
+    }
 
     if (!test_live_compute_ubo_ssbo_fp16(c740, c750, c830, dump_dir)) ++failures;
     if (!test_live_vs_fs_texture_sampler_and_link(c740, c750, c830, dump_dir)) ++failures;

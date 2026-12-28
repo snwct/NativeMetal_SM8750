@@ -394,9 +394,11 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // (`mov.u32u32 rX, r<a0.x+k>`, e.g. VideoToolbox VTMTSComputeFunction). Keep native
         // Gen7 delay_slots in `ir3` for 99%+ of shaders and selectively recompile FP16+relgpr
         // shaders with `ir3_safe` (non_alu=6, cat3_src2_read=0).
-        // Note: Gen8 (Adreno 830) natively uses conservative delay_slots (alu_to_alu=3,
-        // non_alu=6, cat3_src2_read=2) in Mesa ir3_compiler.c, so this selective retry is
-        // scoped to Gen7.
+        // Note: Gen8 (Adreno 830, 0x44050001) hardware physically requires delay_slots
+        // (alu_to_alu=3, non_alu=6, cat3_src2_read=2) per upstream Mesa commit 02a4cc622d
+        // ("ir3: Fix gen8 instruction timings", MR !38450) and OPD2413 silicon verification
+        // (forcing 2/5/1 or alu_to_alu=2 corrupts dependent FP16/FS/64-bit address chains).
+        // Keep Gen8 at Mesa's native (3, 6, 2) and scope this selective retry to Gen7.
         ctx->ir3_safe->delay_slots.non_alu = 6;
         ctx->ir3_safe->delay_slots.cat3_src2_read = 0;
         if (ctx->ir3_gfx_safe) {
