@@ -37,11 +37,14 @@
 #import "../NMV2LogState.h"
 #import "../NMV2MeshPipeline.h"
 #import "../NMV2IndirectCommandBuffer.h"
+#import "../NMV2IndirectGpuEncoder.h"
+#import "../NMV2RayTracing.h"
 #import "../NMV2ResourceStateCommandEncoder.h"
 #import "../NMV2Metal31Support.h"
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
+#include "../../../cpp/air-to-nir/include/air_to_nir/le_codec.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -8842,6 +8845,236 @@ static void test_g03_parallel_encoder_lodbias_forwarding(id<MTLDevice> dev) {
     }
 }
 
+// G01: IFT maintains separate function [0..functionCount-1] and buffer/VFT [0..30]
+// slot spaces, serializes explicit nm::le GPU backing memory, exposes real non-zero
+// gpuResourceID to ArgumentEncoder & MTL4ArgumentTable, clears slots on nil, and
+// keeps newIntersectionFunctionWithDescriptor: fail-closed (MTLLibraryErrorUnsupported).
+static void test_g01_intersection_function_table_registrations(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // Oversized functionCount fails closed.
+        MTLIntersectionFunctionTableDescriptor *hugeDesc = [MTLIntersectionFunctionTableDescriptor intersectionFunctionTableDescriptor];
+        hugeDesc.functionCount = kNMV2IftMaxFunctionCount + 1u;
+        assert([(id)dev newIntersectionFunctionTableWithDescriptor:hugeDesc] == nil);
+
+        MTLIntersectionFunctionTableDescriptor *iftDesc = [MTLIntersectionFunctionTableDescriptor intersectionFunctionTableDescriptor];
+        iftDesc.functionCount = 2;
+        id<MTLIntersectionFunctionTable> ift = [(id)dev newIntersectionFunctionTableWithDescriptor:iftDesc];
+        assert(ift != nil);
+        assert(ift.gpuResourceID._impl != 0ULL);
+        assert(nm_v2_m4_lookup_resource_for_id(ift.gpuResourceID._impl) == ift);
+
+        NMV2IntersectionFunctionTable *nift = (NMV2IntersectionFunctionTable *)ift;
+        assert([nift nmv2FunctionCount] == 2u);
+        id<MTLBuffer> backing = [nift nmv2BackingBuffer];
+        assert(backing != nil && backing.gpuAddress == ift.gpuResourceID._impl);
+
+        // Register opaque triangle & curve signatures into function slots 0 and 1.
+        [ift setOpaqueTriangleIntersectionFunctionWithSignature:MTLIntersectionFunctionSignatureTriangleData atIndex:0];
+        [ift setOpaqueCurveIntersectionFunctionWithSignature:MTLIntersectionFunctionSignatureCurveData atIndex:1];
+
+        // Register buffers at buffer index 0 (must NOT overwrite function slot 0!) and index 5 (> functionCount!),
+        // plus a VFT at buffer index 2.
+        id<MTLBuffer> buf0 = [dev newBufferWithLength:128 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf5 = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        MTLVisibleFunctionTableDescriptor *vftDesc = [[MTLVisibleFunctionTableDescriptor alloc] init];
+        vftDesc.functionCount = 1;
+        void *vftPtr = ((void *(*)(id, SEL, id))objc_msgSend)(
+            dev, sel_registerName("newVisibleFunctionTableWithDescriptor:"), vftDesc);
+        id<MTLVisibleFunctionTable> vft = vftPtr ? (__bridge_transfer id<MTLVisibleFunctionTable>)vftPtr : nil;
+        assert(buf0 != nil && buf5 != nil && vft != nil);
+
+        [ift setBuffer:buf0 offset:16 atIndex:0];
+        [ift setBuffer:buf5 offset:64 atIndex:5];
+        [ift setVisibleFunctionTable:vft atBufferIndex:2];
+
+        // Verify independent function vs buffer slot spaces.
+        assert([nift nmv2FunctionKindAtIndex:0] == kNMV2IftEntryOpaqueTriangle);
+        assert([nift nmv2FunctionSignatureAtIndex:0] == (uint64_t)MTLIntersectionFunctionSignatureTriangleData);
+        assert([nift nmv2FunctionKindAtIndex:1] == kNMV2IftEntryOpaqueCurve);
+        assert([nift nmv2FunctionSignatureAtIndex:1] == (uint64_t)MTLIntersectionFunctionSignatureCurveData);
+        assert([nift nmv2BufferSlotKindAtIndex:0] == kNMV2IftEntryBuffer);
+        assert([nift nmv2BufferSlotOffsetAtIndex:0] == 16ULL);
+        assert([nift nmv2BufferSlotKindAtIndex:2] == kNMV2IftEntryVisibleFunctionTable);
+        assert([nift nmv2BufferSlotKindAtIndex:5] == kNMV2IftEntryBuffer);
+        assert([nift nmv2BufferSlotOffsetAtIndex:5] == 64ULL);
+        assert(![nift nmv2HasCustomFunction]);
+
+        // Verify nm::le backing buffer header + buffer slots + function slots bit-exact!
+        {
+            nm::le::Reader rd{(const uint8_t *)backing.contents, backing.length, 0u};
+            uint32_t magic = 0, fnCnt = 0, bufCnt = 0, flags = 0, fnOff = 0;
+            assert(rd.get_u32(magic) && magic == kNMV2IftHeaderMagic);
+            assert(rd.get_u32(fnCnt) && fnCnt == 2u);
+            assert(rd.get_u32(bufCnt) && bufCnt == kNMV2IftMaxBufferSlots);
+            assert(rd.get_u32(flags) && (flags & ((1u << 1) | (1u << 2))) == ((1u << 1) | (1u << 2)));
+            assert(rd.get_u32(fnOff) && fnOff == kNMV2IftFnSlotsOffset);
+
+            // Buffer slot 0 at offset 32
+            nm::le::Reader b0{(const uint8_t *)backing.contents + kNMV2IftHeaderBytes, 16u, 0u};
+            uint64_t b0a = 0, b0b = 0;
+            assert(b0.get_u64(b0a) && b0.get_u64(b0b));
+            assert(b0a == buf0.gpuAddress);
+            assert((b0b >> 56) == kNMV2IftEntryBuffer && (b0b & 0x00FFFFFFFFFFFFFFULL) == 16ULL);
+
+            // Buffer slot 5 at offset 32 + 5 * 16
+            nm::le::Reader b5{(const uint8_t *)backing.contents + kNMV2IftHeaderBytes + 5u * 16u, 16u, 0u};
+            uint64_t b5a = 0, b5b = 0;
+            assert(b5.get_u64(b5a) && b5.get_u64(b5b));
+            assert(b5a == buf5.gpuAddress);
+            assert((b5b >> 56) == kNMV2IftEntryBuffer && (b5b & 0x00FFFFFFFFFFFFFFULL) == 64ULL);
+
+            // Function slot 0 at fnOff
+            nm::le::Reader f0{(const uint8_t *)backing.contents + fnOff, 16u, 0u};
+            uint64_t f0a = 0, f0b = 0;
+            assert(f0.get_u64(f0a) && f0.get_u64(f0b));
+            assert(f0a == 0ULL);
+            assert((f0b >> 32) == kNMV2IftEntryOpaqueTriangle);
+            assert((f0b & 0xFFFFFFFFULL) == (uint64_t)MTLIntersectionFunctionSignatureTriangleData);
+        }
+
+        // Clearing function slot 0 with nil resets both kind and GPU slot bytes (no stale signature).
+        [ift setFunction:nil atIndex:0];
+        assert([nift nmv2FunctionKindAtIndex:0] == kNMV2IftEntryEmpty);
+        assert([nift nmv2FunctionSignatureAtIndex:0] == 0ULL);
+        {
+            nm::le::Reader f0{(const uint8_t *)backing.contents + kNMV2IftFnSlotsOffset, 16u, 0u};
+            uint64_t f0a = 1, f0b = 1;
+            assert(f0.get_u64(f0a) && f0.get_u64(f0b));
+            assert(f0a == 0ULL && f0b == 0ULL);
+        }
+
+        // Clearing buffer slot 0 with nil clears it cleanly without affecting function slot 1.
+        [ift setBuffer:nil offset:0 atIndex:0];
+        assert([nift nmv2BufferSlotKindAtIndex:0] == kNMV2IftEntryEmpty);
+        assert([nift nmv2FunctionKindAtIndex:1] == kNMV2IftEntryOpaqueCurve);
+
+        // OOB writes are safely ignored without crashing or corrupting valid slots.
+        [ift setOpaqueTriangleIntersectionFunctionWithSignature:MTLIntersectionFunctionSignatureInstancing atIndex:99];
+        [ift setBuffer:buf0 offset:0 atIndex:99];
+        assert([nift nmv2FunctionKindAtIndex:1] == kNMV2IftEntryOpaqueCurve);
+
+        // ArgumentEncoder writes real IFT gpuResourceID (not 0).
+        MTLArgumentDescriptor *ad = [MTLArgumentDescriptor argumentDescriptor];
+        ad.index = 0;
+        ad.dataType = MTLDataTypeIntersectionFunctionTable;
+        ad.access = MTLBindingAccessReadOnly;
+        id<MTLArgumentEncoder> ae = [dev newArgumentEncoderWithArguments:@[ad]];
+        assert(ae != nil && ae.encodedLength >= 8u);
+        id<MTLBuffer> abuf = [dev newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared];
+        [ae setArgumentBuffer:abuf offset:0];
+        [ae setIntersectionFunctionTable:ift atIndex:0];
+        uint64_t encodedHandle = 0ULL;
+        std::memcpy(&encodedHandle, abuf.contents, sizeof(encodedHandle));
+        assert(encodedHandle == ift.gpuResourceID._impl && encodedHandle != 0ULL);
+
+        // Compute & render encoders bind IFT and retain its referenced resources cleanly.
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setIntersectionFunctionTable:ift atBufferIndex:0];
+        [ce endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+        // Library custom intersection function creation remains honest fail-closed (MTLLibraryErrorUnsupported).
+        {
+            Class libCls = objc_getClass("NMV2Library");
+            assert(libCls != nil);
+            id<MTLLibrary> fakeLib = [[libCls alloc] init];
+            MTLIntersectionFunctionDescriptor *ifd = [[MTLIntersectionFunctionDescriptor alloc] init];
+            ifd.name = @"custom_isect";
+            NSError *ifErr = nil;
+            assert([fakeLib newIntersectionFunctionWithDescriptor:ifd error:&ifErr] == nil);
+            assert(ifErr != nil && ifErr.code == MTLLibraryErrorUnsupported);
+        }
+
+        printf("PASS: test_g01_intersection_function_table_registrations\n");
+    }
+}
+
+// G04: newIndirectRender/ComputeCommandEncoderWithBuffer: return real subscriptable
+// encoders backed by matching Render/Compute MTLIndirectCommandBuffers (matching
+// Apple M4 semantics), and fail closed (nil) for nil, plain MTLBuffer, mismatched
+// ICB kind, OOB subscript, or post-endEncoding subscript.
+static void test_g04_gpu_icb_encoder_fail_closed(id<MTLDevice> dev) {
+    @autoreleasepool {
+        id<MTLBuffer> plainBuf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vbuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        assert(plainBuf != nil && vbuf != nil);
+
+        MTLIndirectCommandBufferDescriptor *rdesc = [[MTLIndirectCommandBufferDescriptor alloc] init];
+        rdesc.commandTypes = MTLIndirectCommandTypeDraw;
+        rdesc.inheritPipelineState = YES;
+        rdesc.inheritBuffers = NO;
+        rdesc.maxVertexBufferBindCount = 4;
+        id<MTLIndirectCommandBuffer> ricb =
+            [dev newIndirectCommandBufferWithDescriptor:rdesc maxCommandCount:4 options:MTLResourceStorageModeShared];
+        assert(ricb != nil);
+
+        MTLIndirectCommandBufferDescriptor *cdesc = [[MTLIndirectCommandBufferDescriptor alloc] init];
+        cdesc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+        cdesc.inheritPipelineState = YES;
+        cdesc.inheritBuffers = NO;
+        cdesc.maxKernelBufferBindCount = 4;
+        id<MTLIndirectCommandBuffer> cicb =
+            [dev newIndirectCommandBufferWithDescriptor:cdesc maxCommandCount:4 options:MTLResourceStorageModeShared];
+        assert(cicb != nil);
+
+        SEL newRencSel = sel_registerName("newIndirectRenderCommandEncoderWithBuffer:");
+        SEL newCencSel = sel_registerName("newIndirectComputeCommandEncoderWithBuffer:");
+        auto callNew = [&](SEL sel, id arg) -> id {
+            void *p = ((void *(*)(id, SEL, id))objc_msgSend)(dev, sel, arg);
+            return p ? (__bridge_transfer id)p : nil;
+        };
+
+        // Fail closed for nil, plain MTLBuffer, and mismatched render/compute ICB kind.
+        assert(callNew(newRencSel, nil) == nil);
+        assert(callNew(newCencSel, nil) == nil);
+        assert(callNew(newRencSel, plainBuf) == nil);
+        assert(callNew(newCencSel, plainBuf) == nil);
+        assert(callNew(newRencSel, cicb) == nil);
+        assert(callNew(newCencSel, ricb) == nil);
+
+        // Render ICB encoder encodes real draw commands via subscript.
+        NMV2IndirectRenderGpuEncoder *renc = callNew(newRencSel, ricb);
+        assert(renc != nil && renc.indirectCommandBuffer == ricb && renc.commandCount == 4u);
+        id<MTLIndirectRenderCommand> rcmd0 = renc[0];
+        assert(rcmd0 != nil && [rcmd0 conformsToProtocol:@protocol(MTLIndirectRenderCommand)]);
+        assert([renc objectAtIndexSubscript:0] != nil);
+        assert(renc[4] == nil); // OOB fail-closed
+        [rcmd0 setVertexBuffer:vbuf offset:32 atIndex:0];
+        [rcmd0 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:1 baseInstance:0];
+        [renc endEncoding];
+        assert(renc[0] == nil); // post-endEncoding fail-closed
+
+        NMV2IndirectCommandBuffer *nricb = (NMV2IndirectCommandBuffer *)ricb;
+        NMV2IcbRenderSlot rslot{};
+        std::memcpy(&rslot, (const uint8_t *)nricb.backingBuffer.contents + kNMV2IcbHeaderBytes, sizeof(rslot));
+        assert(rslot.cmd_kind == kNMV2IcbCmdDraw && rslot.v_or_idx_count == 6u);
+        assert(rslot.vbuf_va[0] == vbuf.gpuAddress + 32u);
+
+        // Compute ICB encoder encodes real compute dispatches via subscript.
+        NMV2IndirectComputeGpuEncoder *cenc = callNew(newCencSel, cicb);
+        assert(cenc != nil && cenc.indirectCommandBuffer == cicb && cenc.commandCount == 4u);
+        id<MTLIndirectComputeCommand> ccmd1 = cenc[1];
+        assert(ccmd1 != nil && [ccmd1 conformsToProtocol:@protocol(MTLIndirectComputeCommand)]);
+        assert(cenc[4] == nil); // OOB fail-closed
+        [ccmd1 setKernelBuffer:vbuf offset:64 atIndex:0];
+        [ccmd1 concurrentDispatchThreadgroups:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [cenc endEncoding];
+        assert(cenc[1] == nil);
+
+        NMV2IndirectCommandBuffer *ncicb = (NMV2IndirectCommandBuffer *)cicb;
+        NMV2IcbComputeSlot cslot{};
+        std::memcpy(&cslot, (const uint8_t *)ncicb.backingBuffer.contents + kNMV2IcbHeaderBytes + kNMV2IcbSlotStride, sizeof(cslot));
+        assert(cslot.cmd_kind == kNMV2IcbCmdDispatchThreadgroups && cslot.grid[0] == 4u);
+        assert(cslot.kbuf_va[0] == vbuf.gpuAddress + 64u);
+
+        printf("PASS: test_g04_gpu_icb_encoder_fail_closed\n");
+    }
+}
+
 static void test_metal4_capabilities_and_sampler_reduction_mode(id<MTLDevice> dev) {
     @autoreleasepool {
         // Honest Metal 4 capability alignment + permanent supportsMemorylessRenderTargets == NO red line
@@ -8980,6 +9213,8 @@ int main() {
         NMV2_RUN_TEST(test_metal4_compiler_archive_and_counter_heap, dev);
         NMV2_RUN_TEST(test_metal4_tensors_and_gpu_copy, dev);
         NMV2_RUN_TEST(test_g03_parallel_encoder_lodbias_forwarding, dev);
+        NMV2_RUN_TEST(test_g01_intersection_function_table_registrations, dev);
+        NMV2_RUN_TEST(test_g04_gpu_icb_encoder_fail_closed, dev);
         NMV2_RUN_TEST(test_metal4_capabilities_and_sampler_reduction_mode, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }

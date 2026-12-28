@@ -5,6 +5,12 @@
 #import "NMV2MeshPipeline.h"
 
 #import <objc/runtime.h>
+#import <objc/message.h>
+#if __has_include("air_to_nir/le_codec.hpp")
+#include "air_to_nir/le_codec.hpp"
+#else
+#include "../../cpp/air-to-nir/include/air_to_nir/le_codec.hpp"
+#endif
 #include <algorithm>
 #include <cstring>
 #include <mutex>
@@ -1101,7 +1107,33 @@ static NMV2RayTracingContext *nmv2_rt_context_for_device(id<MTLDevice> device) {
 @end
 
 // ============================================================================
-// NMV2IntersectionFunctionTable (Honest Minimal Table for Null/Opaque Paths)
+// NMV2IntersectionFunctionTable (G01: separate function & buffer slot tables +
+// explicit little-endian GPU backing buffer via nm::le)
+// ----------------------------------------------------------------------------
+// Metal's MTLIntersectionFunctionTable has two independent index spaces:
+//   1. Function table slots [0 .. functionCount-1]:
+//      setFunction:atIndex:, setOpaqueTriangleIntersectionFunctionWithSignature:,
+//      setOpaqueCurveIntersectionFunctionWithSignature: (and range overloads).
+//   2. Buffer / VFT argument slots [0 .. 30]:
+//      setBuffer:offset:atIndex:, setVisibleFunctionTable:atBufferIndex: (and
+//      range overloads), independent of functionCount.
+//
+// The table owns a 64B-aligned shared backing buffer serialized with nm::le:
+//   +0   Header (32B): magic ('NMIF'), functionCount, bufferSlotCount (31),
+//                      flags (bit0=customFn, bit1=opaqueTri, bit2=opaqueCurve),
+//                      fnSlotsOffset (528), reserved[3]
+//   +32  Buffer/VFT slots (31 x 16B): {u64 gpuVaOrVftId, u64 (kind<<56)|offset}
+//   +528 Function slots (functionCount x 16B): {u64 fnHandleId, u64 (kind<<32)|sig}
+//
+// gpuResourceID is that backing buffer's GPU VA (registered with the Metal 4
+// resource-ID table so MTL4ArgumentTable and MTLArgumentEncoder pass a genuine
+// non-zero handle).
+//
+// HONEST LIMIT: the A830 software LBVH2 ray tracer handles opaque/non-opaque
+// triangle queries directly; custom (non-opaque) intersection function shaders
+// remain unavailable on the GPU path. newIntersectionFunctionWithDescriptor:
+// stays fail-closed (MTLLibraryErrorUnsupported), and registering a non-nil
+// function handle via setFunction: is recorded and flagged once.
 // ============================================================================
 
 @implementation NMV2IntersectionFunctionTable {
@@ -1109,9 +1141,142 @@ static NMV2RayTracingContext *nmv2_rt_context_for_device(id<MTLDevice> device) {
     __weak id<MTLDevice> _device;
     NSUInteger _functionCount;
     NSString *_label;
+    std::vector<uint32_t> _fnKinds;
+    std::vector<uint64_t> _fnSignatures;
+    NSMutableArray<id> *_fnObjects;
+    uint32_t _bufKinds[kNMV2IftMaxBufferSlots];
+    uint64_t _bufOffsets[kNMV2IftMaxBufferSlots];
+    NSMutableArray<id> *_bufObjects;
+    id<MTLBuffer> _gpuBuffer;
+    uint64_t _gpuResourceID;
+    std::mutex _lock;
+    BOOL _loggedCustomFunction;
 }
 
-@synthesize label = _label;
+- (instancetype)initWithDevice:(id<MTLDevice>)device functionCount:(NSUInteger)functionCount {
+    self = [super init];
+    if (self) {
+        _device = device;
+        _functionCount = functionCount;
+        _fnKinds.assign(functionCount, kNMV2IftEntryEmpty);
+        _fnSignatures.assign(functionCount, 0ULL);
+        _fnObjects = [[NSMutableArray alloc] initWithCapacity:functionCount];
+        for (NSUInteger i = 0; i < functionCount; ++i) [_fnObjects addObject:[NSNull null]];
+        std::memset(_bufKinds, 0, sizeof(_bufKinds));
+        std::memset(_bufOffsets, 0, sizeof(_bufOffsets));
+        _bufObjects = [[NSMutableArray alloc] initWithCapacity:kNMV2IftMaxBufferSlots];
+        for (uint32_t i = 0; i < kNMV2IftMaxBufferSlots; ++i) [_bufObjects addObject:[NSNull null]];
+    }
+    return self;
+}
+
+- (NSString *)label {
+    std::lock_guard<std::mutex> guard(_lock);
+    return _label;
+}
+
+- (void)setLabel:(NSString *)label {
+    std::lock_guard<std::mutex> guard(_lock);
+    _label = label ? [label copy] : nil;
+    if (_gpuBuffer) _gpuBuffer.label = _label;
+}
+
+- (void)_nmv2SyncGpuBufferLocked {
+    if (!_gpuBuffer || !_gpuBuffer.contents) return;
+    const size_t totalBytes =
+        (size_t)kNMV2IftFnSlotsOffset + (size_t)_functionCount * (size_t)kNMV2IftSlotBytes;
+    if (totalBytes > _gpuBuffer.length) return;
+
+    uint32_t flags = 0u;
+    for (NSUInteger i = 0; i < _functionCount; ++i) {
+        if (_fnKinds[i] == kNMV2IftEntryFunctionHandle) flags |= (1u << 0u);
+        else if (_fnKinds[i] == kNMV2IftEntryOpaqueTriangle) flags |= (1u << 1u);
+        else if (_fnKinds[i] == kNMV2IftEntryOpaqueCurve) flags |= (1u << 2u);
+    }
+
+    std::vector<uint8_t> wire;
+    wire.reserve(totalBytes);
+    nm::le::put_u32(wire, kNMV2IftHeaderMagic);
+    nm::le::put_u32(wire, (uint32_t)_functionCount);
+    nm::le::put_u32(wire, kNMV2IftMaxBufferSlots);
+    nm::le::put_u32(wire, flags);
+    nm::le::put_u32(wire, kNMV2IftFnSlotsOffset);
+    nm::le::put_u32(wire, 0u);
+    nm::le::put_u32(wire, 0u);
+    nm::le::put_u32(wire, 0u);
+
+    for (uint32_t i = 0; i < kNMV2IftMaxBufferSlots; ++i) {
+        const uint32_t kind = _bufKinds[i];
+        id obj = _bufObjects[i];
+        uint64_t a = 0ULL;
+        uint64_t b = 0ULL;
+        if (kind == kNMV2IftEntryBuffer && obj != [NSNull null]) {
+            if ([obj respondsToSelector:@selector(gpuAddress)]) {
+                a = ((uint64_t (*)(id, SEL))objc_msgSend)(obj, @selector(gpuAddress));
+            }
+            b = ((uint64_t)kind << 56u) | (_bufOffsets[i] & 0x00FFFFFFFFFFFFFFULL);
+        } else if (kind == kNMV2IftEntryVisibleFunctionTable && obj != [NSNull null]) {
+            if ([obj respondsToSelector:@selector(gpuResourceID)]) {
+                a = ((MTLResourceID (*)(id, SEL))objc_msgSend)(obj, @selector(gpuResourceID))._impl;
+            }
+            b = ((uint64_t)kind << 56u);
+        }
+        nm::le::put_u64(wire, a);
+        nm::le::put_u64(wire, b);
+    }
+
+    for (NSUInteger i = 0; i < _functionCount; ++i) {
+        const uint32_t kind = _fnKinds[i];
+        id obj = _fnObjects[i];
+        uint64_t a = 0ULL;
+        uint64_t b = 0ULL;
+        if (kind == kNMV2IftEntryFunctionHandle && obj != [NSNull null]) {
+            if ([obj respondsToSelector:@selector(gpuResourceID)]) {
+                a = ((MTLResourceID (*)(id, SEL))objc_msgSend)(obj, @selector(gpuResourceID))._impl;
+            }
+            b = ((uint64_t)kind << 32u);
+        } else if (kind == kNMV2IftEntryOpaqueTriangle || kind == kNMV2IftEntryOpaqueCurve) {
+            b = ((uint64_t)kind << 32u) | (_fnSignatures[i] & 0xFFFFFFFFULL);
+        }
+        nm::le::put_u64(wire, a);
+        nm::le::put_u64(wire, b);
+    }
+
+    std::memcpy(_gpuBuffer.contents, wire.data(), wire.size());
+}
+
+- (void)_nmv2SetFnSlotLocked:(NSUInteger)index kind:(uint32_t)kind object:(id _Nullable)obj signature:(uint64_t)sig {
+    if (index >= _functionCount) return;
+    if (kind == kNMV2IftEntryFunctionHandle && obj == nil) {
+        // Setting nil function clears the slot back to empty (Apple MTLIntersectionFunctionTable contract).
+        _fnKinds[index] = kNMV2IftEntryEmpty;
+        _fnObjects[index] = [NSNull null];
+        _fnSignatures[index] = 0ULL;
+        return;
+    }
+    _fnKinds[index] = kind;
+    _fnObjects[index] = obj ?: (id)[NSNull null];
+    _fnSignatures[index] = sig;
+    if (kind == kNMV2IftEntryFunctionHandle && obj != nil && !_loggedCustomFunction) {
+        _loggedCustomFunction = YES;
+        fprintf(stderr,
+            "nmv2: NMV2IntersectionFunctionTable setFunction: recorded CPU-side only; "
+            "custom intersection-function GPU dispatch is unsupported on the A830 software RT path\n");
+    }
+}
+
+- (void)_nmv2SetBufSlotLocked:(NSUInteger)index kind:(uint32_t)kind object:(id _Nullable)obj offset:(uint64_t)offset {
+    if (index >= kNMV2IftMaxBufferSlots) return;
+    if (obj == nil) {
+        _bufKinds[index] = kNMV2IftEntryEmpty;
+        _bufObjects[index] = [NSNull null];
+        _bufOffsets[index] = 0ULL;
+        return;
+    }
+    _bufKinds[index] = kind;
+    _bufObjects[index] = obj;
+    _bufOffsets[index] = (kind == kNMV2IftEntryBuffer) ? offset : 0ULL;
+}
 
 - (id<MTLDevice>)device { return _device; }
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
@@ -1122,48 +1287,168 @@ static NMV2RayTracingContext *nmv2_rt_context_for_device(id<MTLDevice> device) {
 - (NSUInteger)protectionOptions { return 0; }
 - (id<MTLHeap>)heap { return nil; }
 - (NSUInteger)heapOffset { return 0; }
-- (NSUInteger)allocatedSize { return _functionCount * 8u; }
-- (MTLResourceID)gpuResourceID { return MTLResourceID{0ULL}; }
+- (NSUInteger)allocatedSize {
+    std::lock_guard<std::mutex> guard(_lock);
+    const NSUInteger bytes =
+        (NSUInteger)nmv2_rt_align_up((uint64_t)kNMV2IftFnSlotsOffset + (uint64_t)_functionCount * kNMV2IftSlotBytes, 64ULL);
+    return _gpuBuffer ? _gpuBuffer.allocatedSize : bytes;
+}
+- (MTLResourceID)gpuResourceID {
+    std::lock_guard<std::mutex> guard(_lock);
+    if (_gpuResourceID != 0ULL) return MTLResourceID{_gpuResourceID};
+    if (_gpuBuffer) return MTLResourceID{_gpuBuffer.gpuAddress};
+    return MTLResourceID{0ULL};
+}
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
 - (void)makeAliasable {}
 - (BOOL)isAliasable { return NO; }
 - (int)setOwnerWithIdentity:(uint32_t)identity { (void)identity; return 0; }
+
+- (void)nmv2BindGpuBuffer:(id<MTLBuffer>)buffer {
+    std::lock_guard<std::mutex> guard(_lock);
+    if (_gpuResourceID != 0ULL) {
+        nm_v2_m4_unregister_resource_id(_gpuResourceID);
+        _gpuResourceID = 0ULL;
+    }
+    _gpuBuffer = buffer;
+    _gpuResourceID = buffer ? buffer.gpuAddress : 0ULL;
+    if (_gpuResourceID != 0ULL) nm_v2_m4_register_resource_id(_gpuResourceID, self);
+    [self _nmv2SyncGpuBufferLocked];
+}
+- (void)dealloc {
+    if (_gpuResourceID != 0ULL) nm_v2_m4_unregister_resource_id(_gpuResourceID);
+}
+- (nullable id<MTLBuffer>)nmv2BackingBuffer {
+    std::lock_guard<std::mutex> guard(_lock);
+    return _gpuBuffer;
+}
+- (NSArray<id<MTLResource>> *)nmv2ReferencedResources {
+    std::lock_guard<std::mutex> guard(_lock);
+    NSMutableArray<id<MTLResource>> *res = [[NSMutableArray alloc] init];
+    if (_gpuBuffer) [res addObject:_gpuBuffer];
+    for (uint32_t i = 0; i < kNMV2IftMaxBufferSlots; ++i) {
+        if ((_bufKinds[i] == kNMV2IftEntryBuffer || _bufKinds[i] == kNMV2IftEntryVisibleFunctionTable) &&
+            _bufObjects[i] != [NSNull null] &&
+            [_bufObjects[i] conformsToProtocol:@protocol(MTLResource)]) {
+            [res addObject:(id<MTLResource>)_bufObjects[i]];
+        }
+    }
+    return res;
+}
+- (NSUInteger)nmv2FunctionCount {
+    std::lock_guard<std::mutex> guard(_lock);
+    return _functionCount;
+}
+- (uint32_t)nmv2FunctionKindAtIndex:(NSUInteger)index {
+    std::lock_guard<std::mutex> guard(_lock);
+    return (index < _fnKinds.size()) ? _fnKinds[index] : kNMV2IftEntryEmpty;
+}
+- (uint64_t)nmv2FunctionSignatureAtIndex:(NSUInteger)index {
+    std::lock_guard<std::mutex> guard(_lock);
+    return (index < _fnSignatures.size()) ? _fnSignatures[index] : 0ULL;
+}
+- (uint32_t)nmv2BufferSlotKindAtIndex:(NSUInteger)index {
+    std::lock_guard<std::mutex> guard(_lock);
+    return (index < kNMV2IftMaxBufferSlots) ? _bufKinds[index] : kNMV2IftEntryEmpty;
+}
+- (uint64_t)nmv2BufferSlotOffsetAtIndex:(NSUInteger)index {
+    std::lock_guard<std::mutex> guard(_lock);
+    return (index < kNMV2IftMaxBufferSlots) ? _bufOffsets[index] : 0ULL;
+}
+- (BOOL)nmv2HasCustomFunction {
+    std::lock_guard<std::mutex> guard(_lock);
+    for (uint32_t k : _fnKinds) {
+        if (k == kNMV2IftEntryFunctionHandle) return YES;
+    }
+    return NO;
+}
+
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    (void)buffer; (void)offset; (void)index;
+    std::lock_guard<std::mutex> guard(_lock);
+    [self _nmv2SetBufSlotLocked:index kind:kNMV2IftEntryBuffer object:buffer offset:(uint64_t)offset];
+    [self _nmv2SyncGpuBufferLocked];
 }
 - (void)setBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
            offsets:(const NSUInteger [__nonnull])offsets
          withRange:(NSRange)range {
-    (void)buffers; (void)offsets; (void)range;
+    if (range.length == 0u || range.location > NSUIntegerMax - range.length) return;
+    std::lock_guard<std::mutex> guard(_lock);
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self _nmv2SetBufSlotLocked:(range.location + i)
+                               kind:kNMV2IftEntryBuffer
+                             object:(buffers ? buffers[i] : nil)
+                             offset:(offsets ? (uint64_t)offsets[i] : 0ULL)];
+    }
+    [self _nmv2SyncGpuBufferLocked];
 }
 - (void)setFunction:(id<MTLFunctionHandle>)function atIndex:(NSUInteger)index {
-    (void)function; (void)index;
+    std::lock_guard<std::mutex> guard(_lock);
+    [self _nmv2SetFnSlotLocked:index kind:kNMV2IftEntryFunctionHandle object:function signature:0ULL];
+    [self _nmv2SyncGpuBufferLocked];
 }
 - (void)setFunctions:(const id<MTLFunctionHandle> __nullable [__nonnull])functions withRange:(NSRange)range {
-    (void)functions; (void)range;
+    if (range.length == 0u || range.location > NSUIntegerMax - range.length) return;
+    std::lock_guard<std::mutex> guard(_lock);
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self _nmv2SetFnSlotLocked:(range.location + i)
+                              kind:kNMV2IftEntryFunctionHandle
+                            object:(functions ? functions[i] : nil)
+                         signature:0ULL];
+    }
+    [self _nmv2SyncGpuBufferLocked];
 }
 - (void)setOpaqueTriangleIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)signature
                                                    atIndex:(NSUInteger)index {
-    (void)signature; (void)index;
+    std::lock_guard<std::mutex> guard(_lock);
+    [self _nmv2SetFnSlotLocked:index kind:kNMV2IftEntryOpaqueTriangle object:nil signature:(uint64_t)signature];
+    [self _nmv2SyncGpuBufferLocked];
 }
 - (void)setOpaqueTriangleIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)signature
                                                  withRange:(NSRange)range {
-    (void)signature; (void)range;
+    if (range.length == 0u || range.location > NSUIntegerMax - range.length) return;
+    std::lock_guard<std::mutex> guard(_lock);
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self _nmv2SetFnSlotLocked:(range.location + i)
+                              kind:kNMV2IftEntryOpaqueTriangle
+                            object:nil
+                         signature:(uint64_t)signature];
+    }
+    [self _nmv2SyncGpuBufferLocked];
 }
 - (void)setOpaqueCurveIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)signature
-                                                atIndex:(NSUInteger)index {
-    (void)signature; (void)index;
+                                                   atIndex:(NSUInteger)index {
+    std::lock_guard<std::mutex> guard(_lock);
+    [self _nmv2SetFnSlotLocked:index kind:kNMV2IftEntryOpaqueCurve object:nil signature:(uint64_t)signature];
+    [self _nmv2SyncGpuBufferLocked];
 }
 - (void)setOpaqueCurveIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)signature
-                                              withRange:(NSRange)range {
-    (void)signature; (void)range;
+                                                 withRange:(NSRange)range {
+    if (range.length == 0u || range.location > NSUIntegerMax - range.length) return;
+    std::lock_guard<std::mutex> guard(_lock);
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self _nmv2SetFnSlotLocked:(range.location + i)
+                              kind:kNMV2IftEntryOpaqueCurve
+                            object:nil
+                         signature:(uint64_t)signature];
+    }
+    [self _nmv2SyncGpuBufferLocked];
 }
 - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex {
-    (void)functionTable; (void)bufferIndex;
+    std::lock_guard<std::mutex> guard(_lock);
+    [self _nmv2SetBufSlotLocked:bufferIndex kind:kNMV2IftEntryVisibleFunctionTable object:functionTable offset:0ULL];
+    [self _nmv2SyncGpuBufferLocked];
 }
 - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])functionTables
                  withBufferRange:(NSRange)bufferRange {
-    (void)functionTables; (void)bufferRange;
+    if (bufferRange.length == 0u || bufferRange.location > NSUIntegerMax - bufferRange.length) return;
+    std::lock_guard<std::mutex> guard(_lock);
+    for (NSUInteger i = 0; i < bufferRange.length; ++i) {
+        [self _nmv2SetBufSlotLocked:(bufferRange.location + i)
+                               kind:kNMV2IftEntryVisibleFunctionTable
+                             object:(functionTables ? functionTables[i] : nil)
+                             offset:0ULL];
+    }
+    [self _nmv2SyncGpuBufferLocked];
 }
 @end
 
@@ -1812,9 +2097,18 @@ id<MTLIntersectionFunctionTable> nmv2_rt_new_intersection_function_table(
     id<MTLDevice> device,
     MTLIntersectionFunctionTableDescriptor *descriptor) {
     if (!device) return nil;
-    NMV2IntersectionFunctionTable *ift = [[NMV2IntersectionFunctionTable alloc] init];
-    ift->_device = device;
-    ift->_functionCount = descriptor ? descriptor.functionCount : 0u;
+    const NSUInteger fnCount = descriptor ? descriptor.functionCount : 0u;
+    if (fnCount > kNMV2IftMaxFunctionCount) return nil;
+    const uint64_t bytes = nmv2_rt_align_up(
+        (uint64_t)kNMV2IftFnSlotsOffset + (uint64_t)fnCount * (uint64_t)kNMV2IftSlotBytes, 64ULL);
+    id<MTLBuffer> gpuBuf = [device newBufferWithLength:(NSUInteger)bytes
+                                               options:MTLResourceStorageModeShared];
+    if (!gpuBuf || !gpuBuf.contents || gpuBuf.gpuAddress == 0ULL) return nil;
+    std::memset(gpuBuf.contents, 0, (size_t)bytes);
+    NMV2IntersectionFunctionTable *ift =
+        [[NMV2IntersectionFunctionTable alloc] initWithDevice:device functionCount:fnCount];
+    if (!ift) return nil;
+    [ift nmv2BindGpuBuffer:gpuBuf];
     return ift;
 }
 
@@ -1854,6 +2148,20 @@ id<MTLBuffer> nmv2_rt_accel_backing_buffer(id accel) {
 NSArray<id<MTLAccelerationStructure>> *nmv2_rt_accel_referenced_blases(id accel) {
     if ([accel isKindOfClass:[NMV2AccelerationStructure class]]) {
         return [(NMV2AccelerationStructure *)accel nmv2ReferencedBLASes];
+    }
+    return nil;
+}
+
+id<MTLBuffer> nmv2_rt_ift_backing_buffer(id ift) {
+    if ([ift isKindOfClass:[NMV2IntersectionFunctionTable class]]) {
+        return [(NMV2IntersectionFunctionTable *)ift nmv2BackingBuffer];
+    }
+    return nil;
+}
+
+NSArray<id<MTLResource>> *nmv2_rt_ift_referenced_resources(id ift) {
+    if ([ift isKindOfClass:[NMV2IntersectionFunctionTable class]]) {
+        return [(NMV2IntersectionFunctionTable *)ift nmv2ReferencedResources];
     }
     return nil;
 }

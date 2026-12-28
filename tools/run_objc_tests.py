@@ -146,6 +146,7 @@ def main() -> int:
             objc_dir / "NMV2IOCommandQueue.mm",
             objc_dir / "NMV2FunctionLinking.mm",
             objc_dir / "NMV2IndirectCommandBuffer.mm",
+            objc_dir / "NMV2IndirectGpuEncoder.mm",
             objc_dir / "NMV2BorderColorTable.mm",
             objc_dir / "NMV2MsaaResolve.mm",
             objc_dir / "NMV2ResourceStateCommandEncoder.mm",

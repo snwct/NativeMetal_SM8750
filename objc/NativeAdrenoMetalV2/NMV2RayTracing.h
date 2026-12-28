@@ -12,12 +12,37 @@ NS_ASSUME_NONNULL_BEGIN
 // Metal 3 Ray Tracing Objects (M3-P2-3: Software Threaded LBVH2 Backend)
 // ============================================================================
 
+static constexpr uint32_t kNMV2IftHeaderMagic = 0x4E4D4946u; // "NMIF"
+static constexpr uint32_t kNMV2IftHeaderBytes = 32u;
+static constexpr uint32_t kNMV2IftMaxBufferSlots = 31u;
+static constexpr uint32_t kNMV2IftSlotBytes = 16u;
+static constexpr uint32_t kNMV2IftFnSlotsOffset =
+    kNMV2IftHeaderBytes + kNMV2IftMaxBufferSlots * kNMV2IftSlotBytes; // 528B
+static constexpr NSUInteger kNMV2IftMaxFunctionCount = 65536u;
+
+enum NMV2IftEntryKind : uint32_t {
+    kNMV2IftEntryEmpty = 0u,
+    kNMV2IftEntryFunctionHandle = 1u,
+    kNMV2IftEntryBuffer = 2u,
+    kNMV2IftEntryOpaqueTriangle = 3u,
+    kNMV2IftEntryOpaqueCurve = 4u,
+    kNMV2IftEntryVisibleFunctionTable = 5u,
+};
+
 @interface NMV2AccelerationStructure : NSObject <MTLAccelerationStructure>
 @property(readonly, nullable) id<MTLBuffer> nmv2BackingBuffer;
 @property(readonly, copy, nullable) NSArray<id<MTLAccelerationStructure>> *nmv2ReferencedBLASes;
 @end
 
 @interface NMV2IntersectionFunctionTable : NSObject <MTLIntersectionFunctionTable>
+- (nullable id<MTLBuffer>)nmv2BackingBuffer;
+- (NSArray<id<MTLResource>> *)nmv2ReferencedResources;
+- (NSUInteger)nmv2FunctionCount;
+- (uint32_t)nmv2FunctionKindAtIndex:(NSUInteger)index;
+- (uint64_t)nmv2FunctionSignatureAtIndex:(NSUInteger)index;
+- (uint32_t)nmv2BufferSlotKindAtIndex:(NSUInteger)index;
+- (uint64_t)nmv2BufferSlotOffsetAtIndex:(NSUInteger)index;
+- (BOOL)nmv2HasCustomFunction;
 @end
 
 @interface NMV2AccelerationStructureCommandEncoder : NSObject <MTLAccelerationStructureCommandEncoder>
@@ -56,6 +81,10 @@ id<MTLAccelerationStructureCommandEncoder> _Nullable nmv2_rt_new_command_encoder
 id<MTLBuffer> _Nullable nmv2_rt_accel_backing_buffer(id _Nullable accel);
 
 NSArray<id<MTLAccelerationStructure>> * _Nullable nmv2_rt_accel_referenced_blases(id _Nullable accel);
+
+id<MTLBuffer> _Nullable nmv2_rt_ift_backing_buffer(id _Nullable ift);
+
+NSArray<id<MTLResource>> * _Nullable nmv2_rt_ift_referenced_resources(id _Nullable ift);
 
 NS_ASSUME_NONNULL_END
 

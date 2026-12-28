@@ -162,6 +162,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NMV2IOCommandQueue.h"
 #include "NMV2FunctionLinking.h"
 #include "NMV2IndirectCommandBuffer.h"
+#include "NMV2IndirectGpuEncoder.h"
 #include "NMV2BorderColorTable.h"
 #include "NMV2MsaaResolve.h"
 #include "NMV2ResourceStateCommandEncoder.h"
@@ -23678,8 +23679,9 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     [self setVisibleFunctionTables:visibleFunctionTables withRange:range];
 }
 - (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atIndex:(NSUInteger)index {
-    (void)intersectionFunctionTable;
-    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
+    // G01: write the real IFT GPU handle (backing slot-buffer address), not 0.
+    const uint64_t handle = intersectionFunctionTable ? intersectionFunctionTable.gpuResourceID._impl : 0ULL;
+    [self _writeHandle:handle expectedKind:kNMV2ArgBufVft atIndex:index];
 }
 - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i) {
@@ -24296,12 +24298,14 @@ static BOOL nmba_lookup_standalone_function_in_archives(
     }
     return [_metallibData writeToURL:url options:NSDataWritingAtomic error:error];
 }
-// No ray tracing (supportsRaytracing == NO): no intersection functions.
+// Custom intersection function shaders are unsupported on the A830 software LBVH2 RT path
+// (opaque/non-opaque triangle queries work; custom intersection shaders fail closed here).
 - (id<MTLFunction>)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)descriptor
                                                    error:(NSError **)error {
     (void)descriptor;
     if (error) {
-        *error = nm_make_library_error(MTLLibraryErrorUnsupported, @"intersection functions are unsupported");
+        *error = nm_make_library_error(MTLLibraryErrorUnsupported,
+            @"custom intersection functions are unsupported on the software raytracing path");
     }
     return nil;
 }
@@ -37939,7 +37943,11 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
 - (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable
                        atBufferIndex:(NSUInteger)bufferIndex {
     (void)bufferIndex;
-    if (intersectionFunctionTable && _cmdBuf) nm_v2_cb_retain_fast(_cmdBuf, intersectionFunctionTable);
+    if (!intersectionFunctionTable) return;
+    if (_cmdBuf) nm_v2_cb_retain_fast(_cmdBuf, intersectionFunctionTable);
+    for (id<MTLResource> res in (nmv2_rt_ift_referenced_resources(intersectionFunctionTable) ?: @[])) {
+        [self useResource:res usage:MTLResourceUsageRead];
+    }
 }
 - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables
                       withBufferRange:(NSRange)range {
@@ -40666,7 +40674,11 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
 - (void)setVertexIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable
                              atBufferIndex:(NSUInteger)bufferIndex {
     (void)bufferIndex;
-    if (intersectionFunctionTable && _cmdBuf) nm_v2_cb_retain_fast(_cmdBuf, intersectionFunctionTable);
+    if (!intersectionFunctionTable) return;
+    if (_cmdBuf) nm_v2_cb_retain_fast(_cmdBuf, intersectionFunctionTable);
+    for (id<MTLResource> res in (nmv2_rt_ift_referenced_resources(intersectionFunctionTable) ?: @[])) {
+        [self useResource:res usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+    }
 }
 
 - (void)setVertexIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables
@@ -40835,7 +40847,11 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
 - (void)setFragmentIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable
                                atBufferIndex:(NSUInteger)bufferIndex {
     (void)bufferIndex;
-    if (intersectionFunctionTable && _cmdBuf) nm_v2_cb_retain_fast(_cmdBuf, intersectionFunctionTable);
+    if (!intersectionFunctionTable) return;
+    if (_cmdBuf) nm_v2_cb_retain_fast(_cmdBuf, intersectionFunctionTable);
+    for (id<MTLResource> res in (nmv2_rt_ift_referenced_resources(intersectionFunctionTable) ?: @[])) {
+        [self useResource:res usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+    }
 }
 
 - (void)setFragmentIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables
@@ -54129,13 +54145,11 @@ static void nm_v2_fill_base_limits(id device);
                                      options:(MTLResourceOptions)options {
     return nmv2_new_indirect_command_buffer((id<MTLDevice>)self, descriptor, maxCount, options);
 }
-- (id)newIndirectRenderCommandEncoderWithBuffer:(id<MTLBuffer>)buffer {
-    (void)buffer;
-    return nil;
+- (id)newIndirectRenderCommandEncoderWithBuffer:(id)buffer {
+    return nmv2_new_indirect_render_gpu_encoder((id<MTLDevice>)self, buffer);
 }
-- (id)newIndirectComputeCommandEncoderWithBuffer:(id<MTLBuffer>)buffer {
-    (void)buffer;
-    return nil;
+- (id)newIndirectComputeCommandEncoderWithBuffer:(id)buffer {
+    return nmv2_new_indirect_compute_gpu_encoder((id<MTLDevice>)self, buffer);
 }
 - (id)newIndirectArgumentBufferLayoutWithStructType:(id)structType {
     if (![structType isKindOfClass:[MTLStructType class]]) return nil;
