@@ -19,6 +19,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(readonly) NSUInteger maxTotalThreadgroupsPerMeshGrid;
 @property(readonly) uint32_t topology; // 1=point, 2=line, 3=triangle
 @property(readonly) BOOL hasObjectStage;
+- (id<MTLFunctionHandle> _Nullable)functionHandleWithFunction:(id<MTLFunction>)function
+                                                        stage:(MTLRenderStages)stage;
 @end
 
 // Lazy per-NMV2RenderCommandEncoder object/mesh stage binding container.

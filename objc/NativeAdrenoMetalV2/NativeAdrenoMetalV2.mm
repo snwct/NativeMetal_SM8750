@@ -167,6 +167,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NMV2ResourceStateCommandEncoder.h"
 #include "NMV2MeshPipeline.h"
 #include "NMV2RayTracing.h"
+#include "NMV2Metal31Support.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #if __has_include("air_to_nir/le_codec.hpp")
@@ -1118,6 +1119,8 @@ static inline uint32_t nm_v2_map_vertex_format(MTLVertexFormat fmt) {
         case MTLVertexFormatUInt4:                 return NM_VTX_FMT_UINT4;
         case MTLVertexFormatUInt1010102Normalized: return NM_VTX_FMT_UINT1010102_NORM;
         case MTLVertexFormatInt1010102Normalized:  return NM_VTX_FMT_INT1010102_NORM;
+        case kNMV2VertexFormatFloatRG11B10:        return NM_VTX_FMT_FLOAT_RG11B10;
+        case kNMV2VertexFormatFloatRGB9E5:         return NM_VTX_FMT_FLOAT_RGB9E5;
         default:                                   return NM_VTX_FMT_NONE;
     }
 }
@@ -11981,6 +11984,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     NSMutableArray *_entries;
     NMV2Lock _vftLock;
     std::atomic<uint64_t> _version;
+    uint64_t _vftResourceId;
 }
 @property(copy, nullable) NSString *label;
 @end
@@ -12194,6 +12198,7 @@ struct NMV2FastSpecEntry {
     BOOL _isUboDivSpecialized;
     BOOL _needsWgsSpec;
     BOOL _needsVftSpec;
+    BOOL _meshHasObject;
     uint32_t _globalAddrBufMask;
     uint32_t _idivUboCount;
     uint32_t _idivUboSlots[8];
@@ -12212,6 +12217,15 @@ struct NMV2FastSpecEntry {
                                                             uboSpecValues:(const uint32_t *)uboSpecValues
                                                                uboSpecKey:(NSString *)uboSpecKey;
 @end
+
+static id<MTLComputePipelineState> nm_v2_mesh_compile_compute_stage_vft(
+    id<MTLDevice> device,
+    id<MTLFunction> fnObj,
+    MTLLinkedFunctions *linkedFunctions,
+    BOOL meshHasObject,
+    NSString *label,
+    const NMV2VftBindingList *vftBindings,
+    NSError **error);
 
 static constexpr uint32_t kNMV2MaxVertexBindings = 16;
 static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
@@ -13568,6 +13582,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     __unsafe_unretained NMV2TransientBO *_boundTransientBuffers[kNMV2MaxComputeBufferSlots];
     uint64_t _boundOffsets[kNMV2MaxComputeBufferSlots];
     uint64_t _boundSizes[kNMV2MaxComputeBufferSlots];
+    NSUInteger _boundAttributeStrides[kNMV2MaxComputeBufferSlots];
     __unsafe_unretained NMV2Texture *_boundTextures[kNMV2MaxTextureSlots];
     __unsafe_unretained NMV2SamplerState *_boundSamplers[kNMV2MaxSamplerSlots];
     __unsafe_unretained NMV2VisibleFunctionTable *_boundVFTs[kNMV2MaxComputeBufferSlots];
@@ -15892,7 +15907,8 @@ static BOOL nm_v2_a830_access_texture(NMV2CommandBuffer *cb,
         return MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
     }
     return MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
-           MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+           MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView |
+           kNMV2TextureUsageShaderAtomic;
 }
 - (BOOL)isFramebufferOnly { return NO; }
 - (BOOL)isDrawable { return (_iosurface != nullptr); }
@@ -18730,16 +18746,18 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     }
     const MTLTextureUsage usage = desc.usage;
     const BOOL isRt = (usage & MTLTextureUsageRenderTarget) != 0;
-    const BOOL isStorage = (usage & MTLTextureUsageShaderWrite) != 0;
+    const BOOL isStorage = nm_v2_usage_is_shader_writable(usage);
+    const BOOL isAtomicTex = nm_v2_usage_has_shader_atomic(usage);
     const BOOL isCpuAccessibleMode = nm_v2_cpu_accessible_storage(desc.storageMode);
     const BOOL allowSharedStorageUbwc =
         nm_v2_chip_has_feature(chipId, NM_GPU_FEAT_SHARED_RT_UBWC_DEFAULT);
     const BOOL sharedRtAllowed =
         (nm_v2_shared_rt_ubwc_allowed(chipId) && !nm_v2_is_window_server_proc() &&
-         isCpuAccessibleMode &&
+         isCpuAccessibleMode && !isAtomicTex &&
          ((usage & MTLTextureUsagePixelFormatView) == 0) &&
          (allowSharedStorageUbwc ? (isRt || isStorage) : isRt));
     if (nm_gpu_profile_supports(nm_v2_gpu_profile(chipId), NM_GPU_SUPPORT_UBWC_DIRECT) &&
+        !isAtomicTex &&
         mips == 1 && slices == 1 &&
         (desc.textureType == MTLTextureType2D ||
          desc.textureType == MTLTextureType2DMultisample ||
@@ -21184,7 +21202,8 @@ static BOOL nm_v2_build_air_compile_request(NMV2DeviceState *st,
                                             NSError **error,
                                             const NMV2VftBindingList *vftBindings = nullptr,
                                             BOOL vertexAmplification = NO,
-                                            BOOL meshHasObject = NO) {
+                                            BOOL meshHasObject = NO,
+                                            uint32_t rgb9e5VtxAttrMask = 0u) {
     outFcBuf.clear();
     if (hasBitcode) {
         if (!nm_v2_extract_fc_values(fn, effectiveCV, outFcBuf, outFcHash, error)) {
@@ -21251,6 +21270,7 @@ static BOOL nm_v2_build_air_compile_request(NMV2DeviceState *st,
         outReq.flags |= NM_AIR_FLAG_MESH_HAS_OBJECT;
     }
     outReq.global_addr_buffer_mask = globalAddrBufferMask;
+    outReq.rgb9e5_vtx_attr_mask = rgb9e5VtxAttrMask;
     const uint32_t clampedUboSpec =
         (uboSpecCount > 0u && uboSpecSlots && uboSpecOffsets && uboSpecValues)
             ? ((uboSpecCount <= NM_AIR_MAX_UBO_DIV_SPECS) ? uboSpecCount : NM_AIR_MAX_UBO_DIV_SPECS)
@@ -21295,7 +21315,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                           const uint32_t *uboSpecValues = nullptr,
                                           const NMV2VftBindingList *vftBindings = nullptr,
                                           BOOL vertexAmplification = NO,
-                                          BOOL meshHasObject = NO) {
+                                          BOOL meshHasObject = NO,
+                                          uint32_t rgb9e5VtxAttrMask = 0u) {
     if (outDeferred) *outDeferred = NO;
     if (fn && ![fn _ensureGlirCompiled:error]) {
         return NO;
@@ -21333,7 +21354,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
         // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
         if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u && !hasLocalOverride &&
-            !binningPass && !vertexAmplification && !meshHasObject && globalAddrBufferMask == 0u && uboSpecCount == 0u &&
+            !binningPass && !vertexAmplification && !meshHasObject && rgb9e5VtxAttrMask == 0u && globalAddrBufferMask == 0u && uboSpecCount == 0u &&
             (!vftBindings || vftBindings->empty()) &&
             fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
             return YES;
@@ -21353,7 +21374,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 binningPass, globalAddrBufferMask,
                 uboSpecCount, uboSpecSlots, uboSpecOffsets, uboSpecValues,
                 fcBuf, localFcHash, bundle, req, &clampedUboSpec, error, vftBindings,
-                vertexAmplification, meshHasObject)) {
+                vertexAmplification, meshHasObject, rgb9e5VtxAttrMask)) {
             return NO;
         }
 
@@ -24346,6 +24367,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     vft->_functionCount = descriptor.functionCount;
     vft->_entries = [[NSMutableArray alloc] initWithCapacity:descriptor.functionCount];
     vft->_version.store(1ULL, std::memory_order_relaxed);
+    vft->_vftResourceId = nm_v2_vft_register_resource_id(vft);
     for (NSUInteger i = 0; i < descriptor.functionCount; ++i) {
         [vft->_entries addObject:[NSNull null]];
     }
@@ -24354,6 +24376,12 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 
 @implementation NMV2VisibleFunctionTable
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalVisibleFunctionTable"; }
+- (void)dealloc {
+    if (_vftResourceId != 0ULL) {
+        nm_v2_vft_unregister_resource_id(_vftResourceId);
+        _vftResourceId = 0ULL;
+    }
+}
 - (id<MTLDevice>)device { return _device; }
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
 - (MTLStorageMode)storageMode { return MTLStorageModeShared; }
@@ -24362,7 +24390,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (MTLResourceOptions)unfilteredResourceOptions { return MTLResourceStorageModeShared; }
 - (NSUInteger)protectionOptions { return 0; }
 - (uint64_t)allocationID { return _globalTraceObjectID; }
-- (MTLResourceID)gpuResourceID { return MTLResourceID{_globalTraceObjectID}; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{_vftResourceId ? _vftResourceId : _globalTraceObjectID}; }
 - (NSUInteger)allocatedSize { return _functionCount * 8u; }
 - (NSUInteger)nmV2VftFunctionCount { return _functionCount; }
 - (uint64_t)nmV2VftVersion { return _version.load(std::memory_order_acquire); }
@@ -24785,6 +24813,9 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 }
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
                                               stage:(MTLRenderStages)stage {
+    if (_meshState && (stage == MTLRenderStageObject || stage == MTLRenderStageMesh)) {
+        return [_meshState functionHandleWithFunction:function stage:stage];
+    }
     if (![function isKindOfClass:[NMV2Function class]]) return nil;
     NMV2Function *fn = (NMV2Function *)function;
     NSString *fnSym = [fn name];
@@ -27334,7 +27365,7 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
             }
         } else if ([a isKindOfClass:[NMV2Texture class]]) {
             NMV2Texture *t = (NMV2Texture *)a;
-            const uint32_t isWr = (t->_desc && (t->_desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) ? 1u : 0u;
+            const uint32_t isWr = (t->_desc && (nm_v2_usage_is_shader_writable(t->_desc.usage) || (t->_desc.usage & MTLTextureUsageRenderTarget))) ? 1u : 0u;
             if (t->_res.token_id != 0) {
                 nm_v2_batch_use_resource(batch, t->_res.token_id, t->_res.token_generation,
                                          t->_res.token_kind, t->_res.token_flags, isWr);
@@ -37254,6 +37285,39 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _csDirtyBufMask |= bit;
     }
 }
+- (void)_setComputeAttributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    if (index >= kNMV2MaxComputeBufferSlots) return;
+    _boundAttributeStrides[index] = stride;
+}
+- (void)setBuffer:(id<MTLBuffer>)buffer
+           offset:(NSUInteger)offset
+  attributeStride:(NSUInteger)stride
+          atIndex:(NSUInteger)index {
+    [self setBuffer:buffer offset:offset atIndex:index];
+    [self _setComputeAttributeStride:stride atIndex:index];
+}
+- (void)setBufferOffset:(NSUInteger)offset
+        attributeStride:(NSUInteger)stride
+                atIndex:(NSUInteger)index {
+    [self setBufferOffset:offset atIndex:index];
+    [self _setComputeAttributeStride:stride atIndex:index];
+}
+- (void)setBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
+           offsets:(const NSUInteger [__nonnull])offsets
+  attributeStrides:(const NSUInteger [__nonnull])strides
+         withRange:(NSRange)range {
+    [self setBuffers:buffers offsets:offsets withRange:range];
+    for (NSUInteger i = 0; strides && i < range.length; ++i) {
+        [self _setComputeAttributeStride:strides[i] atIndex:(range.location + i)];
+    }
+}
+- (void)setBytes:(const void *)bytes
+          length:(NSUInteger)length
+ attributeStride:(NSUInteger)stride
+         atIndex:(NSUInteger)index {
+    [self setBytes:bytes length:length atIndex:index];
+    [self _setComputeAttributeStride:stride atIndex:index];
+}
 static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture *tex) {
     if (__builtin_expect(!tex || !tex->_ycbcrRawSource, 1)) return;
     IOSurfaceRef surf = tex->_iosurface;
@@ -37637,8 +37701,18 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
             if (_boundVFTs[s]) {
                 nm_v2_vft_merge_slot(s, _boundVFTs[s], vftBindings);
             }
-            if ((_csBufMask & (1u << s)) != 0u && _boundBuffers[s] && _boundBuffers[s]->_isArgumentBuffer) {
-                nm_v2_argbuf_vft_collect(_boundBuffers[s], _boundOffsets[s], vftBindings);
+            if ((_csBufMask & (1u << s)) != 0u && _boundBuffers[s]) {
+                NMV2Buffer *buf = _boundBuffers[s];
+                const uint64_t off = _boundOffsets[s];
+                if (buf->_res.cpu_ptr && off < buf->_res.size_bytes) {
+                    nm_v2_argbuf_vft_scan_tier2(
+                        static_cast<const uint8_t *>(buf->_res.cpu_ptr) + off,
+                        (size_t)(buf->_res.size_bytes - off),
+                        vftBindings);
+                }
+                if (buf->_isArgumentBuffer) {
+                    nm_v2_argbuf_vft_collect(buf, off, vftBindings);
+                }
             }
         }
         NSString *vftKey = nm_v2_vft_compute_cache_key(vftBindings);
@@ -37649,20 +37723,27 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
             }
             if (!vftPipe && origPipe->_device) {
                 NSError *vftErr = nil;
-                id<MTLComputePipelineState> compiled =
-                    [(NMV2DeviceMethods *)origPipe->_device _newComputePipelineStateWithFunction:origPipe->_function
-                                                                                 linkedFunctions:origPipe->_linkedFunctionsDescriptor
-                                                                              preloadedLibraries:origPipe->_preloadedLibraries
-                                                                                           label:origPipe->_label
-                                                                               localSizeOverride:nullptr
-                                                                            globalAddrBufferMask:0u
-                                                                                    uboSpecCount:0u
-                                                                                    uboSpecSlots:nullptr
-                                                                                  uboSpecOffsets:nullptr
-                                                                                   uboSpecValues:nullptr
-                                                                               fromBinaryArchive:NO
-                                                                                     vftBindings:&vftBindings
-                                                                                           error:&vftErr];
+                id<MTLComputePipelineState> compiled = nil;
+                if (origPipe->_meshHasObject) {
+                    compiled = nm_v2_mesh_compile_compute_stage_vft(
+                        origPipe->_device, origPipe->_function, origPipe->_linkedFunctionsDescriptor,
+                        YES, origPipe->_label, &vftBindings, &vftErr);
+                } else {
+                    compiled =
+                        [(NMV2DeviceMethods *)origPipe->_device _newComputePipelineStateWithFunction:origPipe->_function
+                                                                                     linkedFunctions:origPipe->_linkedFunctionsDescriptor
+                                                                                  preloadedLibraries:origPipe->_preloadedLibraries
+                                                                                               label:origPipe->_label
+                                                                                   localSizeOverride:nullptr
+                                                                                globalAddrBufferMask:0u
+                                                                                        uboSpecCount:0u
+                                                                                        uboSpecSlots:nullptr
+                                                                                      uboSpecOffsets:nullptr
+                                                                                       uboSpecValues:nullptr
+                                                                                   fromBinaryArchive:NO
+                                                                                         vftBindings:&vftBindings
+                                                                                               error:&vftErr];
+                }
                 if ([compiled isKindOfClass:[NMV2ComputePipelineState class]]) {
                     vftPipe = (NMV2ComputePipelineState *)compiled;
                     NMV2_LOCK(origPipe) {
@@ -37983,7 +38064,7 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
         auto computeTexWritable = [&](__unsafe_unretained NMV2Texture *tex, uint32_t t) -> BOOL {
             if (!_pipeline->_hasBindingReflection) {
                 return (tex->_desc.usage == MTLTextureUsageUnknown) ||
-                       ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0);
+                       nm_v2_usage_is_shader_writable(tex->_desc.usage);
             }
             return (t < 64u) ? ((_pipeline->_rwTexSlotMaskLo & (1ULL << t)) != 0ULL)
                              : ((_pipeline->_rwTexSlotMaskHi & (1ULL << (t - 64u))) != 0ULL);
@@ -38478,7 +38559,7 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
             }
             BOOL texWritable = !_pipeline->_hasBindingReflection
                 ? ((tex->_desc.usage == MTLTextureUsageUnknown) ||
-                   ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0))
+                   nm_v2_usage_is_shader_writable(tex->_desc.usage))
                 : ((t < 64u) ? ((_pipeline->_rwTexSlotMaskLo & (1ULL << t)) != 0ULL)
                              : ((_pipeline->_rwTexSlotMaskHi & (1ULL << (t - 64u))) != 0ULL));
             if ((tex->_gpuReadOnly || tex->_isImmutableGpuRo) && texWritable && !_pipeline->_hasBindingReflection) {
@@ -40289,14 +40370,34 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
             if (_slots->vertexVFTs[s]) {
                 nm_v2_vft_merge_slot(s, _slots->vertexVFTs[s], vsVftBindings);
             }
-            if ((_vsBufMask & (1u << s)) != 0u && _slots->vertexBuffers[s] && _slots->vertexBuffers[s]->_isArgumentBuffer) {
-                nm_v2_argbuf_vft_collect(_slots->vertexBuffers[s], _slots->vertexOffsets[s], vsVftBindings);
+            if ((_vsBufMask & (1u << s)) != 0u && _slots->vertexBuffers[s]) {
+                NMV2Buffer *vb = _slots->vertexBuffers[s];
+                const uint64_t voff = _slots->vertexOffsets[s];
+                if (vb->_res.cpu_ptr && voff < vb->_res.size_bytes) {
+                    nm_v2_argbuf_vft_scan_tier2(
+                        static_cast<const uint8_t *>(vb->_res.cpu_ptr) + voff,
+                        (size_t)(vb->_res.size_bytes - voff),
+                        vsVftBindings);
+                }
+                if (vb->_isArgumentBuffer) {
+                    nm_v2_argbuf_vft_collect(vb, voff, vsVftBindings);
+                }
             }
             if (_slots->fragmentVFTs[s]) {
                 nm_v2_vft_merge_slot(s, _slots->fragmentVFTs[s], fsVftBindings);
             }
-            if ((_fsBufMask & (1u << s)) != 0u && _slots->fragmentBuffers[s] && _slots->fragmentBuffers[s]->_isArgumentBuffer) {
-                nm_v2_argbuf_vft_collect(_slots->fragmentBuffers[s], _slots->fragmentOffsets[s], fsVftBindings);
+            if ((_fsBufMask & (1u << s)) != 0u && _slots->fragmentBuffers[s]) {
+                NMV2Buffer *fb = _slots->fragmentBuffers[s];
+                const uint64_t foff = _slots->fragmentOffsets[s];
+                if (fb->_res.cpu_ptr && foff < fb->_res.size_bytes) {
+                    nm_v2_argbuf_vft_scan_tier2(
+                        static_cast<const uint8_t *>(fb->_res.cpu_ptr) + foff,
+                        (size_t)(fb->_res.size_bytes - foff),
+                        fsVftBindings);
+                }
+                if (fb->_isArgumentBuffer) {
+                    nm_v2_argbuf_vft_collect(fb, foff, fsVftBindings);
+                }
             }
         }
         NSString *vsKey = nm_v2_vft_compute_cache_key(vsVftBindings);
@@ -40995,7 +41096,7 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
                     ? ((t < 64u) ? ((rwTexLo & (1ULL << t)) != 0ULL)
                                  : ((rwTexHi & (1ULL << (t - 64u))) != 0ULL))
                     : (!texRo && ((tex->_desc.usage == MTLTextureUsageUnknown) ||
-                                  ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0)));
+                                  nm_v2_usage_is_shader_writable(tex->_desc.usage)));
                 if (texWritable && (tex->_gpuReadOnly || tex->_isImmutableGpuRo)) {
                     [self _recordError:NM_V2_ERR_INVALID_ARG
                                message:[NSString stringWithFormat:@"graphics set %u shader attempts GPU write to read-only texture at slot %u",
@@ -43804,7 +43905,7 @@ static id<MTLBuffer> nmv2_icb_pack_parent_tex_samp_slice(
         const uint32_t sl = texSlot(t);
         if (!tex || sl >= slotCount) return;
         (void)[tex _packA740Descriptor:reinterpret_cast<uint32_t *>(base + (size_t)sl * 64u)];
-        const uint8_t wr = ((tex->_desc.usage & MTLTextureUsageShaderWrite) != 0) ? 1u : 0u;
+        const uint8_t wr = nm_v2_usage_is_shader_writable(tex->_desc.usage) ? 1u : 0u;
         nmv2_icb_snap_push_res(extraRes, extraWr, extraCnt, tex->_res, wr);
         if (tex->_plane1Res.token_id != 0ULL) nmv2_icb_snap_push_res(extraRes, extraWr, extraCnt, tex->_plane1Res, wr);
     };
@@ -44463,6 +44564,13 @@ static inline Class nm_v2_device_superclass(void) {
     return NO;
 #endif
 }
+- (BOOL)supportsFunctionPointersFromMesh {
+#if NM_V2_HAS_AIR_COMPILER
+    return YES;
+#else
+    return NO;
+#endif
+}
 - (BOOL)supportsTileShaders { return NO; }
 - (BOOL)supportsImageBlocks { return NO; }
 // Framebuffer fetch ([[color(0..7)]] -> bindless slots 192..199 + pass_has_self_feedback SYSMEM
@@ -44525,6 +44633,10 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsQuadShufflesAndBroadcast { return YES; }
 - (BOOL)supportsQuadReduction { return YES; }
 - (BOOL)supportsInt64 { return YES; }
+- (BOOL)supportsAtomicFloat { return YES; }
+- (MTLArchitecture *)architecture {
+    return nmv2_architecture_for_chip_id(nm_v2_state_chip_id(nm_v2_state(self)));
+}
 - (BOOL)supportsYCBCRFormats { return NO; }
 - (BOOL)supportsBufferWithIOSurface { return YES; }
 - (BOOL)supportsBinaryArchives { return YES; }
@@ -45566,11 +45678,13 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     const uint32_t texGpuMask = texGpuMaskBase;
     const BOOL skipPrivPool = (isPrivOrMem && sPrivNonCohTex);
     const BOOL isCpuAccessibleTex = nm_v2_cpu_accessible_storage(desc.storageMode);
+    const BOOL isAtomicTex = nm_v2_usage_has_shader_atomic(desc.usage);
     const BOOL isSharedRtUbwc =
         (nm_v2_shared_rt_ubwc_allowed(chipId) && !nm_v2_is_window_server_proc() &&
-         isCpuAccessibleTex &&
+         isCpuAccessibleTex && !isAtomicTex &&
          ((desc.usage & MTLTextureUsagePixelFormatView) == 0) &&
-         ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0 || isDepthStencil));
+         ((desc.usage & MTLTextureUsageRenderTarget) != 0 ||
+          nm_v2_usage_is_shader_writable(desc.usage) || isDepthStencil));
     // v329: Promote large (>= 128 KiB) power-of-two single-mip/single-slice Shared 2D ShaderRead
     // textures (e.g. SNL volumetric noise/cloud 512x512/512x256 RGBA8 & 256x512/128x1024 R8 LUTs)
     // to UBWC 4.0 (or TILE6_3 for non-UBWC formats like R8) instead of LINEAR so TPL1/UCHE get
@@ -45596,7 +45710,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     const BOOL isSmallCsOnlyColor =
         !isDepthStencil &&
         ((desc.usage & MTLTextureUsageRenderTarget) == 0) &&
-        ((desc.usage & MTLTextureUsageShaderWrite) != 0) &&
+        nm_v2_usage_is_shader_writable(desc.usage) &&
         nm_v2_small_cs_tile63_enabled(chipId) &&
         desc.width <= 512 && desc.height <= 512;
     static const BOOL sDisable3dUbwc = []() {
@@ -45607,17 +45721,19 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // noise volumes) use Adreno 750 UBWC 4.0 (Mesa fd6_layout.c:140-144) instead of uncompressed
     // TILE6_3, cutting TPL1 DRAM read bandwidth in raymarching compute passes!
     const BOOL is3dUbwc =
-        (!sDisable3dUbwc && is3D && !isDepthStencil && sampleCount == 1 && mips == 1 &&
+        (!sDisable3dUbwc && !isAtomicTex && is3D && !isDepthStencil && sampleCount == 1 && mips == 1 &&
          layers > 1 && layers <= 2048 &&
          desc.width >= NM_A740_UBWC_MIN_WIDTH && desc.height >= 16 &&
          nm_v2_is_bc_format(fmt) == 0u &&
          !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&
          ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite |
+                         kNMV2TextureUsageShaderAtomic |
                          MTLTextureUsagePixelFormatView)) == 0));
     NmA740Ubwc4Layout ubwc{};
     const BOOL ubwcEligible =
         ubwcDirectSupported &&
         !sDisableUbwc &&
+        !isAtomicTex &&
         (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
         mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
@@ -45912,14 +46028,15 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // Prefer Adreno 750 Multi-Mip UBWC 4.0 (TILE_ALL) for GPU-written RT/Storage pyramids,
     // else TILE6_3 (TILE_ALL) macrotile layout for 2D/2DArray/Cube >= 16px, else LINEAR.
     if (sampleCount == 1 && !is3D && (mips > 1 || layers > 1)) {
-        const BOOL isRtOrStorage = ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0);
+        const BOOL isRtOrStorage = ((desc.usage & MTLTextureUsageRenderTarget) != 0 ||
+                                    nm_v2_usage_is_shader_writable(desc.usage));
         const BOOL isSmallCsOnlyMip =
             ((desc.usage & MTLTextureUsageRenderTarget) == 0) &&
-            ((desc.usage & MTLTextureUsageShaderWrite) != 0) &&
+            nm_v2_usage_is_shader_writable(desc.usage) &&
             nm_v2_small_cs_tile63_enabled(chipId) &&
             desc.width <= 512 && desc.height <= 512;
         NmA740Ubwc4MipLayout ubwcMip{};
-        if (nm_v2_multimip_ubwc_enabled() && !sDisableUbwc &&
+        if (nm_v2_multimip_ubwc_enabled() && !sDisableUbwc && !isAtomicTex &&
             isRtOrStorage && !isSmallCsOnlyMip && (isPrivOrMem || isSharedRtUbwc) &&
             nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
             desc.width >= NM_A740_UBWC_MIN_WIDTH && desc.height >= 16 &&
@@ -46860,7 +46977,9 @@ static NMV2Texture *nm_v2_finalize_ycbcr_iosurface_texture(id<MTLDevice> device,
 #endif
                 (!isA8xx || isWs) &&
                 (desc.usage == MTLTextureUsageUnknown ||
-                 (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) &&
+                 (desc.usage & MTLTextureUsageRenderTarget) != 0 ||
+                 nm_v2_usage_is_shader_writable(desc.usage)) &&
+                !nm_v2_usage_has_shader_atomic(desc.usage) &&
                 ubwcFourCCOk &&
                 (ubwcMode >= 2 || (ubwcMode == 1 && !isWs));
             const BOOL fitsInPlace =
@@ -46870,8 +46989,10 @@ static NMV2Texture *nm_v2_finalize_ycbcr_iosurface_texture(id<MTLDevice> device,
             a830InPlaceEligible =
                 (isA8xx && !wantRo && isWs && nativeSize && fitsInPlace &&
                  surfFourCC == 0x26424741u &&
+                 !nm_v2_usage_has_shader_atomic(desc.usage) &&
                  (desc.usage == MTLTextureUsageUnknown ||
-                  (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0));
+                  (desc.usage & MTLTextureUsageRenderTarget) != 0 ||
+                  nm_v2_usage_is_shader_writable(desc.usage)));
             dbgProdElig = producerEligible;
             dbgFitsInPlace = fitsInPlace;
 
@@ -47855,7 +47976,7 @@ static NMV2Texture *nm_v2_finalize_ycbcr_iosurface_texture(id<MTLDevice> device,
         return nil;
     }
     const BOOL wantRo =
-        ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) == 0);
+        ((desc.usage & MTLTextureUsageRenderTarget) == 0 && !nm_v2_usage_is_shader_writable(desc.usage));
     const MTLResourceOptions opts =
         MTLResourceStorageModeShared | (wantRo ? (MTLResourceOptions)(1UL << 24) : 0);
     id<MTLBuffer> buf = [self newBufferWithBytesNoCopy:bytes
@@ -47883,7 +48004,7 @@ static NMV2Texture *nm_v2_finalize_ycbcr_iosurface_texture(id<MTLDevice> device,
         return nil;
     }
     const BOOL wantRo =
-        ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) == 0);
+        ((desc.usage & MTLTextureUsageRenderTarget) == 0 && !nm_v2_usage_is_shader_writable(desc.usage));
     const MTLResourceOptions opts =
         MTLResourceStorageModeShared | (wantRo ? (MTLResourceOptions)(1UL << 24) : 0);
     id<MTLBuffer> buf = [self newBufferWithBytesNoCopy:bytes
@@ -51304,13 +51425,16 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     NMV2Function *origFsFn = fsFn;
     const BOOL icbSupported = descriptor.supportIndirectCommandBuffers;
     const uint32_t icbGaMask = icbSupported ? 0x7FFFFFFFu : 0u;
+    const uint32_t rgb9e5AttrMask = nm_v2_rgb9e5_vertex_attr_mask(descriptor.vertexDescriptor);
     const BOOL vsHasAirSource = nm_v2_fn_has_air_source(vsFn);
     if (!renderArchiveHit) {
-        if ((hasVsVft || icbSupported || vertexAmp || (vsResolvedLinked.count > 0 && vsMissingLinked == 0)) && vsHasAirSource) {
+        if ((hasVsVft || icbSupported || vertexAmp || rgb9e5AttrMask != 0u ||
+             (vsResolvedLinked.count > 0 && vsMissingLinked == 0)) && vsHasAirSource) {
             NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
             if (!nm_v2_compile_air_function_ex(st, linkedVs, nil, descriptor.vertexLinkedFunctions,
                                                allowVftDefer, NO, &vsDeferredForVft, error, 1u, nullptr,
-                                               vsPreloaded, NO, icbGaMask, 0u, nullptr, nullptr, nullptr, vsVftBindings, vertexAmp)) {
+                                               vsPreloaded, NO, icbGaMask, 0u, nullptr, nullptr, nullptr, vsVftBindings,
+                                               vertexAmp, NO, rgb9e5AttrMask)) {
                 nm_v2_diag_logf("newRenderPipelineState -> nil (vs linked/icb/amp compile failed vs=%s err=%s)",
                                 vsFn->_name.UTF8String ?: "",
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -53453,12 +53577,13 @@ BOOL nm_v2_mesh_inspect_function_metadata(id<MTLFunction> fnObj, NmAirMeshMetada
 #endif
 }
 
-id<MTLComputePipelineState> nm_v2_mesh_compile_compute_stage(
+static id<MTLComputePipelineState> nm_v2_mesh_compile_compute_stage_vft(
     id<MTLDevice> device,
     id<MTLFunction> fnObj,
     MTLLinkedFunctions *linkedFunctions,
     BOOL meshHasObject,
     NSString *label,
+    const NMV2VftBindingList *vftBindings,
     NSError **error) {
     NMV2DeviceState *st = nm_v2_state(device);
     if (!st || !st->_dev || ![fnObj isKindOfClass:[NMV2Function class]]) {
@@ -53466,20 +53591,40 @@ id<MTLComputePipelineState> nm_v2_mesh_compile_compute_stage(
         return nil;
     }
 #if NM_V2_HAS_AIR_COMPILER
-    NMV2Function *specFn = nm_v2_clone_function_for_compile((NMV2Function *)fnObj);
+    NMV2Function *origFn = (NMV2Function *)fnObj;
+    NMV2Function *specFn = nm_v2_clone_function_for_compile(origFn);
+    const BOOL hasVftBindings = (vftBindings != nullptr && !vftBindings->empty());
     BOOL deferred = NO;
-    if (!nm_v2_compile_air_function_ex(st, specFn, nil, linkedFunctions, NO, NO,
+    if (!nm_v2_compile_air_function_ex(st, specFn, nil, linkedFunctions, !hasVftBindings, NO,
                                        &deferred, error, 1u, nullptr, nil, NO,
-                                       0u, 0u, nullptr, nullptr, nullptr, nullptr,
+                                       0u, 0u, nullptr, nullptr, nullptr, vftBindings,
                                        NO, meshHasObject)) {
         return nil;
+    }
+    if (deferred && !hasVftBindings) {
+        std::vector<uint8_t> linkedHashes;
+        uint32_t missingLinked = 0u;
+        NSArray<NMV2Function *> *resolvedLinked = nm_v2_collect_linked_functions(
+            linkedFunctions, &linkedHashes, &missingLinked,
+            nm_v2_effective_preloaded_libraries(nil, origFn));
+        NMV2ComputePipelineState *shell = [[NMV2ComputePipelineState alloc] init];
+        shell->_device = device;
+        shell->_backendBox = st->_backendBox;
+        shell->_function = origFn;
+        shell->_linkedFunctions = [resolvedLinked copy];
+        shell->_linkedFunctionsDescriptor = linkedFunctions ? [linkedFunctions copy] : nil;
+        shell->_label = label ? [label copy] : nil;
+        shell->_needsVftSpec = YES;
+        shell->_meshHasObject = meshHasObject;
+        shell->_vftSpecCache = [[NSMutableDictionary alloc] initWithCapacity:8];
+        return shell;
     }
     if (meshHasObject) {
         // Prevent CS-TPG-SPEC from recompiling without NM_AIR_FLAG_MESH_HAS_OBJECT.
         specFn->_metallibData = nil;
     }
     return [(NMV2DeviceMethods *)device _newComputePipelineStateWithFunction:specFn
-                                                             linkedFunctions:nil
+                                                             linkedFunctions:linkedFunctions
                                                           preloadedLibraries:nil
                                                                        label:label
                                                            localSizeOverride:nullptr
@@ -53489,13 +53634,24 @@ id<MTLComputePipelineState> nm_v2_mesh_compile_compute_stage(
                                                               uboSpecOffsets:nullptr
                                                                uboSpecValues:nullptr
                                                            fromBinaryArchive:YES
-                                                                 vftBindings:nullptr
+                                                                 vftBindings:vftBindings
                                                                        error:error];
 #else
-    (void)linkedFunctions; (void)meshHasObject; (void)label;
+    (void)linkedFunctions; (void)meshHasObject; (void)label; (void)vftBindings;
     if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"AIR compiler unavailable for mesh/object stages");
     return nil;
 #endif
+}
+
+id<MTLComputePipelineState> nm_v2_mesh_compile_compute_stage(
+    id<MTLDevice> device,
+    id<MTLFunction> fnObj,
+    MTLLinkedFunctions *linkedFunctions,
+    BOOL meshHasObject,
+    NSString *label,
+    NSError **error) {
+    return nm_v2_mesh_compile_compute_stage_vft(device, fnObj, linkedFunctions, meshHasObject,
+                                                label, nullptr, error);
 }
 
 id<MTLFunction> nm_v2_mesh_make_passthrough_vs(

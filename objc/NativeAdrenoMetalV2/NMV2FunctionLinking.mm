@@ -9,11 +9,28 @@
 
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
 
 namespace {
+
+// Distinctive tagged 64-bit gpuResourceID namespace for NMV2VisibleFunctionTable
+// ("VFT1" << 32): strictly outside Adreno 48-bit GPU VAs and Tier-2 tex/smp heap IDs.
+static constexpr uint64_t kNMV2VftResourceIdMask  = 0xFFFFFFFF00000000ULL;
+static constexpr uint64_t kNMV2VftResourceIdMagic = 0x5646543100000000ULL;
+
+struct VftResourceIdTable {
+    std::mutex mu;
+    std::atomic<uint32_t> nextSeq{1u};
+    std::unordered_map<uint64_t, __weak id<MTLVisibleFunctionTable>> byId;
+};
+
+VftResourceIdTable &vft_resource_id_table() {
+    static VftResourceIdTable *s = new VftResourceIdTable();
+    return *s;
+}
 
 struct ArgBufVftEntry {
     uint64_t argBufOffset = 0ULL;
@@ -54,6 +71,49 @@ void append_key_prefix(std::vector<uint8_t> &buf,
 }
 
 } // namespace
+
+uint64_t nm_v2_vft_register_resource_id(id<MTLVisibleFunctionTable> vft) {
+    if (!vft) return 0ULL;
+    auto &tbl = vft_resource_id_table();
+    uint32_t seq = tbl.nextSeq.fetch_add(1u, std::memory_order_relaxed);
+    if (seq == 0u) seq = tbl.nextSeq.fetch_add(1u, std::memory_order_relaxed);
+    const uint64_t resId = kNMV2VftResourceIdMagic | (uint64_t)seq;
+    std::lock_guard<std::mutex> lk(tbl.mu);
+    tbl.byId[resId] = vft;
+    return resId;
+}
+
+void nm_v2_vft_unregister_resource_id(uint64_t resId) {
+    if ((resId & kNMV2VftResourceIdMask) != kNMV2VftResourceIdMagic) return;
+    auto &tbl = vft_resource_id_table();
+    std::lock_guard<std::mutex> lk(tbl.mu);
+    tbl.byId.erase(resId);
+}
+
+void nm_v2_argbuf_vft_scan_tier2(const void *cpuPtr,
+                                 size_t byteLen,
+                                 NMV2VftBindingList &outBindings) {
+    if (!cpuPtr || byteLen < 8u) return;
+    const size_t scanBytes = std::min<size_t>(byteLen, 512u) & ~size_t(7u);
+    const uint8_t *bytes = static_cast<const uint8_t *>(cpuPtr);
+    auto &tbl = vft_resource_id_table();
+    for (size_t off = 0u; off < scanBytes; off += 8u) {
+        uint64_t word = 0ULL;
+        std::memcpy(&word, bytes + off, sizeof(word));
+        if ((word & kNMV2VftResourceIdMask) != kNMV2VftResourceIdMagic) continue;
+        id<MTLVisibleFunctionTable> strongVft = nil;
+        {
+            std::lock_guard<std::mutex> lk(tbl.mu);
+            auto it = tbl.byId.find(word);
+            if (it != tbl.byId.end()) {
+                strongVft = it->second;
+            }
+        }
+        if (strongVft) {
+            nm_v2_vft_merge_slot((uint32_t)(off / 8u), strongVft, outBindings);
+        }
+    }
+}
 
 void nm_v2_argbuf_vft_record(id argBuf,
                              uint64_t argBufOffset,

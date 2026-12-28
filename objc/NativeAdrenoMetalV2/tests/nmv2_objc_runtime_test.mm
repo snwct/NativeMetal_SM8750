@@ -35,6 +35,7 @@
 #import "../NMV2FunctionLinking.h"
 #import "../NMV2IndirectCommandBuffer.h"
 #import "../NMV2ResourceStateCommandEncoder.h"
+#import "../NMV2Metal31Support.h"
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
@@ -7818,6 +7819,91 @@ static void test_metal3_raytracing_accel_and_encoder(id<MTLDevice> dev) {
     }
 }
 
+static void test_metal31_arch_compute_stride_and_atomic_texture(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. MTLArchitecture reporting for A740 / A750 / A830 / X1-85.
+        const uint32_t origChip = nm_v2_host_test_set_chip_id(dev, NM_ADRENO830_CHIP_ID);
+        MTLArchitecture *a830 = dev.architecture;
+        assert(a830 != nil);
+        assert([a830 isKindOfClass:[MTLArchitecture class]]);
+        assert([a830.name isEqualToString:@"adreno_a830"]);
+        MTLArchitecture *a830Copy = [a830 copy];
+        assert([a830Copy isEqual:a830]);
+        assert(a830Copy.hash == a830.hash);
+        assert(dev.architecture == a830); // cached
+
+        (void)nm_v2_host_test_set_chip_id(dev, 0x43051401u);
+        assert([dev.architecture.name isEqualToString:@"adreno_a750"]);
+        (void)nm_v2_host_test_set_chip_id(dev, 0x43050A01u);
+        assert([dev.architecture.name isEqualToString:@"adreno_a740"]);
+        (void)nm_v2_host_test_set_chip_id(dev, 0x43050C01u);
+        assert([dev.architecture.name isEqualToString:@"adreno_x1_85"]);
+        (void)nm_v2_host_test_set_chip_id(dev, origChip);
+
+        // 2. Honest Metal 3.1 capability flags.
+        assert(((BOOL(*)(id, SEL))objc_msgSend)(dev, @selector(supportsAtomicFloat)) == YES);
+        assert(((BOOL(*)(id, SEL))objc_msgSend)(dev, @selector(supportsDynamicAttributeStride)) == YES);
+        assert(((BOOL(*)(id, SEL))objc_msgSend)(dev, @selector(requiresBFloat16Emulation)) == YES);
+        assert(((BOOL(*)(id, SEL))objc_msgSend)(dev, @selector(supportsMemorylessRenderTargets)) == NO);
+
+        // 3. ComputeCommandEncoder Metal 3.1 attributeStride: methods bind cleanly (no SPI stub drop).
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        id<MTLBuffer> b0 = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b1 = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        assert(b0 && b1);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        assert(ce != nil);
+        assert([ce respondsToSelector:@selector(setBuffer:offset:attributeStride:atIndex:)]);
+        assert([ce respondsToSelector:@selector(setBufferOffset:attributeStride:atIndex:)]);
+        assert([ce respondsToSelector:@selector(setBuffers:offsets:attributeStrides:withRange:)]);
+        assert([ce respondsToSelector:@selector(setBytes:length:attributeStride:atIndex:)]);
+        [ce setBuffer:b0 offset:16 attributeStride:MTLAttributeStrideStatic atIndex:0];
+        [ce setBufferOffset:32 attributeStride:64 atIndex:0];
+        id<MTLBuffer> bufs[2] = {b0, b1};
+        NSUInteger offs[2] = {0, 16};
+        NSUInteger strides[2] = {32, MTLAttributeStrideStatic};
+        [ce setBuffers:bufs offsets:offs attributeStrides:strides withRange:NSMakeRange(1, 2)];
+        const uint32_t inlineWord = 0x12345678u;
+        [ce setBytes:&inlineWord length:sizeof(inlineWord) attributeStride:4 atIndex:3];
+        [ce endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+
+        // 4. MTLTextureUsageShaderAtomic disables UBWC on large 1024x1024 Private R32Uint textures.
+        const uint32_t savedChip = nm_v2_host_test_set_chip_id(dev, NM_ADRENO830_CHIP_ID);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                                                      width:1024
+                                                                                     height:1024
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead | kNMV2TextureUsageShaderAtomic;
+        id<MTLTexture> atomicTex = [dev newTextureWithDescriptor:td];
+        assert(atomicTex != nil);
+        const uint16_t atomicLayout = nm_v2_host_test_texture_layout(atomicTex);
+        assert(atomicLayout != NM_LAYOUT_UBWC_4);
+        (void)nm_v2_host_test_set_chip_id(dev, savedChip);
+
+        // 5. Tier-2 direct VFT gpuResourceID scan (Metal 3.1 Object/Mesh/Compute/Render Tier-2 argbuf).
+        MTLVisibleFunctionTableDescriptor *vd = [[MTLVisibleFunctionTableDescriptor alloc] init];
+        vd.functionCount = 2;
+        id<MTLVisibleFunctionTable> vft =
+            ((id<MTLVisibleFunctionTable> (*)(id, SEL, id))objc_msgSend)(
+                dev, @selector(newVisibleFunctionTableWithDescriptor:), vd);
+        assert(vft != nil);
+        const uint64_t vftId = vft.gpuResourceID._impl;
+        assert((vftId >> 32) == 0x56465431ULL);
+        uint64_t rawArgBuf[4] = { 0ULL, vftId, 0xDEADBEEFULL, 0ULL };
+        NMV2VftBindingList scanned;
+        nm_v2_argbuf_vft_scan_tier2(rawArgBuf, sizeof(rawArgBuf), scanned);
+        assert(scanned.size() == 1u && scanned[0].locationIndex == 1u && scanned[0].vft == vft);
+
+        printf("PASS: test_metal31_arch_compute_stride_and_atomic_texture\n");
+    }
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -7895,6 +7981,7 @@ int main() {
         NMV2_RUN_TEST(test_metal3_sparse_textures_buffers_and_resource_state_encoder, dev);
         NMV2_RUN_TEST(test_metal3_mesh_pipeline_and_encoder_state, dev);
         NMV2_RUN_TEST(test_metal3_raytracing_accel_and_encoder, dev);
+        NMV2_RUN_TEST(test_metal31_arch_compute_stride_and_atomic_texture, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

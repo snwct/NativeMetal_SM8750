@@ -35,6 +35,17 @@ struct NMV2VftBinding {
 
 using NMV2VftBindingList = std::vector<NMV2VftBinding>;
 
+// Register/unregister a unique tagged Tier-2 gpuResourceID for a VisibleFunctionTable
+// so Tier-2 direct argument buffers (memcpy(&vft.gpuResourceID, ...)) resolve cleanly
+// across Compute, Render, Object, and Mesh pipelines without requiring MTLArgumentEncoder.
+uint64_t nm_v2_vft_register_resource_id(id<MTLVisibleFunctionTable> vft);
+void nm_v2_vft_unregister_resource_id(uint64_t resId);
+
+// Scan a CPU-mapped Tier-2 argument buffer slice for tagged VFT gpuResourceID handles.
+void nm_v2_argbuf_vft_scan_tier2(const void *cpuPtr,
+                                 size_t byteLen,
+                                 NMV2VftBindingList &outBindings);
+
 // Record or clear a VisibleFunctionTable encoded into an argument buffer at (argBufOffset, fieldId).
 void nm_v2_argbuf_vft_record(id argBuf,
                              uint64_t argBufOffset,

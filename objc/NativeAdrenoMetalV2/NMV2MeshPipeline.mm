@@ -54,6 +54,18 @@ static NSError *nmv2_mesh_make_error(NSString *msg) {
 - (uint32_t)topology { return _meshMeta.topology ? _meshMeta.topology : 3u; }
 - (BOOL)hasObjectStage { return _objectPso != nil; }
 
+- (id<MTLFunctionHandle> _Nullable)functionHandleWithFunction:(id<MTLFunction>)function
+                                                        stage:(MTLRenderStages)stage {
+    if (!function) return nil;
+    if (stage == MTLRenderStageObject && _objectPso) {
+        return [_objectPso functionHandleWithFunction:function];
+    }
+    if (stage == MTLRenderStageMesh && _meshPso) {
+        return [_meshPso functionHandleWithFunction:function];
+    }
+    return nil;
+}
+
 @end
 
 // ============================================================================
