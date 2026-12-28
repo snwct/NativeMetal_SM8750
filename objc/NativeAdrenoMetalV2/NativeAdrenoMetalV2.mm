@@ -170,6 +170,11 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NMV2Metal31Support.h"
 #import "NMV2ResidencySet.h"
 #import "NMV2LogState.h"
+#import "NMV2Metal4Bridge.h"
+#import "NMV2Metal4ArgumentTable.h"
+#import "NMV2Metal4CommandBuffer.h"
+#import "NMV2Metal4CommandQueue.h"
+#import "NMV2Metal4Encoders.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #if __has_include("air_to_nir/le_codec.hpp")
@@ -4111,6 +4116,9 @@ struct NMV2AirInFlightCompile {
 - (void)_dispatchCompletion:(dispatch_block_t)block;
 - (NMV2TransientBO *)_ensurePvtMemBOForTotalBytes:(uint64_t)totalBytes perItem:(uint32_t)perItem perWave:(BOOL)perWave;
 - (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords;
+- (uint32_t)_allocTier2TexSlotBlock:(uint32_t)count;
+- (void)_writeTier2TexSlot:(uint32_t)slot dwords:(const uint32_t[16])dwords;
+- (void)_freeTier2TexSlotBlock:(uint32_t)baseSlot count:(uint32_t)count;
 - (void)_freeTier2TexSlot:(uint32_t)slot;
 - (uint32_t)_allocTier2SmpSlotWithDwords:(const uint32_t[16])dwords;
 - (void)_freeTier2SmpSlot:(uint32_t)slot;
@@ -10204,6 +10212,40 @@ nmv2_ios_root_unlocked:
     }
     return slot;
 }
+- (uint32_t)_allocTier2TexSlotBlock:(uint32_t)count {
+    static constexpr uint32_t kTier2MaxTexSlots = 65536u;
+    if (count == 0u || count >= kTier2MaxTexSlots) return 0u;
+    uint32_t baseSlot = 0u;
+    NMV2_LOCK_RAW(_tier2HeapLock) {
+        if (![self _ensureTier2HeapsLocked]) return 0u;
+        if (_tier2TexNextSlot + count > kTier2MaxTexSlots) return 0u;
+        baseSlot = _tier2TexNextSlot;
+        _tier2TexNextSlot += count;
+        uint32_t nullTex[16]{};
+        (void)nm_pack_null_texture_descriptor_for_chip(
+            _devInfo.chip_id ? _devInfo.chip_id : NM_ADRENO740_CHIP_ID, nullTex);
+        for (uint32_t i = 0u; i < count; ++i) {
+            memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)(baseSlot + i) * 64ULL, nullTex, 64u);
+        }
+        nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                        _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+    }
+    return baseSlot;
+}
+- (void)_writeTier2TexSlot:(uint32_t)slot dwords:(const uint32_t[16])dwords {
+    if (slot == 0u || slot >= 65536u || !dwords) return;
+    NMV2_LOCK_RAW(_tier2HeapLock) {
+        if (_tier2TexHeap.token_id == 0 || !_tier2TexHeap.cpu_ptr) return;
+        memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, dwords, 64u);
+        nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                        _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+    }
+}
+- (void)_freeTier2TexSlotBlock:(uint32_t)baseSlot count:(uint32_t)count {
+    for (uint32_t i = 0u; i < count; ++i) {
+        [self _freeTier2TexSlot:(baseSlot + i)];
+    }
+}
 - (void)_freeTier2TexSlot:(uint32_t)slot {
     if (slot == 0u || slot >= 65536u) return;
     uint64_t submitted = 0ULL, completed = 0ULL;
@@ -16012,12 +16054,17 @@ static BOOL nm_v2_a830_access_texture(NMV2CommandBuffer *cb,
             }
         }
     }
-    if (slot != 0u) return MTLResourceID{(uint64_t)slot};
+    if (slot != 0u) {
+        nm_v2_m4_register_tier2_tex_owner(_device, slot, self);
+        return MTLResourceID{(uint64_t)slot};
+    }
     uint64_t fallbackTok = 0ULL;
     NMV2_LOCK_RAW(_purgeLock) {
         fallbackTok = _backingPurged ? 0ULL : _res.token_id;
     }
-    return MTLResourceID{fallbackTok ? fallbackTok : _globalTraceObjectID};
+    const uint64_t fallbackId = fallbackTok ? fallbackTok : _globalTraceObjectID;
+    nm_v2_m4_register_resource_id(fallbackId, self);
+    return MTLResourceID{fallbackId};
 }
 - (uint64_t)allocationID {
     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.token_id; }
@@ -16125,6 +16172,7 @@ static BOOL nm_v2_a830_access_texture(NMV2CommandBuffer *cb,
         shouldUntrack = YES;
     }
     if (oldSlot != 0u) {
+        nm_v2_m4_unregister_tier2_tex_owner(_device, oldSlot);
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) [st _freeTier2TexSlot:oldSlot];
     }
@@ -16171,7 +16219,10 @@ static BOOL nm_v2_a830_access_texture(NMV2CommandBuffer *cb,
         }
         if (st) {
             if (untrack) [st _untrackVolatileResource:self expectedGen:newGen];
-            if (oldSlot != 0u) [st _freeTier2TexSlot:oldSlot];
+            if (oldSlot != 0u) {
+                nm_v2_m4_unregister_tier2_tex_owner(_device, oldSlot);
+                [st _freeTier2TexSlot:oldSlot];
+            }
         }
         if (toDestroy.token_id != 0) {
             NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
@@ -18164,10 +18215,12 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         _sparseState = nil;
     }
     if (_tier2TexSlot != 0u) {
+        nm_v2_m4_unregister_tier2_tex_owner(_device, _tier2TexSlot);
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) [st _freeTier2TexSlot:_tier2TexSlot];
         _tier2TexSlot = 0u;
     }
+    nm_v2_m4_unregister_resource_id(_globalTraceObjectID);
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
     if (dev) {
         if (!_parentTexture && _plane1Res.token_id != 0 && _plane1Res.token_id != _res.token_id) {
@@ -24917,7 +24970,12 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
             }
         }
     }
-    return MTLResourceID{slot ? (uint64_t)slot : _globalTraceObjectID};
+    if (slot != 0u) {
+        nm_v2_m4_register_tier2_smp_owner(_device, slot, self);
+        return MTLResourceID{(uint64_t)slot};
+    }
+    nm_v2_m4_register_resource_id(_globalTraceObjectID, self);
+    return MTLResourceID{_globalTraceObjectID};
 }
 - (uint64_t)gpuHandle { return [self gpuResourceID]._impl; }
 - (uint64_t)gpuAddress { return 0; }
@@ -24925,10 +24983,12 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (uint64_t)uniqueIdentifier { return _globalTraceObjectID; }
 - (void)dealloc {
     if (_tier2SmpSlot != 0u) {
+        nm_v2_m4_unregister_tier2_smp_owner(_device, _tier2SmpSlot);
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) [st _freeTier2SmpSlot:_tier2SmpSlot];
         _tier2SmpSlot = 0u;
     }
+    nm_v2_m4_unregister_resource_id(_globalTraceObjectID);
 }
 @end
 
@@ -53941,14 +54001,38 @@ static void nm_v2_fill_base_limits(id device);
                                                       sizeHint:0u
                                                      alignHint:0u];
 }
-- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
-    return nmv2_rt_acceleration_structure_sizes((id<MTLDevice>)self, descriptor);
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(id)descriptor {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+    if ([descriptor isKindOfClass:[MTL4AccelerationStructureDescriptor class]]) {
+        MTLAccelerationStructureDescriptor *translated =
+            nmv2_m4_translate_accel_descriptor((id<MTLDevice>)self,
+                                               (MTL4AccelerationStructureDescriptor *)descriptor);
+        return nmv2_rt_acceleration_structure_sizes((id<MTLDevice>)self, translated);
+    }
+#pragma clang diagnostic pop
+    return nmv2_rt_acceleration_structure_sizes(
+        (id<MTLDevice>)self,
+        [descriptor isKindOfClass:[MTLAccelerationStructureDescriptor class]]
+            ? (MTLAccelerationStructureDescriptor *)descriptor : nil);
 }
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
     return nmv2_rt_new_acceleration_structure_with_size((id<MTLDevice>)self, size);
 }
-- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
-    return nmv2_rt_new_acceleration_structure_with_descriptor((id<MTLDevice>)self, descriptor);
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(id)descriptor {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+    if ([descriptor isKindOfClass:[MTL4AccelerationStructureDescriptor class]]) {
+        MTLAccelerationStructureDescriptor *translated =
+            nmv2_m4_translate_accel_descriptor((id<MTLDevice>)self,
+                                               (MTL4AccelerationStructureDescriptor *)descriptor);
+        return nmv2_rt_new_acceleration_structure_with_descriptor((id<MTLDevice>)self, translated);
+    }
+#pragma clang diagnostic pop
+    return nmv2_rt_new_acceleration_structure_with_descriptor(
+        (id<MTLDevice>)self,
+        [descriptor isKindOfClass:[MTLAccelerationStructureDescriptor class]]
+            ? (MTLAccelerationStructureDescriptor *)descriptor : nil);
 }
 - (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithSize:(NSUInteger)size {
     (void)size;
@@ -53967,15 +54051,44 @@ static void nm_v2_fill_base_limits(id device);
 }
 // -newSharedTextureWithDescriptor: / -newSharedTextureWithHandle: are left to _MTLDevice, which builds them on
 // -copyIOSurfaceSharedTextureProperties: and -newTextureWithDescriptor:iosurface:plane: above.
-// `_MTLDevice` answers these with nil; say so once per process.
-- (id)newMTL4CommandQueue {
+// `_MTLDevice` answers unsupported variable rasterization rate maps with nil; say so once per process.
+- (id)newRasterizationRateMapWithDescriptor:(id)descriptor {
+    (void)descriptor;
     NM_V2_NOTE_UNSUPPORTED("");
     return nil;
 }
-- (id)newCommandAllocator {
-    NM_V2_NOTE_UNSUPPORTED("");
-    return nil;
+
+// ============================================================================
+// Metal 4 Thin Factory Entrypoints (Delegated to Modular NMV2Metal4* Modules)
+// ============================================================================
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+- (id<MTL4CommandQueue>)newMTL4CommandQueue {
+    return nmv2_m4_new_command_queue((id<MTLDevice>)self, nil, nil);
 }
+- (id<MTL4CommandQueue>)newMTL4CommandQueueWithDescriptor:(MTL4CommandQueueDescriptor *)descriptor
+                                                    error:(NSError **)error {
+    return nmv2_m4_new_command_queue((id<MTLDevice>)self, descriptor, error);
+}
+- (id<MTL4CommandAllocator>)newCommandAllocator {
+    return nmv2_m4_new_command_allocator((id<MTLDevice>)self, nil, nil);
+}
+- (id<MTL4CommandAllocator>)newCommandAllocatorWithDescriptor:(MTL4CommandAllocatorDescriptor *)descriptor
+                                                        error:(NSError **)error {
+    return nmv2_m4_new_command_allocator((id<MTLDevice>)self, descriptor, error);
+}
+- (id<MTL4CommandBuffer>)newCommandBuffer {
+    return nmv2_m4_new_command_buffer((id<MTLDevice>)self);
+}
+- (id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(MTL4ArgumentTableDescriptor *)descriptor
+                                                  error:(NSError **)error {
+    return nmv2_m4_new_argument_table((id<MTLDevice>)self, descriptor, error);
+}
+- (id<MTLTextureViewPool>)newTextureViewPoolWithDescriptor:(MTLResourceViewPoolDescriptor *)descriptor
+                                                     error:(NSError **)error {
+    return nmv2_m4_new_texture_view_pool((id<MTLDevice>)self, descriptor, error);
+}
+#pragma clang diagnostic pop
 
 // A library of this device as an MTLDynamicLibrary, so clients can pass it in preloadedLibraries /
 // insertLibraries / MTLCompileOptions.libraries; its functions are linked by air-to-nir at pipeline
@@ -54052,6 +54165,83 @@ BOOL nm_v2_cb_emit_full_barrier(id<MTLCommandBuffer> cbObj) {
     NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cbObj;
     if (!cb->_batch) return NO;
     return nm_v2_batch_barrier(cb->_batch, 4u, 1u) == NM_V2_OK;
+}
+
+// ============================================================================
+// Narrow Metal 4 C Bridge Functions (NMV2Metal4Bridge.h)
+// ============================================================================
+
+id<MTLBuffer> _Nullable nm_v2_m4_lookup_buffer_for_gpu_va(
+    id<MTLDevice> device,
+    uint64_t gpuVa,
+    uint64_t * _Nullable outOffset) {
+    if (outOffset) *outOffset = 0ULL;
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (!st || gpuVa == 0ULL) return nil;
+    NMV2Buffer *found = nil;
+    uint64_t foundOff = 0ULL;
+    os_unfair_lock_lock(&st->_bufVaMapLock);
+    auto vit = st->_bufVaMap.upper_bound(gpuVa);
+    while (vit != st->_bufVaMap.begin()) {
+        --vit;
+        if (gpuVa >= vit->first && gpuVa < vit->second.endVa && vit->second.res.token_id != 0ULL) {
+            NMV2Buffer *cand = vit->second.owner;
+            if (!cand) continue;
+            found = cand;
+            foundOff = gpuVa - vit->first;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&st->_bufVaMapLock);
+    if (found && outOffset) *outOffset = foundOff;
+    return found;
+}
+
+BOOL nm_v2_m4_pack_texture_descriptor(id<MTLTexture> tex, uint32_t *outDwords) {
+    if (!outDwords || ![(id)tex isKindOfClass:[NMV2Texture class]]) return NO;
+    return [(NMV2Texture *)tex _packA740Descriptor:outDwords];
+}
+
+uint32_t nm_v2_m4_alloc_tier2_tex_slot_block(id<MTLDevice> device, uint32_t count) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    return st ? [st _allocTier2TexSlotBlock:count] : 0u;
+}
+
+void nm_v2_m4_write_tier2_tex_slot(id<MTLDevice> device, uint32_t slot, const uint32_t *dwords) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (st) [st _writeTier2TexSlot:slot dwords:dwords];
+}
+
+void nm_v2_m4_free_tier2_tex_slot_block(id<MTLDevice> device, uint32_t baseSlot, uint32_t count) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (st) [st _freeTier2TexSlotBlock:baseSlot count:count];
+}
+
+uint64_t nm_v2_m4_timestamp_frequency(id<MTLDevice> device) {
+    (void)device;
+    // Adreno CP_ALWAYS_ON_COUNTER ticks at 19.2 MHz on Snapdragon 8 Gen 2/3/Elite (A740/A750/A830).
+    return 19200000ULL;
+}
+
+BOOL nm_v2_m4_cb_emit_raw_timestamp(id<MTLCommandBuffer> cb,
+                                    id<MTLBuffer> buffer,
+                                    uint64_t offset,
+                                    BOOL withBarrier) {
+    return nm_v2_cb_write_timestamp_buffer(cb, buffer, offset, withBarrier);
+}
+
+BOOL nm_v2_m4_cb_emit_barrier(id<MTLCommandBuffer> cb) {
+    return nm_v2_cb_emit_full_barrier(cb);
+}
+
+void nm_v2_m4_cb_record_error(id<MTLCommandBuffer> cbObj, NSString *message) {
+    if (![cbObj isKindOfClass:[NMV2CommandBuffer class]]) return;
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cbObj;
+    NMV2_LOCK(cb) {
+        if (!cb->_error) {
+            cb->_error = nm_make_error(NM_V2_ERR_BACKEND, message ?: @"Metal 4 command buffer error");
+        }
+    }
 }
 
 BOOL nm_v2_cb_append_sparse_action(

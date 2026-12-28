@@ -526,6 +526,10 @@ def compile_cpp_and_objc(
     units.append((objc_dir / "NMV2Metal31Support.mm", obj_dir / "NMV2Metal31Support.o", objc_flags))
     units.append((objc_dir / "NMV2ResidencySet.mm", obj_dir / "NMV2ResidencySet.o", objc_flags))
     units.append((objc_dir / "NMV2LogState.mm", obj_dir / "NMV2LogState.o", objc_flags))
+    units.append((objc_dir / "NMV2Metal4ArgumentTable.mm", obj_dir / "NMV2Metal4ArgumentTable.o", objc_flags))
+    units.append((objc_dir / "NMV2Metal4CommandBuffer.mm", obj_dir / "NMV2Metal4CommandBuffer.o", objc_flags))
+    units.append((objc_dir / "NMV2Metal4CommandQueue.mm", obj_dir / "NMV2Metal4CommandQueue.o", objc_flags))
+    units.append((objc_dir / "NMV2Metal4Encoders.mm", obj_dir / "NMV2Metal4Encoders.o", objc_flags))
     units.append((objc_dir / "NativeAdrenoMetalV2.mm", obj_dir / "NativeAdrenoMetalV2.o", objc_flags))
 
     def _compile_one(item: tuple[Path, Path, list[str]]) -> Path:

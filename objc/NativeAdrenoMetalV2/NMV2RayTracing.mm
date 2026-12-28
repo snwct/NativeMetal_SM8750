@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "NMV2RayTracing.h"
+#import "NMV2Metal4Bridge.h"
 #import "NMV2CounterSampleBuffer.h"
 #import "NMV2MeshPipeline.h"
 
@@ -1065,7 +1066,13 @@ static NMV2RayTracingContext *nmv2_rt_context_for_device(id<MTLDevice> device) {
 }
 
 - (MTLResourceID)gpuResourceID {
-    return MTLResourceID{_backingBuffer ? _backingBuffer.gpuAddress : 0ULL};
+    const uint64_t va = _backingBuffer ? _backingBuffer.gpuAddress : 0ULL;
+    if (va != 0ULL) nm_v2_m4_register_resource_id(va, self);
+    return MTLResourceID{va};
+}
+- (void)dealloc {
+    const uint64_t va = _backingBuffer ? _backingBuffer.gpuAddress : 0ULL;
+    if (va != 0ULL) nm_v2_m4_unregister_resource_id(va);
 }
 - (uint64_t)uniqueIdentifier {
     return _backingBuffer ? _backingBuffer.gpuAddress : 0ULL;

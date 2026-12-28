@@ -154,6 +154,10 @@ def main() -> int:
             objc_dir / "NMV2Metal31Support.mm",
             objc_dir / "NMV2ResidencySet.mm",
             objc_dir / "NMV2LogState.mm",
+            objc_dir / "NMV2Metal4ArgumentTable.mm",
+            objc_dir / "NMV2Metal4CommandBuffer.mm",
+            objc_dir / "NMV2Metal4CommandQueue.mm",
+            objc_dir / "NMV2Metal4Encoders.mm",
             objc_dir / "NativeAdrenoMetalV2.mm",
             objc_dir / "tests/nmv2_objc_runtime_test.mm",
         ):

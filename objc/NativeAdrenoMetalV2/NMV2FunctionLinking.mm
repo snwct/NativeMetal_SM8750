@@ -3,6 +3,7 @@
 // argument-buffer VFT side-table tracking, and BinaryArchive Metal 3 key codecs.
 
 #import "NMV2FunctionLinking.h"
+#import "NMV2Metal4Bridge.h"
 #import "NMV2BinaryArchiveCodec.h"
 
 #include "air_to_nir/le_codec.hpp"
@@ -80,11 +81,13 @@ uint64_t nm_v2_vft_register_resource_id(id<MTLVisibleFunctionTable> vft) {
     const uint64_t resId = kNMV2VftResourceIdMagic | (uint64_t)seq;
     std::lock_guard<std::mutex> lk(tbl.mu);
     tbl.byId[resId] = vft;
+    nm_v2_m4_register_resource_id(resId, vft);
     return resId;
 }
 
 void nm_v2_vft_unregister_resource_id(uint64_t resId) {
     if ((resId & kNMV2VftResourceIdMask) != kNMV2VftResourceIdMagic) return;
+    nm_v2_m4_unregister_resource_id(resId);
     auto &tbl = vft_resource_id_table();
     std::lock_guard<std::mutex> lk(tbl.mu);
     tbl.byId.erase(resId);
