@@ -851,6 +851,10 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
     put_u32(buf, req->global_addr_buffer_mask);
+    if (req->rgb9e5_vtx_attr_mask != 0u) {
+        put_u32(buf, 0x52474239u);
+        put_u32(buf, req->rgb9e5_vtx_attr_mask);
+    }
     if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {
         return NM_AIR_ERR_INVALID_ARGUMENT;
     }

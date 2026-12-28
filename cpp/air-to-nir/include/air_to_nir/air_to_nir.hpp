@@ -57,6 +57,7 @@ struct LoweringOptions {
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
     uint32_t global_addr_buffer_mask = 0u;
+    uint32_t rgb9e5_vtx_attr_mask = 0u;
     struct UboScalarSpec {
         uint32_t slot = 0u;
         uint32_t byte_offset = 0u;

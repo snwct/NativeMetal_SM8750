@@ -2232,6 +2232,7 @@ static NmAirStatus nm_air_compile_impl(NmAirCompiler *compiler,
                : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_2) ? 2u : 1u));
     for (int i = 0; i < 3; ++i) lopts.local_size_override[i] = req->local_size_override[i];
     lopts.global_addr_buffer_mask = req->global_addr_buffer_mask;
+    lopts.rgb9e5_vtx_attr_mask = req->rgb9e5_vtx_attr_mask;
     if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {
         out_shader->error_detail_utf8 = dup_string("ubo_spec_count exceeds NM_AIR_MAX_UBO_DIV_SPECS");
         return NM_AIR_ERR_INVALID_ARGUMENT;

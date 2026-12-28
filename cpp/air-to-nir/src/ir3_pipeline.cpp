@@ -3617,9 +3617,15 @@ bool opt_loop_strength_reduction(nir_shader *nir) {
                     } else {
                         if (new_phi_count >= 2u) continue;
                         b.cursor = nir_after_block_before_jump(pre_blk);
-                        nir_def *base = c.off_def ? nir_iadd(&b, c.init_def, c.off_def) : c.init_def;
-                        nir_def *acc_init = nir_imul(&b, base, c.stride_def);
-                        nir_def *acc_step = nir_imul(&b, c.step_def, c.stride_def);
+                        auto as_s32 = [&](nir_def *d) -> nir_def * {
+                            return (d->num_components == 1u) ? d : nir_channel(&b, d, 0);
+                        };
+                        nir_def *init_s = as_s32(c.init_def);
+                        nir_def *stride_s = as_s32(c.stride_def);
+                        nir_def *step_s = as_s32(c.step_def);
+                        nir_def *base = c.off_def ? nir_iadd(&b, init_s, as_s32(c.off_def)) : init_s;
+                        nir_def *acc_init = nir_imul(&b, base, stride_s);
+                        nir_def *acc_step = nir_imul(&b, step_s, stride_s);
 
                         nir_phi_instr *acc_phi = nir_phi_instr_create(nir);
                         nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
@@ -11257,7 +11263,7 @@ bool lower_float_atomics_to_cas(nir_shader *nir) {
                     struct _nir_image_atomic_indices ridx{};
                     ridx.image_dim = nir_intrinsic_image_dim(intr);
                     ridx.image_array = nir_intrinsic_image_array(intr);
-                    ridx.format = nir_intrinsic_format(intr);
+                    ridx.format = PIPE_FORMAT_R32_UINT;
                     ridx.access = nir_intrinsic_access(intr);
                     ridx.atomic_op = nir_atomic_op_ior;
                     init_u32 = _nir_build_image_atomic(&b, 32, img, coord, sample,
@@ -11272,7 +11278,7 @@ bool lower_float_atomics_to_cas(nir_shader *nir) {
                     struct _nir_bindless_image_atomic_indices ridx{};
                     ridx.image_dim = nir_intrinsic_image_dim(intr);
                     ridx.image_array = nir_intrinsic_image_array(intr);
-                    ridx.format = nir_intrinsic_format(intr);
+                    ridx.format = PIPE_FORMAT_R32_UINT;
                     ridx.access = nir_intrinsic_access(intr);
                     ridx.atomic_op = nir_atomic_op_ior;
                     init_u32 = _nir_build_bindless_image_atomic(&b, 32, img, coord, sample,
@@ -11357,7 +11363,7 @@ bool lower_float_atomics_to_cas(nir_shader *nir) {
                         struct _nir_image_atomic_swap_indices sw_idx{};
                         sw_idx.image_dim = nir_intrinsic_image_dim(intr);
                         sw_idx.image_array = nir_intrinsic_image_array(intr);
-                        sw_idx.format = nir_intrinsic_format(intr);
+                        sw_idx.format = PIPE_FORMAT_R32_UINT;
                         sw_idx.access = nir_intrinsic_access(intr);
                         sw_idx.atomic_op = nir_atomic_op_cmpxchg;
                         prev_u32 = _nir_build_image_atomic_swap(
@@ -11369,7 +11375,7 @@ bool lower_float_atomics_to_cas(nir_shader *nir) {
                         struct _nir_bindless_image_atomic_swap_indices sw_idx{};
                         sw_idx.image_dim = nir_intrinsic_image_dim(intr);
                         sw_idx.image_array = nir_intrinsic_image_array(intr);
-                        sw_idx.format = nir_intrinsic_format(intr);
+                        sw_idx.format = PIPE_FORMAT_R32_UINT;
                         sw_idx.access = nir_intrinsic_access(intr);
                         sw_idx.atomic_op = nir_atomic_op_cmpxchg;
                         prev_u32 = _nir_build_bindless_image_atomic_swap(
@@ -11827,6 +11833,7 @@ static LoweringResult compile_built_nir_to_ir3(struct ir3_compiler *compiler,
     const bool hw_supports_double_wave = compiler->info->props.supports_double_threadsize;
     struct ir3_shader_options sh_opts{};
     if (!hw_supports_double_wave ||
+        res.meta.uses_simdgroup_matrix ||
         (entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
         (s_small_tpg_single && tpg_total >= 1ULL && tpg_total <= 64ULL)) {
         // Force single wavesize (64) on Gen8 GPUs without double-threadsize waves (e.g. Adreno 830

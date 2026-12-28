@@ -335,6 +335,9 @@ typedef struct NmAirCompileRequest {
     /* Bitmask of compute [[buffer(0..30)]] slots lowered as 64-bit GlobalAddr via VA table (zero-init safe). */
     uint32_t                         global_addr_buffer_mask;
 
+    /* Bitmask of VS [[attribute(0..30)]] slots using MTLVertexFormatFloatRGB9E5 (software unpacked from raw u32). */
+    uint32_t                         rgb9e5_vtx_attr_mask;
+
     /* Optional runtime UBO scalar specialization for integer divisor elimination (zero-init safe). */
     uint32_t                         ubo_spec_count;
     uint32_t                         ubo_spec_slots[NM_AIR_MAX_UBO_DIV_SPECS];
