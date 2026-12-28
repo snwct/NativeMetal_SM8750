@@ -7977,10 +7977,26 @@ static bool test_v39_tier2_bindless_slot_bounds_clamp(ir3_compiler *ir3) {
                                 res.nir_text.find("4096") != std::string::npos);
     const bool has_base2_sam = (res.disasm_text.find("sam.s2en") != std::string::npos &&
                                 res.disasm_text.find("base2") != std::string::npos);
-    if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || !has_tex_clamp || !has_smp_clamp || !has_base2_sam) {
+    // Wave-1 P2 safety invariant: dynamic Tier-2 bindless handles (desc_set=2/3) must NEVER
+    // be tagged with ACCESS_CAN_SPECULATE.
+    bool bad_tier2_spec = false;
+    {
+        size_t pos = 0;
+        while ((pos = res.nir_text.find("@bindless_resource_ir3", pos)) != std::string::npos) {
+            const size_t eol = res.nir_text.find('\n', pos);
+            const std::string line = res.nir_text.substr(pos, (eol == std::string::npos) ? std::string::npos : (eol - pos));
+            if ((line.find("desc_set=2") != std::string::npos || line.find("desc_set=3") != std::string::npos) &&
+                line.find("can_speculate") != std::string::npos) {
+                bad_tier2_spec = true;
+                break;
+            }
+            pos += 22;
+        }
+    }
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || !has_tex_clamp || !has_smp_clamp || !has_base2_sam || bad_tier2_spec) {
         std::fprintf(stderr,
-                     "[FAIL] v39 tier2 bindless slot bounds clamp failed: st=%d err=%s tex_clamp=%d smp_clamp=%d base2_sam=%d\nNIR:\n%s\nIR3:\n%s\n",
-                     res.status, res.error_detail.c_str(), (int)has_tex_clamp, (int)has_smp_clamp, (int)has_base2_sam,
+                     "[FAIL] v39 tier2 bindless slot bounds clamp failed: st=%d err=%s tex_clamp=%d smp_clamp=%d base2_sam=%d bad_spec=%d\nNIR:\n%s\nIR3:\n%s\n",
+                     res.status, res.error_detail.c_str(), (int)has_tex_clamp, (int)has_smp_clamp, (int)has_base2_sam, (int)bad_tier2_spec,
                      res.nir_text.c_str(), res.disasm_text.c_str());
         return false;
     }
@@ -8254,8 +8270,8 @@ static bool test_v122_vs_vertex_input_float_vs_int_reflection(ir3_compiler *ir3)
         return false;
     }
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strstr(rev, "air-to-nir-v126-") == nullptr) {
-        std::fprintf(stderr, "[FAIL] v122 expected compiler revision tag air-to-nir-v126-*, got %s\n",
+    if (!rev || std::strstr(rev, "air-to-nir-v127-") == nullptr) {
+        std::fprintf(stderr, "[FAIL] v122 expected compiler revision tag air-to-nir-v127-*, got %s\n",
                      rev ? rev : "(null)");
         return false;
     }
@@ -10677,6 +10693,108 @@ int main() {
     if (!test_r2_qa_fixes_local_log_fmt_and_global_addr_alloca_and_simd_neginf(ir3)) ++failures;
     if (!test_m4_tensor_and_matmul2d_ir3(ir3)) ++failures;
     if (!test_r3_global_addr_spill_phi_localptr_null_check(ir3)) ++failures;
+
+    // 15. Wave-1 P1/P2: A830 Gen7+ delay_slots (2/5/1) + ACCESS_CAN_SPECULATE early_preamble
+    {
+        struct fd_dev_id dev_id830{};
+        dev_id830.chip_id = NM_AIR_CHIP_ADRENO_830;
+        struct fd_dev_info info830 = fd_dev_info(&dev_id830);
+        info830.props.has_early_preamble = true;
+        struct ir3_compiler_options c_opts{};
+        c_opts.disable_cache = true;
+        c_opts.push_ubo_with_preamble = true;
+        c_opts.bindless_fb_read_descriptor = -1;
+        c_opts.bindless_fb_read_slot = -1;
+        c_opts.storage_16bit = info830.props.storage_16bit;
+        c_opts.storage_8bit = false;
+        c_opts.uche_trap_base = 0x0001fffffffff000ull;
+
+        struct ir3_compiler *ir3_a830 = ir3_compiler_create(nullptr, &dev_id830, &info830, &c_opts);
+        struct fd_dev_info info830_noep = info830;
+        info830_noep.props.has_early_preamble = false;
+        struct ir3_compiler *ir3_a830_noep = ir3_compiler_create(nullptr, &dev_id830, &info830_noep, &c_opts);
+
+        bool w1_ok = (ir3_a830 != nullptr && ir3_a830_noep != nullptr);
+        if (w1_ok && !(ir3_a830->delay_slots.alu_to_alu == 3u &&
+                       ir3_a830->delay_slots.non_alu == 6u &&
+                       ir3_a830->delay_slots.cat3_src2_read == 2u)) {
+            std::fprintf(stderr, "[FAIL] v127 A830 expected delay_slots=(3,6,2), got (%u,%u,%u)\n",
+                         ir3_a830->delay_slots.alu_to_alu,
+                         ir3_a830->delay_slots.non_alu,
+                         ir3_a830->delay_slots.cat3_src2_read);
+            w1_ok = false;
+        }
+        if (w1_ok) {
+            // Static bindless UBO + SSBO compute kernel: must emit `1 early-preamble` on A830,
+            // and `0 early-preamble` when has_early_preamble=false (NM_AIR_DISABLE_EARLY_PREAMBLE=1).
+            ModBuilder mb;
+            const uint32_t tv = mb.t_void();
+            const uint32_t ti32 = mb.t_int(32);
+            const uint32_t tf32 = mb.t_float();
+            const uint32_t tv4f = mb.t_vec(tf32, 4);
+            const uint32_t tp_ubo = mb.t_ptr(tv4f, 2);
+            const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+            const uint32_t fidx = mb.add_func("v127_a830_early_preamble_cs",
+                                              mb.t_fn(tv, {tp_ubo, tp_dev, tp_dev, ti32}), false);
+            const uint32_t c0 = mb.add_const_int(ti32, 0);
+            mb.begin_func_body(fidx, 1);
+            const auto &a = mb.mod.functions[fidx].arg_value_ids;
+            AirInst uld{}; uld.kind = InstKind::Load; uld.type_id = tv4f; uld.operands = {a[0]}; uld.alignment = 16;
+            const uint32_t uv = mb.emit(fidx, 0, uld);
+            AirInst ux{}; ux.kind = InstKind::ExtractElement; ux.type_id = tf32; ux.operands = {uv, c0};
+            const uint32_t k0 = mb.emit(fidx, 0, ux);
+            AirInst gi{}; gi.kind = InstKind::Gep; gi.type_id = tp_dev; gi.aux_type_id = tf32; gi.operands = {a[1], a[3]};
+            const uint32_t pi = mb.emit(fidx, 0, gi);
+            AirInst li{}; li.kind = InstKind::Load; li.type_id = tf32; li.operands = {pi}; li.alignment = 4;
+            const uint32_t xv = mb.emit(fidx, 0, li);
+            AirInst fadd{}; fadd.kind = InstKind::BinOp; fadd.type_id = tf32; fadd.opcode = 0; fadd.operands = {xv, k0};
+            const uint32_t yv = mb.emit(fidx, 0, fadd);
+            AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf32; go.operands = {a[2], a[3]};
+            const uint32_t po = mb.emit(fidx, 0, go);
+            AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, yv}; st.alignment = 4;
+            mb.emit(fidx, 0, st, false);
+            AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+            mb.emit(fidx, 0, ret, false);
+
+            AirEntryPointMeta ep{};
+            ep.stage = AirStage::Compute;
+            ep.func_val_id = mb.mod.functions[fidx].value_id;
+            ep.func_name = "v127_a830_early_preamble_cs";
+            ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+            AirArgMeta b0 = make_buf_arg(0, 0, 2, 16, 16); b0.access = NM_AIR_ACCESS_READ;
+            AirArgMeta b1 = make_buf_arg(1, 1, 1, 0, 4);   b1.access = NM_AIR_ACCESS_READ;
+            AirArgMeta b2 = make_buf_arg(2, 2, 1, 0, 4);   b2.access = NM_AIR_ACCESS_WRITE;
+            ep.inputs = {
+                b0,
+                b1,
+                b2,
+                make_sys_arg(3, AirArgKind::ThreadPosInGrid),
+            };
+            LoweringOptions opts{};
+            opts.bindless = true;
+            opts.capture_disasm = true;
+            opts.capture_nir = true;
+
+            LoweringResult r_ep = compile_air_entry_to_ir3(ir3_a830, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+            LoweringResult r_noep = compile_air_entry_to_ir3(ir3_a830_noep, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+            if (r_ep.status != NM_AIR_OK || r_noep.status != NM_AIR_OK ||
+                (r_ep.reflection.flags & NM_AIR_REFL_EARLY_PREAMBLE) == 0u ||
+                r_ep.disasm_text.find("1 early-preamble") == std::string::npos ||
+                (r_noep.reflection.flags & NM_AIR_REFL_EARLY_PREAMBLE) != 0u) {
+                std::fprintf(stderr,
+                             "[FAIL] v127 early_preamble check failed: ep_st=%d ep_flags=0x%x noep_flags=0x%x\nDISASM:\n%s\n",
+                             r_ep.status, r_ep.reflection.flags, r_noep.reflection.flags, r_ep.disasm_text.c_str());
+                w1_ok = false;
+            }
+        }
+        if (ir3_a830) ir3_compiler_destroy(ir3_a830);
+        if (ir3_a830_noep) ir3_compiler_destroy(ir3_a830_noep);
+        if (w1_ok) {
+            std::printf("[PASS] v127_a830_delay_slots_and_early_preamble: delay=(3,6,2), 1 early-preamble active & opt-out works\n");
+        } else {
+            ++failures;
+        }
+    }
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

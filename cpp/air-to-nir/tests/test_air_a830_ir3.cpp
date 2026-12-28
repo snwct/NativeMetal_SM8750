@@ -421,6 +421,16 @@ bool test_live_compute_ubo_ssbo_fp16(ChipCompiler &c740, ChipCompiler &c750, Chi
             if (!check((res.reflection.flags & NM_AIR_REFL_DOUBLE_THREADSIZE) == 0u,
                        "A830 compute MUST NOT set DOUBLE_THREADSIZE")) return false;
             if (!check(res.reflection.subgroup_size == 64u, "A830 compute subgroup_size == 64")) return false;
+            if (!check((res.reflection.flags & NM_AIR_REFL_EARLY_PREAMBLE) != 0u,
+                       "A830 compute UBO+SSBO activates early_preamble")) {
+                std::fprintf(stderr, "  disasm:\n%s\n", res.disasm_text.c_str());
+                return false;
+            }
+            if (!check(res.disasm_text.find("1 early-preamble") != std::string::npos,
+                       "A830 compute UBO+SSBO disasm reports 1 early-preamble")) {
+                std::fprintf(stderr, "  disasm:\n%s\n", res.disasm_text.c_str());
+                return false;
+            }
             if (!check(dump_bin_if_requested(dump_dir, "a830_compute_ubo_ssbo_fp16.ir3.bin", res.ir3_bytes),
                        "dump a830_compute_ubo_ssbo_fp16.ir3.bin")) return false;
             std::printf("[PASS] A830 live compute (UBO+SSBO+FP16): bytes=%zu dwords=%u full_r=%u half_r=%u constlen=%u waves=%u subgrp=%u early_pre=%u\n",

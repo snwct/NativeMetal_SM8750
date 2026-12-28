@@ -6810,7 +6810,100 @@ bool has_illegal_8bit_or_unaligned_ssbo(const nir_shader *nir, std::string &deta
 // or `ACCESS_NON_UNIFORM` is set in NIR. Without it, Adreno A7xx executes `.uniform.base2`
 // fetches using a single lane's descriptor index (including stale GPR contents from inactive lanes
 // inside divergent control flow), causing out-of-bounds descriptor table reads / SMMU faults.
-void mark_nonuniform_bindless_accesses(nir_shader *nir) {
+// Tag statically in-bounds, hardware-bounds-checked descriptor intrinsics with
+// ACCESS_CAN_SPECULATE so Mesa's ir3_nir_analyze_ubo_ranges(), ir3_nir_opt_prefetch_descriptors(),
+// and ir3_nir_is_preamble_speculatable() can legally enable hardware early_preamble on Gen7+/Gen8.
+//
+// Safety invariant (SMMU fault freedom even with 0 active shader invocations):
+//   - Only static compile-time descriptor slots in stage descriptor sets 0/1 (which NativeMetal
+//     allocates up to maxSlot+1 and zero-fills unbound slots as valid null descriptors) are tagged.
+//   - Dynamic descriptor handles (e.g. Tier-2 argument buffer sets 2/3, dynamic LOD slots) and
+//     non-uniform handles are NEVER tagged.
+//   - Raw 64-bit pointer accesses (`load_global*`), stores, and atomics are NEVER touched here.
+void mark_speculatable_descriptor_intrinsics(nir_shader *nir) {
+    static const bool s_disabled = []() {
+        const char *e = std::getenv("NM_AIR_NO_DESC_SPECULATE");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    if (s_disabled) return;
+
+    auto is_static_speculatable_desc_handle = [](const nir_src &src) -> bool {
+        if (nir_src_is_const(src)) return true;
+        if (!src.ssa) return false;
+        nir_instr *ins = nir_def_instr(src.ssa);
+        if (!ins || ins->type != nir_instr_type_intrinsic) return false;
+        const nir_intrinsic_instr *bi = nir_instr_as_intrinsic(ins);
+        if (bi->intrinsic != nir_intrinsic_bindless_resource_ir3) return false;
+        const unsigned bacc = static_cast<unsigned>(nir_intrinsic_access(bi));
+        return nir_src_is_const(bi->src[0]) &&
+               nir_intrinsic_desc_set(bi) <= 1u &&
+               (bacc & ACCESS_NON_UNIFORM) == 0u &&
+               (bacc & ACCESS_CAN_SPECULATE) != 0u;
+    };
+
+    // Pass 1: tag static stage bindless_resource_ir3 handles (sets 0/1, const slot, uniform).
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_bindless_resource_ir3) continue;
+                const unsigned acc = static_cast<unsigned>(nir_intrinsic_access(intr));
+                if ((acc & ACCESS_NON_UNIFORM) != 0u) continue;
+                if (nir_src_is_const(intr->src[0]) && nir_intrinsic_desc_set(intr) <= 1u) {
+                    nir_intrinsic_set_access(
+                        intr,
+                        static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_SPECULATE));
+                }
+            }
+        }
+    }
+
+    // Pass 2: tag hardware-bounds-checked / metadata-only descriptor reads backed by static handles.
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (!nir_intrinsic_has_access(intr)) continue;
+                const unsigned acc = static_cast<unsigned>(nir_intrinsic_access(intr));
+                if ((acc & (ACCESS_NON_UNIFORM | ACCESS_CAN_SPECULATE)) != 0u) continue;
+
+                bool can_spec = false;
+                switch (intr->intrinsic) {
+                    case nir_intrinsic_load_ubo:
+                    case nir_intrinsic_load_ubo_vec4:
+                    case nir_intrinsic_get_ssbo_size:
+                    case nir_intrinsic_bindless_image_size:
+                    case nir_intrinsic_bindless_image_levels:
+                    case nir_intrinsic_bindless_image_samples:
+                    case nir_intrinsic_image_size:
+                    case nir_intrinsic_image_levels:
+                    case nir_intrinsic_image_samples:
+                        can_spec = is_static_speculatable_desc_handle(intr->src[0]);
+                        break;
+                    case nir_intrinsic_load_ssbo:
+                    case nir_intrinsic_load_ssbo_ir3:
+                    case nir_intrinsic_bindless_image_load:
+                    case nir_intrinsic_image_load:
+                        can_spec = ((acc & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
+                                    (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) &&
+                                   is_static_speculatable_desc_handle(intr->src[0]);
+                        break;
+                    default:
+                        break;
+                }
+                if (can_spec) {
+                    nir_intrinsic_set_access(
+                        intr,
+                        static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_SPECULATE));
+                }
+            }
+        }
+    }
+}
+
+void mark_nonuniform_bindless_accesses(nir_shader *nir, bool mark_speculatable = true) {
     for (int iter = 0; iter < 4; ++iter) {
         nir_divergence_analysis(nir);
         bool changed = false;
@@ -6880,6 +6973,9 @@ void mark_nonuniform_bindless_accesses(nir_shader *nir) {
             }
         }
         if (!changed) break;
+    }
+    if (mark_speculatable) {
+        mark_speculatable_descriptor_intrinsics(nir);
     }
 }
 
@@ -11515,7 +11611,7 @@ static LoweringResult compile_built_nir_to_ir3(struct ir3_compiler *compiler,
         opt_sink_loop_sfu_into_if(s);
         lower_float_atomics_to_cas(s);
         lower_ssbo_sub16_and_unaligned(s);
-        mark_nonuniform_bindless_accesses(s);
+        mark_nonuniform_bindless_accesses(s, /*mark_speculatable=*/false);
         if (!legacy_v34_mode() && compiler->gen < 8u) {
             widen_fp16_div_for_ftz(s);
             promote_fp16_subnormal_chains(s);
