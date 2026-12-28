@@ -1,0 +1,61 @@
+From: snwct <108687061+snwct@users.noreply.github.com>
+Subject: [PATCH] ir3/ra_predicates: guard live-in reloaded defs for SSA dominance
+
+SPDX-License-Identifier: MIT
+
+In ir3_ra_predicates.c:init_block_liveness(), live-out predicate defs are
+intersected across visited predecessors by comparing only `live_def->def`
+(the pre-RA original def), ignoring `live_def->reloaded_def` (the cloned
+rematerialization inserted in a predecessor). When predecessor 0 reloaded
+predicate `D` into a local clone `R0` and another predecessor holds `D` via
+a different clone `R1` (or original `D`, or an unvisited loop back-edge),
+`init_block_liveness()` propagates `reloaded_def = R0` into the merge block
+even though `R0->instr->block` does not dominate the merge block.
+
+Subsequent uses in the merge block rewrite `src->def = R0`, failing
+`ir3_validate` (`ir3_block_dominates(src->instr->block, ctx->current_block)`)
+on complex compute kernels with predicate register pressure (e.g., ggml-metal
+quantized FlashAttention kernels).
+
+Require `reloaded_def` to match across predecessors and drop any live-in
+entry whose active SSA def (`get_def(cur_def)`) does not dominate `block`,
+so `ra_block()` safely rematerializes the original dominating predicate def
+locally in `block`.
+
+--- a/src/freedreno/ir3/ir3_ra_predicates.c
++++ b/src/freedreno/ir3/ir3_ra_predicates.c
+@@ -469,9 +469,10 @@
+              */
+             if (BITSET_TEST(live_in, pred_def->def->name))
+                *cur_def = *pred_def;
+-         } else if (cur_def->def != pred_def->def) {
+-            /* Different predecessors have different live-out defs in reg so we
+-             * cannot use it as live-in.
++         } else if (cur_def->def != pred_def->def ||
++                    cur_def->reloaded_def != pred_def->reloaded_def) {
++            /* Different predecessors have different live-out defs (or distinct
++             * reloaded clones) in reg so we cannot use it as live-in.
+              */
+             cur_def->def = NULL;
+             cur_def->reloaded_def = NULL;
+@@ -479,6 +480,20 @@
+       }
+    }
+ 
++   /* A reloaded clone lives in the predecessor block where it was inserted and
++    * may not dominate this block (e.g., merge blocks or blocks with unvisited
++    * loop back-edges). Drop any live-in whose active SSA def does not dominate
++    * this block so ra_block() rematerializes the original def locally.
++    */
++   for (unsigned reg = 0; reg < ctx->num_regs; ++reg) {
++      struct live_def *cur_def = &live->live_defs[reg];
++      if (cur_def->def != NULL &&
++          !ir3_block_dominates(get_def(cur_def)->instr->block, block)) {
++         cur_def->def = NULL;
++         cur_def->reloaded_def = NULL;
++      }
++   }
++
+    live->live_in_defs = rzalloc_array(ctx, struct live_def, ctx->num_regs);
+    memcpy(live->live_in_defs, live->live_defs,
+           sizeof(struct live_def) * ctx->num_regs);
