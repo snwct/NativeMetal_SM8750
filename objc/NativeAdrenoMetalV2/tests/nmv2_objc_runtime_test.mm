@@ -391,8 +391,15 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     NMV2_CAP_CHECK(getBool("areBarycentricCoordsSupported"));
     NMV2_CAP_CHECK(getBool("supportsShaderBarycentricCoordinates"));
     NMV2_CAP_CHECK(getBool("supportsPullModelInterpolation"));
+    // Render (GFX) and Compute (CMP) ICBs are implemented (Phase A+B+C + G04 subscript encoder).
     NMV2_CAP_CHECK(getBool("supportsGFXIndirectCommandBuffers"));
     NMV2_CAP_CHECK(getBool("supportsCMPIndirectCommandBuffers"));
+    NMV2_CAP_CHECK(getBool("supportsIndirectDrawAndDispatch"));
+    NMV2_CAP_CHECK(!getBool("supportsExtendedIndirectRenderCommand"));
+    NMV2_CAP_CHECK(!getBool("supportsIntersectionFunctionBuffers"));
+    NMV2_CAP_CHECK(!getBool("supportsRayTracingTraversalMetrics"));
+    NMV2_CAP_CHECK(!getBool("supportsRayTracingPerComponentMotionInterpolation"));
+    NMV2_CAP_CHECK(!getBool("supportsRayTracingAccelerationStructureCPUDeserialization"));
     NMV2_CAP_CHECK(getBool("areProgrammableSamplePositionsSupported"));
     NMV2_CAP_CHECK(getBool("supportsProgrammableSamplePositions"));
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("maxCustomSamplePositions")) == 4);
@@ -9416,7 +9423,7 @@ static void test_g05_g06_tensor_scales_and_subbyte(id<MTLDevice> dev) {
 
 static void test_metal4_capabilities_and_sampler_reduction_mode(id<MTLDevice> dev) {
     @autoreleasepool {
-        // Honest Metal 4 capability alignment + permanent supportsMemorylessRenderTargets == NO red line
+        // G07: Honest fail-closed Metal 4 capability facade + permanent red lines
         assert([dev supportsFamily:MTLGPUFamilyMetal4]);
         assert([dev supportsFamily:MTLGPUFamilyMetal3]);
         assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMTL4CommandQueue")));
@@ -9425,9 +9432,18 @@ static void test_metal4_capabilities_and_sampler_reduction_mode(id<MTLDevice> de
         assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMTL4ComputeCommandEncoder")));
         assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMTL4RenderCommandEncoder")));
         assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMTL4Counters")));
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMTL4PSOSpecialization")));
         assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsTensors")));
+        // Real macOS 27 MTLDeviceSPI fail-closed capabilities (must NOT over-claim or inherit YES):
         assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMemorylessRenderTargets")));
         assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsPlacementSparse")));
+        assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMTL4PlacementSparse")));
+        assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMachineLearningCommandEncoders")));
+        assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMTL4LateBoundRenderTargets")));
+        assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMultiPlaneTensors")));
+        assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsIntersectionFunctionBuffers")));
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsGFXIndirectCommandBuffers")));
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCMPIndirectCommandBuffers")));
 
         // MTLSamplerDescriptor.lodBias + reductionMode packed cleanly into Adreno sampler descriptors
         MTLSamplerDescriptor *sAvg = [[MTLSamplerDescriptor alloc] init];

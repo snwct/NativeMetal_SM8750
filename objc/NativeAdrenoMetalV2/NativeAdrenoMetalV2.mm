@@ -45343,13 +45343,31 @@ static inline BOOL nm_v2_metal4_enabled(void) {
     return sEnableMetal4;
 }
 
+// G07 (fail-closed Metal 4 capability facade): every genuine macOS 27
+// MTLDevice / MTLDeviceSPI Metal 4 capability bit reflects actual
+// implementation depth (no unimplemented sub-feature rides the master switch
+// or falls through to _MTLDevice defaults):
+//   - supportsFamily:MTLGPUFamilyMetal4 (5002), Queue, Allocator, Compiler,
+//     ComputeEncoder, RenderEncoder, Counters, PSOSpecialization, Tensors = real
+//     (gates the verified Metal 4 execution & metal::tensor/matmul2d path)
+//   - supportsMachineLearningCommandEncoders = NO (CoreML MIL fails closed with NSError 5)
+//   - supportsMTL4PlacementSparse / supportsPlacementSparse = NO (deferred to kernel phase, G10)
+//   - supportsMTL4LateBoundRenderTargets = NO (unimplemented)
+//   - supportsMultiPlaneTensors = NO (CPU/Blit Scales plane works, GPU IR3 multi-plane tensor
+//     ops are not lowered yet)
+//   - supportsMemorylessRenderTargets = NO (permanent red line)
 - (BOOL)supportsMTL4CommandQueue { return nm_v2_metal4_enabled(); }
 - (BOOL)supportsMTL4CommandAllocator { return nm_v2_metal4_enabled(); }
 - (BOOL)supportsMTL4Compiler { return nm_v2_metal4_enabled(); }
 - (BOOL)supportsMTL4ComputeCommandEncoder { return nm_v2_metal4_enabled(); }
 - (BOOL)supportsMTL4RenderCommandEncoder { return nm_v2_metal4_enabled(); }
 - (BOOL)supportsMTL4Counters { return nm_v2_metal4_enabled(); }
+- (BOOL)supportsMTL4PSOSpecialization { return nm_v2_metal4_enabled(); }
 - (BOOL)supportsTensors { return nm_v2_metal4_enabled(); }
+- (BOOL)supportsMachineLearningCommandEncoders { return NO; }
+- (BOOL)supportsMTL4PlacementSparse { return NO; }
+- (BOOL)supportsMTL4LateBoundRenderTargets { return NO; }
+- (BOOL)supportsMultiPlaneTensors { return NO; }
 - (BOOL)supportsDynamicAttributeStride { return YES; }
 - (BOOL)supportsSharedTextureHandles { return YES; }
 - (BOOL)supportsPrimitiveRestartOverride { return YES; }
@@ -54105,8 +54123,12 @@ static void nm_v2_fill_base_limits(id device);
 - (BOOL)supportsTessellation { return NO; }
 - (BOOL)supportsIndirectTessellation { return NO; }
 - (BOOL)supportsIndirectStageInRegion { return NO; }
+// Render (GFX) and Compute (CMP) Indirect Command Buffers are implemented across
+// Phase A (CPU encoding), Phase B (GPU IB2 execution), Phase C (compute-shader
+// GPU encoding via air_icb.inc), and G04 subscriptable encoder wrappers.
 - (BOOL)supportsGFXIndirectCommandBuffers { return YES; }
 - (BOOL)supportsCMPIndirectCommandBuffers { return YES; }
+- (BOOL)supportsExtendedIndirectRenderCommand { return NO; }
 - (BOOL)supports3DBCTextures { return NO; }
 - (BOOL)supportsBinaryLibraries { return NO; }
 - (BOOL)supportsStatefulDynamicLibraries { return NO; }
@@ -54125,6 +54147,24 @@ static void nm_v2_fill_base_limits(id device);
 - (BOOL)supportsRayTracingGPUTableUpdateBuffers { return NO; }
 - (BOOL)supportsRayTracingBuffersFromTables { return NO; }
 - (BOOL)supportsRayTracingCurves { return NO; }
+- (BOOL)supportsIntersectionFunctionBuffers { return NO; }
+- (BOOL)supportsRayTracingTraversalMetrics { return NO; }
+- (BOOL)supportsRayTracingPerComponentMotionInterpolation { return NO; }
+- (BOOL)supportsRayTracingAccelerationStructureCPUDeserialization { return NO; }
+- (BOOL)supportsRayTracingDirectIntersectionResultAccess {
+#if NM_V2_HAS_AIR_COMPILER
+    return YES;
+#else
+    return NO;
+#endif
+}
+- (BOOL)supportsRayTracingMatrixLayout {
+#if NM_V2_HAS_AIR_COMPILER
+    return YES;
+#else
+    return NO;
+#endif
+}
 
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
     return nm_v2_new_visible_function_table((id<MTLDevice>)self, descriptor);
