@@ -583,10 +583,12 @@ fn owned_cpu_maint_forced() -> bool {
 }
 
 /// Encodes `NativeAdrenoAbiSubmitBuffer` slices into stack-backed `v3::GpuIb` entries with zero
-/// heap allocation.
+/// heap allocation. In `GpuAbiVersion = 2` (`0x41330002`), the first IB is marked `GPU_IB_BEGINS`
+/// while continuation IBs keep `0` so kernel preemption never splits mid-command-buffer state.
 fn encode_v3_ibs(
     buffers: &[NativeAdrenoAbiSubmitBuffer],
     out: &mut [v3::GpuIb; NATIVE_ADRENO_ABI_MAX_BUFFERS],
+    abi_version: u32,
 ) -> Result<usize, XnuAdrenoError> {
     if buffers.len() > NATIVE_ADRENO_ABI_MAX_BUFFERS {
         return Err(XnuAdrenoError::TooManyIbs(buffers.len()));
@@ -604,7 +606,11 @@ fn encode_v3_ibs(
         out[i] = v3::GpuIb {
             iova: b.iova,
             dwords,
-            zero: 0,
+            zero: if abi_version >= 2 && i == 0 {
+                v3::GPU_IB_BEGINS
+            } else {
+                0
+            },
         };
     }
     Ok(buffers.len())
@@ -672,8 +678,11 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     scoped_submit_supported: bool,
     direct_abi: bool,
     gpu_abi_v3: bool,
+    gpu_abi_v3_version: u32,
     v3_sparse_supported: bool,
     v3_sparse_prr_active: bool,
+    v3_hw_raytracing: bool,
+    v3_gpu_cores: u32,
     status_page: Option<SharedStatusPagePtr>,
     fence_page: Option<FencePagePtr>,
     gpu_page: Option<GpuPagePtr>,
@@ -937,8 +946,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             scoped_submit_supported,
             direct_abi,
             gpu_abi_v3: false,
+            gpu_abi_v3_version: 0,
             v3_sparse_supported: false,
             v3_sparse_prr_active: false,
+            v3_hw_raytracing: false,
+            v3_gpu_cores: 0,
             status_page,
             fence_page,
             gpu_page: None,
@@ -961,6 +973,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         mut transport: T,
         address_space_generation: u64,
     ) -> Result<Self, XnuAdrenoError> {
+        let abi_ver = transport.gpu_abi_v3_version().max(1);
         let mut info = v3::GpuInfo::default();
         transport.call_v3(v3::method::INFO, &[], as_bytes_mut(&mut info))?;
         if info.page == 0 || info.chip_id == 0 {
@@ -1084,8 +1097,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             scoped_submit_supported: false,
             direct_abi: false,
             gpu_abi_v3: true,
-            v3_sparse_supported: (info.flags & v3::GPU_INFO_SPARSE) != 0,
-            v3_sparse_prr_active: (info.flags & v3::GPU_INFO_SPARSE_PRR) != 0,
+            gpu_abi_v3_version: abi_ver,
+            v3_sparse_supported: if abi_ver >= 2 {
+                true
+            } else {
+                (info.flags & v3::GPU_INFO_SPARSE) != 0
+            },
+            v3_sparse_prr_active: if abi_ver >= 2 {
+                true
+            } else {
+                (info.flags & v3::GPU_INFO_SPARSE_PRR) != 0
+            },
+            v3_hw_raytracing: abi_ver >= 2 && (info.flags & v3::GPU_INFO_RAY_TRACING) != 0,
+            v3_gpu_cores: if abi_ver >= 2 { info.zero } else { 0 },
             status_page: None,
             fence_page: None,
             gpu_page,
@@ -1115,6 +1139,18 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn is_gpu_abi_v3(&self) -> bool {
         self.gpu_abi_v3
+    }
+
+    pub fn gpu_abi_v3_version(&self) -> u32 {
+        self.gpu_abi_v3_version
+    }
+
+    pub fn v3_gpu_cores(&self) -> u32 {
+        self.v3_gpu_cores
+    }
+
+    pub fn v3_hw_raytracing(&self) -> bool {
+        self.v3_hw_raytracing
     }
 
     pub fn gpu_page_raw_ptr(&self) -> Option<usize> {
@@ -1225,10 +1261,16 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
         let aligned_sz = ((req.size_bytes + page_sz - 1) / page_sz) * page_sz;
         let gpu_read_only = (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
-        let mut bo_flags = v3::bo_flags::NO_CPU | v3::bo_flags::SPARSE;
-        if gpu_read_only {
-            bo_flags |= v3::bo_flags::GPU_READ_ONLY;
-        }
+        let bo_flags = if self.gpu_abi_v3_version >= 2 {
+            // GpuAbiVersion = 2 requires GpuBoSparse alone (kernel GpuResidency.cpp rejects combined flags).
+            v3::bo_flags::SPARSE
+        } else {
+            let mut f = v3::bo_flags::NO_CPU | v3::bo_flags::SPARSE;
+            if gpu_read_only {
+                f |= v3::bo_flags::GPU_READ_ONLY;
+            }
+            f
+        };
         let create_req = v3::GpuBoCreate {
             object: 0,
             bytes: aligned_sz,
@@ -1301,14 +1343,22 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Ok(descriptor)
     }
 
-    /// Bind or unbind 4 KiB-aligned page ranges of a sparse VA BO via `GpuMethodBoSparseBind`.
+    /// Bind or unbind 4 KiB-aligned page ranges of a sparse VA BO.
+    /// Dispatches queue-ordered `GpuMethodBind` (selector 12) on `GpuAbiVersion = 2` (`0x41330002`)
+    /// and synchronous `GpuMethodBoSparseBind` (selector 10) on `0x4133`.
     pub fn bind_sparse(
         &mut self,
         dst_token: NmResourceToken,
         ops: &[(u64, u64, Option<NmResourceToken>, u64)],
     ) -> Result<(), XnuAdrenoError> {
         if !self.sparse_supported() {
-            return Err(XnuAdrenoError::UnsupportedMethod(v3::method::BO_SPARSE_BIND));
+            return Err(XnuAdrenoError::UnsupportedMethod(
+                if self.gpu_abi_v3_version >= 2 {
+                    v3::method::BIND
+                } else {
+                    v3::method::BO_SPARSE_BIND
+                },
+            ));
         }
         if ops.is_empty() {
             return Ok(());
@@ -1319,6 +1369,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             .filter(|b| b.token == dst_token && !b.is_imported)
             .map(|b| b.handle)
             .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        if self.gpu_abi_v3_version >= 2 {
+            return self.bind_sparse_v2(dst_handle, ops);
+        }
         let mut wire_ops = Vec::with_capacity(ops.len());
         for &(dst_offset, bytes, src_tok, src_offset) in ops {
             let src_bo = if let Some(st) = src_tok {
@@ -1352,6 +1405,135 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             let total = 16 + chunk.len() * 32;
             self.transport
                 .call_v3(v3::method::BO_SPARSE_BIND, &buf[..total], &mut [])?;
+        }
+        Ok(())
+    }
+
+    fn flush_sparse_bind_v2_batch(
+        &mut self,
+        dst_handle: u64,
+        memory: u64,
+        ranges: &mut Vec<v3::GpuBindRange>,
+    ) -> Result<(), XnuAdrenoError> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        ranges.sort_unstable_by_key(|r| r.page);
+        let mut coalesced: Vec<v3::GpuBindRange> = Vec::with_capacity(ranges.len());
+        for r in ranges.drain(..) {
+            if let Some(prev) = coalesced.last_mut() {
+                let adj_dst = prev.page.checked_add(prev.pages) == Some(r.page);
+                let adj_mem = memory == 0
+                    || prev.memory_page.checked_add(prev.pages) == Some(r.memory_page);
+                if adj_dst && adj_mem {
+                    if let Some(combined) = prev.pages.checked_add(r.pages) {
+                        prev.pages = combined;
+                        continue;
+                    }
+                }
+            }
+            coalesced.push(r);
+        }
+        let mut buf = [0u8; v3::GPU_MAX_INPUT];
+        let queue = self.queue_id;
+        for chunk in coalesced.chunks(v3::GPU_BIND_MAX_RANGES) {
+            let hdr = v3::GpuBind {
+                queue,
+                bo: dst_handle,
+                memory,
+                waits: 0,
+                signals: 0,
+                ranges: chunk.len() as u16,
+                zero: 0,
+            };
+            buf[..32].copy_from_slice(as_bytes(&hdr));
+            for (i, r) in chunk.iter().enumerate() {
+                let off = 32 + i * 12;
+                buf[off..off + 12].copy_from_slice(as_bytes(r));
+            }
+            let total = 32 + chunk.len() * 12;
+            let mut rep = v3::GpuSubmitted::default();
+            retry_submit_on_busy(|| {
+                self.transport
+                    .call_v3(v3::method::BIND, &buf[..total], as_bytes_mut(&mut rep))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn bind_sparse_v2(
+        &mut self,
+        dst_handle: u64,
+        ops: &[(u64, u64, Option<NmResourceToken>, u64)],
+    ) -> Result<(), XnuAdrenoError> {
+        let mut parsed: Vec<(u64, v3::GpuBindRange)> = Vec::with_capacity(ops.len());
+        for &(dst_offset, bytes, src_tok, src_offset) in ops {
+            if bytes == 0 || ((dst_offset | bytes) & 4095) != 0 {
+                return Err(XnuAdrenoError::InvalidArgument(
+                    "sparse bind offset/bytes not 4 KiB aligned",
+                ));
+            }
+            let memory = if let Some(st) = src_tok {
+                if (src_offset & 4095) != 0 {
+                    return Err(XnuAdrenoError::InvalidArgument(
+                        "sparse bind src_offset not 4 KiB aligned",
+                    ));
+                }
+                self.bos
+                    .get(&st.id)
+                    .filter(|b| b.token == st && !b.is_imported)
+                    .map(|b| b.handle)
+                    .ok_or(XnuAdrenoError::InvalidBoHandle)?
+            } else {
+                0u64
+            };
+            let page = u32::try_from(dst_offset >> 12)
+                .map_err(|_| XnuAdrenoError::InvalidArgument("sparse bind page overflow"))?;
+            let pages = u32::try_from(bytes >> 12)
+                .map_err(|_| XnuAdrenoError::InvalidArgument("sparse bind pages overflow"))?;
+            let memory_page = if memory != 0 {
+                u32::try_from(src_offset >> 12)
+                    .map_err(|_| XnuAdrenoError::InvalidArgument("sparse bind memory_page overflow"))?
+            } else {
+                0u32
+            };
+            if page.checked_add(pages).is_none()
+                || (memory != 0 && memory_page.checked_add(pages).is_none())
+            {
+                return Err(XnuAdrenoError::InvalidArgument(
+                    "sparse bind range end overflow",
+                ));
+            }
+            parsed.push((
+                memory,
+                v3::GpuBindRange {
+                    page,
+                    memory_page,
+                    pages,
+                },
+            ));
+        }
+
+        // Group sequential ops sharing one `memory` handle while flushing whenever `memory`
+        // changes or an incoming range overlaps an already-staged range (preserving exact
+        // overwrite order and satisfying GpuMethodBind's strictly ascending non-overlapping contract).
+        let mut cur_memory: Option<u64> = None;
+        let mut cur_ranges: Vec<v3::GpuBindRange> = Vec::new();
+        for (memory, range) in parsed {
+            let end = range.page + range.pages;
+            let overlaps = cur_ranges
+                .iter()
+                .any(|r| r.page < end && range.page < r.page + r.pages);
+            if cur_memory.is_some_and(|m| m != memory) || overlaps {
+                if let Some(m) = cur_memory {
+                    self.flush_sparse_bind_v2_batch(dst_handle, m, &mut cur_ranges)?;
+                }
+            }
+            cur_memory = Some(memory);
+            cur_ranges.push(range);
+        }
+        if let Some(m) = cur_memory {
+            self.flush_sparse_bind_v2_batch(dst_handle, m, &mut cur_ranges)?;
         }
         Ok(())
     }
@@ -4752,7 +4934,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let submit_res = if self.gpu_abi_v3 {
             let n_ib = sub.buffer_count as usize;
             let mut ibs = [v3::GpuIb::default(); NATIVE_ADRENO_ABI_MAX_BUFFERS];
-            let ib_count = match encode_v3_ibs(&sub.buffers[..n_ib], &mut ibs) {
+            let ib_count = match encode_v3_ibs(&sub.buffers[..n_ib], &mut ibs, self.gpu_abi_v3_version) {
                 Ok(c) => c,
                 Err(e) => {
                     for (h, tok, ptr, va, sz) in uploaded {
@@ -5675,6 +5857,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             sub,
             resolved_imports,
             v3_surfaces,
+            v3_abi_version: self.gpu_abi_v3_version,
             imports_all_valid,
             use_manifest,
             manifest_flex_active,
@@ -6471,6 +6654,7 @@ pub struct PreparedKernelSubmit {
     sub: NativeAdrenoAbiSubmit,
     resolved_imports: Vec<(u64, u32, bool, u64)>,
     v3_surfaces: Vec<v3::GpuSurfaceUse>,
+    v3_abi_version: u32,
     imports_all_valid: bool,
     use_manifest: bool,
     manifest_flex_active: bool,
@@ -6659,7 +6843,7 @@ pub fn execute_prepared_submit_tunnel_raw(
     if selector == transport::iokit::GPU_ABI_V3_SELECTOR {
         let n_ib = prep.sub.buffer_count as usize;
         let mut ibs = [v3::GpuIb::default(); NATIVE_ADRENO_ABI_MAX_BUFFERS];
-        let ib_count = match encode_v3_ibs(&prep.sub.buffers[..n_ib], &mut ibs) {
+        let ib_count = match encode_v3_ibs(&prep.sub.buffers[..n_ib], &mut ibs, prep.v3_abi_version) {
             Ok(c) => c,
             Err(e) => {
                 out.res = Err(e);
@@ -10453,20 +10637,27 @@ mod tests {
             NativeAdrenoAbiSubmitBuffer { handle: 1, iova: 0x1000, bytes: 16 },
             NativeAdrenoAbiSubmitBuffer { handle: 2, iova: 0x2004, bytes: 64 },
         ];
-        assert_eq!(encode_v3_ibs(&good, &mut out).unwrap(), 2);
+        assert_eq!(encode_v3_ibs(&good, &mut out, 1).unwrap(), 2);
         assert_eq!(out[0].iova, 0x1000);
         assert_eq!(out[0].dwords, 4);
+        assert_eq!(out[0].zero, 0);
         assert_eq!(out[1].iova, 0x2004);
         assert_eq!(out[1].dwords, 16);
+        assert_eq!(out[1].zero, 0);
+
+        // GpuAbiVersion = 2 marks IB 0 with GPU_IB_BEGINS and keeps continuation IBs at 0.
+        assert_eq!(encode_v3_ibs(&good, &mut out, 2).unwrap(), 2);
+        assert_eq!(out[0].zero, v3::GPU_IB_BEGINS);
+        assert_eq!(out[1].zero, 0);
 
         let bad_align = [NativeAdrenoAbiSubmitBuffer { handle: 1, iova: 0x1002, bytes: 16 }];
         assert!(matches!(
-            encode_v3_ibs(&bad_align, &mut out),
+            encode_v3_ibs(&bad_align, &mut out, 1),
             Err(XnuAdrenoError::InvalidArgument(_))
         ));
         let bad_zero = [NativeAdrenoAbiSubmitBuffer { handle: 1, iova: 0x1000, bytes: 0 }];
         assert!(matches!(
-            encode_v3_ibs(&bad_zero, &mut out),
+            encode_v3_ibs(&bad_zero, &mut out, 2),
             Err(XnuAdrenoError::InvalidArgument(_))
         ));
     }
@@ -10534,6 +10725,111 @@ mod tests {
         let bad_align = [(2048u64, 4096u64, None, 0u64)];
         assert!(b.bind_sparse(sparse.token, &bad_align).is_err());
         assert!(b.bind_sparse(backing.token, &unmap).is_err());
+
+        b.free_bo(sparse.token).unwrap();
+        b.free_bo(backing.token).unwrap();
+    }
+
+    #[test]
+    fn v3_v2_info_submit_and_sparse_bind_sort_coalesce_and_order() {
+        let tr = MockXnuTransport::new_sm8750_gpu_abi_v3_v2();
+        let mut b = XnuAdrenoBackend::new(tr, 1).unwrap();
+        assert!(b.is_gpu_abi_v3());
+        assert_eq!(b.gpu_abi_v3_version(), 2);
+        assert_eq!(b.v3_gpu_cores(), 6);
+        assert!(b.v3_hw_raytracing());
+        assert!(b.sparse_supported());
+        assert!(b.sparse_prr_active());
+
+        let backing = b
+            .allocate_or_import(&ResourceAllocRequest {
+                kind: ResourceKind::Heap as u16,
+                size_bytes: 128 * 1024,
+                align_bytes: 4096,
+                pixel_format: PixelFormat::None as u16,
+                layout: ImageLayout::Linear as u16,
+                width: 128 * 1024,
+                height: 1,
+                stride_bytes: 128 * 1024,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: 0,
+                    gpu_access_mask: map_perm::READ | map_perm::WRITE,
+                    capability_flags: 0,
+                },
+                external_handle: None,
+            })
+            .unwrap();
+        // GpuAbiVersion = 2 allocates sparse BOs with GpuBoSparse alone (even when GPU read-only).
+        let sparse = b
+            .allocate_sparse(&ResourceAllocRequest {
+                kind: ResourceKind::Texture2D as u16,
+                size_bytes: 256 * 1024,
+                align_bytes: 4096,
+                pixel_format: PixelFormat::Rgba8Unorm as u16,
+                layout: ImageLayout::Tiled6_3 as u16,
+                width: 256,
+                height: 256,
+                stride_bytes: 1024,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: 0,
+                    gpu_access_mask: map_perm::READ,
+                    capability_flags: 0,
+                },
+                external_handle: None,
+            })
+            .unwrap();
+
+        // Unsorted + adjacent coalescable pages + unbind + overlapping rebind:
+        // Batch 1 (memory = backing): pages [8..12) from mem[4..8), pages [4..8) from mem[0..4) ->
+        //   sorted & coalesced into one range {page: 4, memory_page: 0, pages: 8}!
+        // Batch 2 (memory = 0, unbind): pages [4..6)
+        // Batch 3 (memory = backing, overlap flush): pages [4..5) -> mem[10..11), then overwrite
+        //   pages [4..5) -> mem[12..13) in Batch 4.
+        let ops = [
+            (8 * 4096u64, 4 * 4096u64, Some(backing.token), 4 * 4096u64),
+            (4 * 4096u64, 4 * 4096u64, Some(backing.token), 0u64),
+            (4 * 4096u64, 2 * 4096u64, None, 0u64),
+            (4 * 4096u64, 4096u64, Some(backing.token), 10 * 4096u64),
+            (4 * 4096u64, 4096u64, Some(backing.token), 12 * 4096u64),
+        ];
+        b.bind_sparse(sparse.token, &ops).unwrap();
+
+        assert_eq!(b.transport.v3_v2_binds.len(), 4);
+        assert_eq!(b.transport.v3_v2_binds[0].3, vec![v3::GpuBindRange {
+            page: 4,
+            memory_page: 0,
+            pages: 8,
+        }]);
+        assert_eq!(b.transport.v3_v2_binds[1].2, 0);
+        assert_eq!(b.transport.v3_v2_binds[1].3, vec![v3::GpuBindRange {
+            page: 4,
+            memory_page: 0,
+            pages: 2,
+        }]);
+        assert_eq!(b.transport.v3_v2_binds[2].3, vec![v3::GpuBindRange {
+            page: 4,
+            memory_page: 10,
+            pages: 1,
+        }]);
+        assert_eq!(b.transport.v3_v2_binds[3].3, vec![v3::GpuBindRange {
+            page: 4,
+            memory_page: 12,
+            pages: 1,
+        }]);
+
+        // Submit 2 IBs and verify GpuIbBegins on IB 0 only, with timeline advancing past the 4 binds.
+        let ib_words = [0x7000_0000u32; 4];
+        let fence = b.submit_ibs(&[&ib_words, &ib_words], None, 0).unwrap();
+        assert_eq!(fence.value, 5);
+        assert_eq!(b.transport.v3_last_ibs.len(), 2);
+        assert_eq!(b.transport.v3_last_ibs[0].zero, v3::GPU_IB_BEGINS);
+        assert_eq!(b.transport.v3_last_ibs[1].zero, 0);
+
+        // Reject unaligned offset and non-sparse destination BO.
+        assert!(b.bind_sparse(sparse.token, &[(2048, 4096, None, 0)]).is_err());
+        assert!(b.bind_sparse(backing.token, &[(0, 4096, None, 0)]).is_err());
 
         b.free_bo(sparse.token).unwrap();
         b.free_bo(backing.token).unwrap();
