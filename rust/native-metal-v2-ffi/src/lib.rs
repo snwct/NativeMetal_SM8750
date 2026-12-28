@@ -10475,6 +10475,16 @@ pub unsafe extern "C" fn nm_v2_batch_commit_compute_bundle(
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct NmV2DrawDirectItem {
+    pub primitive_type: u32,
+    pub vertex_start: u32,
+    pub vertex_count: u32,
+    pub instance_count: u32,
+    pub base_instance: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct NmV2DrawIndexedItem {
     pub primitive_type: u32,
     pub index_count: u32,
@@ -10526,6 +10536,21 @@ pub unsafe extern "C" fn nm_v2_batch_draw_indexed_multi_ubo(
     count: u32,
     uniform: *const NmV2ShaderUboBinding,
     offsets: *const u64,
+) -> i32 {
+    unsafe { nm_v2_batch_draw_indexed_multi_ubo_ex(batch, items, count, uniform, offsets, 0) }
+}
+
+/// # Safety
+/// Same contract as `nm_v2_batch_draw_indexed_multi_ubo`, with an optional fixed `ubo_slice_size`
+/// (> 0 for `setVertexBytes:` transient arena sub-allocations).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_batch_draw_indexed_multi_ubo_ex(
+    batch: *mut NmV2CommandBatch,
+    items: *const NmV2DrawIndexedItem,
+    count: u32,
+    uniform: *const NmV2ShaderUboBinding,
+    offsets: *const u64,
+    ubo_slice_size: u64,
 ) -> i32 {
     guard_ffi(|| {
         if batch.is_null() {
@@ -10579,7 +10604,105 @@ pub unsafe extern "C" fn nm_v2_batch_draw_indexed_multi_ubo(
             }
             let offs = unsafe { core::slice::from_raw_parts(offsets, count as usize) };
             let token = token_from_raw(u.buf_id, u.buf_gen, u.buf_kind, u.buf_flags);
-            p.draw_indexed_multi_with_ubo(iter, token, u.ubo_idx, u.size_bytes, offs)
+            p.draw_indexed_multi_with_ubo_slice(
+                iter,
+                token,
+                u.ubo_idx,
+                u.size_bytes,
+                ubo_slice_size,
+                offs,
+            )
+        };
+        match recorded {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+/// Commit N consecutive pure non-indexed draws in a single FFI call and lock acquisition.
+///
+/// # Safety
+/// `batch` must be valid, and when `count > 0`, `items` must point to `count` contiguous items.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_batch_draw_primitives_multi(
+    batch: *mut NmV2CommandBatch,
+    items: *const NmV2DrawDirectItem,
+    count: u32,
+) -> i32 {
+    unsafe {
+        nm_v2_batch_draw_primitives_multi_ubo(
+            batch,
+            items,
+            count,
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+        )
+    }
+}
+
+/// Commit N consecutive non-indexed draws with optional per-draw direct VS UBO offsets
+/// (regular buffer when `ubo_slice_size == 0`, fixed transient slice when `ubo_slice_size > 0`).
+///
+/// # Safety
+/// `batch` must be valid; when `count > 0`, `items` and (when present) `uniform`/`offsets`
+/// must be valid for reads for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_batch_draw_primitives_multi_ubo(
+    batch: *mut NmV2CommandBatch,
+    items: *const NmV2DrawDirectItem,
+    count: u32,
+    uniform: *const NmV2ShaderUboBinding,
+    offsets: *const u64,
+    ubo_slice_size: u64,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if count == 0 {
+            return NM_V2_OK;
+        }
+        if items.is_null() || uniform.is_null() != offsets.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let slice = unsafe { core::slice::from_raw_parts(items, count as usize) };
+        for it in slice {
+            if map_prim_type(it.primitive_type).is_none() {
+                return NM_V2_ERR_UNSUPPORTED;
+            }
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let iter = slice.iter().map(|it| {
+            (
+                map_prim_type(it.primitive_type).unwrap(),
+                it.vertex_start,
+                it.vertex_count,
+                it.instance_count,
+                it.base_instance,
+            )
+        });
+        let recorded = if uniform.is_null() {
+            p.draw_primitives_multi(slice.len(), iter)
+        } else {
+            let u = unsafe { &*uniform };
+            if u.stage != 0 || u.patch_id != 0 || u.offset != 0 {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let offs = unsafe { core::slice::from_raw_parts(offsets, count as usize) };
+            let token = token_from_raw(u.buf_id, u.buf_gen, u.buf_kind, u.buf_flags);
+            p.draw_primitives_multi_with_ubo(
+                iter,
+                token,
+                u.ubo_idx,
+                u.size_bytes,
+                ubo_slice_size,
+                offs,
+            )
         };
         match recorded {
             Ok(()) => NM_V2_OK,
@@ -20813,6 +20936,160 @@ mod tests {
             bytes
         };
         assert_eq!(record(false),record(true));
+
+        // P5b: verify direct multi-draw (plain + regular UBO + fixed transient slice UBO) and
+        // indexed fixed-slice UBO produce byte-identical CommandBatches to N single draws.
+        let direct_items = [
+            NmV2DrawDirectItem { primitive_type: 2, vertex_start: 0, vertex_count: 3, instance_count: 1, base_instance: 0 },
+            NmV2DrawDirectItem { primitive_type: 2, vertex_start: 6, vertex_count: 12, instance_count: 2, base_instance: 4 },
+        ];
+        let record_direct = |many: bool, ubo_slice: Option<u64>| {
+            let mut cb = core::ptr::null_mut();
+            assert_eq!(nm_v2_batch_create(dev, &mut cb), NM_V2_OK);
+            assert_eq!(nm_v2_batch_begin_render_pass(cb, &rp), NM_V2_OK);
+            match (many, ubo_slice) {
+                (true, None) => {
+                    let mut bad = direct_items;
+                    bad[1].primitive_type = 99;
+                    assert_eq!(
+                        unsafe { nm_v2_batch_draw_primitives_multi(cb, bad.as_ptr(), 2) },
+                        NM_V2_ERR_UNSUPPORTED
+                    );
+                    assert_eq!(
+                        unsafe { nm_v2_batch_draw_primitives_multi(cb, direct_items.as_ptr(), 2) },
+                        NM_V2_OK
+                    );
+                }
+                (false, None) => {
+                    for it in direct_items {
+                        assert_eq!(
+                            nm_v2_batch_draw_primitives(
+                                cb,
+                                it.primitive_type,
+                                it.vertex_start,
+                                it.vertex_count,
+                                it.instance_count,
+                                it.base_instance
+                            ),
+                            NM_V2_OK
+                        );
+                    }
+                }
+                (true, Some(slice_sz)) => {
+                    let offs = if slice_sz > 0 { [64u64, 4064u64] } else { [256u64, 4080u64] };
+                    if slice_sz > 0 {
+                        assert_ne!(
+                            unsafe {
+                                nm_v2_batch_draw_primitives_multi_ubo(
+                                    cb,
+                                    direct_items.as_ptr(),
+                                    2,
+                                    &uniform,
+                                    [64u64, 4080u64].as_ptr(),
+                                    slice_sz,
+                                )
+                            },
+                            NM_V2_OK
+                        );
+                    }
+                    assert_eq!(
+                        unsafe {
+                            nm_v2_batch_draw_primitives_multi_ubo(
+                                cb,
+                                direct_items.as_ptr(),
+                                2,
+                                &uniform,
+                                offs.as_ptr(),
+                                slice_sz,
+                            )
+                        },
+                        NM_V2_OK
+                    );
+                }
+                (false, Some(slice_sz)) => {
+                    let offs = if slice_sz > 0 { [64u64, 4064u64] } else { [256u64, 4080u64] };
+                    for (it, off) in direct_items.iter().zip(offs) {
+                        let sz = if slice_sz > 0 { slice_sz } else { 4096 - off };
+                        assert_eq!(
+                            nm_v2_batch_set_shader_ubo(
+                                cb,
+                                0,
+                                3,
+                                uniform.buf_id,
+                                uniform.buf_gen,
+                                uniform.buf_kind,
+                                uniform.buf_flags,
+                                off,
+                                sz
+                            ),
+                            NM_V2_OK
+                        );
+                        assert_eq!(
+                            nm_v2_batch_draw_primitives(
+                                cb,
+                                it.primitive_type,
+                                it.vertex_start,
+                                it.vertex_count,
+                                it.instance_count,
+                                it.base_instance
+                            ),
+                            NM_V2_OK
+                        );
+                    }
+                }
+            }
+            assert_eq!(nm_v2_batch_end_render_pass(cb), NM_V2_OK);
+            let mut fence = 0;
+            assert_eq!(nm_v2_batch_commit(dev, cb, &mut fence), NM_V2_OK);
+            let mut bytes = unsafe { &*dev }.inner.lock().unwrap().last_frozen_batch_bytes.clone();
+            bytes[id_off..id_off + 8].fill(0);
+            nm_v2_batch_destroy(cb);
+            bytes
+        };
+        assert_eq!(record_direct(false, None), record_direct(true, None));
+        assert_eq!(record_direct(false, Some(0)), record_direct(true, Some(0)));
+        assert_eq!(record_direct(false, Some(32)), record_direct(true, Some(32)));
+
+        // Also verify indexed multi-draw with fixed 32-byte UBO slice matches N single draws.
+        let slice_offs = [64u64, 4064u64];
+        let record_idx_slice = |many: bool| {
+            let mut cb = core::ptr::null_mut();
+            assert_eq!(nm_v2_batch_create(dev, &mut cb), NM_V2_OK);
+            assert_eq!(nm_v2_batch_begin_render_pass(cb, &rp), NM_V2_OK);
+            if many {
+                assert_eq!(
+                    unsafe {
+                        nm_v2_batch_draw_indexed_multi_ubo_ex(
+                            cb,
+                            items.as_ptr(),
+                            2,
+                            &uniform,
+                            slice_offs.as_ptr(),
+                            32,
+                        )
+                    },
+                    NM_V2_OK
+                );
+            } else {
+                for (it, off) in items.iter().zip(slice_offs) {
+                    assert_eq!(
+                        nm_v2_batch_set_shader_ubo(
+                            cb, 0, 3, uniform.buf_id, uniform.buf_gen, uniform.buf_kind, uniform.buf_flags, off, 32
+                        ),
+                        NM_V2_OK
+                    );
+                    assert_eq!(unsafe { nm_v2_batch_draw_indexed_multi(cb, it, 1) }, NM_V2_OK);
+                }
+            }
+            assert_eq!(nm_v2_batch_end_render_pass(cb), NM_V2_OK);
+            let mut fence = 0;
+            assert_eq!(nm_v2_batch_commit(dev, cb, &mut fence), NM_V2_OK);
+            let mut bytes = unsafe { &*dev }.inner.lock().unwrap().last_frozen_batch_bytes.clone();
+            bytes[id_off..id_off + 8].fill(0);
+            nm_v2_batch_destroy(cb);
+            bytes
+        };
+        assert_eq!(record_idx_slice(false), record_idx_slice(true));
         nm_v2_device_destroy(dev);
     }
 

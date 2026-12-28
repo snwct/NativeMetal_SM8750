@@ -2681,6 +2681,112 @@ impl CommandPlan {
         Ok(())
     }
 
+    #[inline]
+    fn validate_multi_draw_ubo(
+        draw_count: usize,
+        slot: u32,
+        buffer: NmResourceToken,
+        length: u64,
+        slice_size: u64,
+        offsets: &[u64],
+    ) -> Result<(), PlanError> {
+        if draw_count != offsets.len() || offsets.is_empty() || slot >= 14 || buffer.id == 0 {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        if slice_size == 0 {
+            if offsets.iter().any(|&off| off >= length || (off & 15) != 0) {
+                return Err(EmitStatus::InvalidArgument.into());
+            }
+        } else {
+            if slice_size > 524_272
+                || offsets
+                    .iter()
+                    .any(|&off| (off & 15) != 0 || off > length || slice_size > length - off)
+            {
+                return Err(EmitStatus::InvalidArgument.into());
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn multi_draw_ubo_size(length: u64, slice_size: u64, offset: u64) -> u64 {
+        if slice_size > 0 {
+            slice_size
+        } else {
+            (length - offset).min(524_272)
+        }
+    }
+
+    /// Record a contiguous batch of pure non-indexed draws in one lock acquisition
+    /// with zero transactional undo overhead.
+    pub fn draw_primitives_multi<I>(&mut self, count_hint: usize, items: I) -> Result<(), PlanError>
+    where
+        I: IntoIterator<Item = (PrimitiveType, u32, u32, u32, u32)>,
+    {
+        self.draw_primitives_multi_inner(count_hint, items, None)
+    }
+
+    /// Record each changed direct VS uniform (regular buffer or fixed transient slice)
+    /// immediately before its non-indexed draw. Validates the entire run before mutating.
+    pub fn draw_primitives_multi_with_ubo<I>(
+        &mut self,
+        items: I,
+        buffer: NmResourceToken,
+        slot: u32,
+        length: u64,
+        slice_size: u64,
+        offsets: &[u64],
+    ) -> Result<(), PlanError>
+    where
+        I: ExactSizeIterator<Item = (PrimitiveType, u32, u32, u32, u32)>,
+    {
+        Self::validate_multi_draw_ubo(items.len(), slot, buffer, length, slice_size, offsets)?;
+        self.draw_primitives_multi_inner(items.len(), items, Some((buffer, slot, length, slice_size, offsets)))
+    }
+
+    fn draw_primitives_multi_inner<I>(
+        &mut self,
+        count_hint: usize,
+        items: I,
+        uniform: Option<(NmResourceToken, u32, u64, u64, &[u64])>,
+    ) -> Result<(), PlanError>
+    where
+        I: IntoIterator<Item = (PrimitiveType, u32, u32, u32, u32)>,
+    {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if let Some((token, _, _, _, offsets)) = uniform {
+            self.ops.reserve(offsets.len() * 2);
+            self.explicit_leases.insert_no_tx(token, ACCESS_READ);
+        } else {
+            self.ops.reserve(count_hint);
+        }
+        for (n, (prim_type, vertex_start, vertex_count, instance_count, base_instance)) in
+            items.into_iter().enumerate()
+        {
+            if let Some((buffer, ubo_idx, length, slice_size, offsets)) = uniform {
+                let offset = offsets[n];
+                self.ops.push(PlannedOp::SetShaderUbo {
+                    stage: 0,
+                    ubo_idx,
+                    buffer,
+                    offset,
+                    size_bytes: Self::multi_draw_ubo_size(length, slice_size, offset),
+                });
+            }
+            self.ops.push(PlannedOp::DrawPrimitives {
+                prim_type,
+                vertex_start,
+                vertex_count,
+                instance_count,
+                base_instance,
+            });
+        }
+        Ok(())
+    }
+
     /// R14-2 fast-path: record a contiguous batch of pure indexed draws in one lock acquisition
     /// with deduplicated index-buffer lease insertion and zero transactional undo overhead.
     pub fn draw_indexed_primitives_multi<I>(&mut self, count_hint: usize, items: I) -> Result<(), PlanError>
@@ -2703,19 +2809,32 @@ impl CommandPlan {
     where
         I: ExactSizeIterator<Item = (PrimitiveType, NmResourceToken, u64, IndexType, u32, u32, i32, u32, u32, u32)>,
     {
-        if items.len() != offsets.len() || offsets.is_empty() || slot >= 14 || buffer.id == 0 ||
-            offsets.iter().any(|&off| off >= length || off & 15 != 0)
-        {
-            return Err(EmitStatus::InvalidArgument.into());
-        }
-        self.draw_indexed_multi_inner(items.len(), items, Some((buffer, slot, length, offsets)))
+        self.draw_indexed_multi_with_ubo_slice(items, buffer, slot, length, 0, offsets)
+    }
+
+    /// Same as `draw_indexed_multi_with_ubo`, with an optional fixed `slice_size` (> 0 for
+    /// transient `setVertexBytes:` arena sub-allocations).
+    pub fn draw_indexed_multi_with_ubo_slice<I>(
+        &mut self,
+        items: I,
+        buffer: NmResourceToken,
+        slot: u32,
+        length: u64,
+        slice_size: u64,
+        offsets: &[u64],
+    ) -> Result<(), PlanError>
+    where
+        I: ExactSizeIterator<Item = (PrimitiveType, NmResourceToken, u64, IndexType, u32, u32, i32, u32, u32, u32)>,
+    {
+        Self::validate_multi_draw_ubo(items.len(), slot, buffer, length, slice_size, offsets)?;
+        self.draw_indexed_multi_inner(items.len(), items, Some((buffer, slot, length, slice_size, offsets)))
     }
 
     fn draw_indexed_multi_inner<I>(
         &mut self,
         count_hint: usize,
         items: I,
-        uniform: Option<(NmResourceToken, u32, u64, &[u64])>,
+        uniform: Option<(NmResourceToken, u32, u64, u64, &[u64])>,
     ) -> Result<(), PlanError>
     where
         I: IntoIterator<Item = (PrimitiveType, NmResourceToken, u64, IndexType, u32, u32, i32, u32, u32, u32)>,
@@ -2723,7 +2842,7 @@ impl CommandPlan {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
-        if let Some((token, _, _, offsets)) = uniform {
+        if let Some((token, _, _, _, offsets)) = uniform {
             self.ops.reserve(offsets.len() * 2);
             self.explicit_leases.insert_no_tx(token, ACCESS_READ);
         } else {
@@ -2743,14 +2862,14 @@ impl CommandPlan {
             prim_restart_index,
         )) in items.into_iter().enumerate()
         {
-            if let Some((buffer, ubo_idx, length, offsets)) = uniform {
+            if let Some((buffer, ubo_idx, length, slice_size, offsets)) = uniform {
                 let offset = offsets[n];
                 self.ops.push(PlannedOp::SetShaderUbo {
                     stage: 0,
                     ubo_idx,
                     buffer,
                     offset,
-                    size_bytes: (length - offset).min(524_272),
+                    size_bytes: Self::multi_draw_ubo_size(length, slice_size, offset),
                 });
             }
             let key = (index_buffer.id, index_buffer.generation);

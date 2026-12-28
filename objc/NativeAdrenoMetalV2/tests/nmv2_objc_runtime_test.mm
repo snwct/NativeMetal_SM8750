@@ -9742,6 +9742,140 @@ static void test_staging_pool_and_a830_shared_rt_ubwc_upload(id<MTLDevice> dev) 
     (void)nm_v2_host_test_set_chip_id(dev, savedChip);
     printf("PASS: NMV2StagingPool reuse/LRU-cap/drain/pitched-copy and A830 Shared-RT UBWC upload\n");
 }
+
+static void test_p5b_batched_direct_draws_and_setvertexbytes(id<MTLDevice> dev) {
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLTexture> rt = make_private_rgba8_64(dev);
+        id<MTLBuffer> ib = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        assert(q && rt && ib);
+
+        // Configure a zero-bindless VS with 1 direct UBO at buffer(0) -> uboIdx 0, plus zero-bindless FS.
+        id<MTLFunction> vs = make_reflected_function(dev, @"test_p5b_vs", MTLFunctionTypeVertex, YES, 0u, NO);
+        id<MTLFunction> fs = make_reflected_function(dev, @"test_p5b_fs", MTLFunctionTypeFragment, YES, 0u, YES);
+        struct DirectUboSlotMirror {
+            uint8_t bufIndex;
+            uint8_t uboIdx;
+            uint8_t isArgbufPtr;
+            uint8_t dynBufIndex;
+            uint32_t fieldOff;
+            uint32_t dynFieldOff;
+            uint32_t maxBytes;
+        } slot{};
+        slot.bufIndex = 0u;
+        slot.uboIdx = 0u;
+        slot.maxBytes = 64u;
+        uint32_t one = 1u;
+        uint32_t mask0 = 1u;
+        uint32_t zero = 0u;
+        uint64_t zeroSlots[4] = {0, 0, 0, 0};
+        BOOL yesVal = YES;
+        set_ivar_bytes(vs, "_hasReflectedSlotMask", &yesVal, sizeof(yesVal));
+        set_ivar_bytes(vs, "_reflectedSlotMask", zeroSlots, sizeof(zeroSlots));
+        set_ivar_bytes(vs, "_usedBufSlotMask", &zero, sizeof(zero));
+        set_ivar_bytes(vs, "_directUboCount", &one, sizeof(one));
+        set_ivar_bytes(vs, "_directUboRefBufMask", &mask0, sizeof(mask0));
+        set_ivar_bytes(vs, "_directUbos", &slot, sizeof(slot));
+        set_ivar_bytes(fs, "_hasReflectedSlotMask", &yesVal, sizeof(yesVal));
+        set_ivar_bytes(fs, "_reflectedSlotMask", zeroSlots, sizeof(zeroSlots));
+        set_ivar_bytes(fs, "_usedBufSlotMask", &zero, sizeof(zero));
+
+        id<MTLRenderPipelineState> pso = make_reflected_pipeline(dev, vs, fs);
+        assert(pso != nil);
+        BOOL vsZero = NO, fsZero = NO;
+        get_ivar_bytes(pso, "_vsZeroBindlessFast", &vsZero, sizeof(vsZero));
+        get_ivar_bytes(pso, "_fsZeroBindlessFast", &fsZero, sizeof(fsZero));
+        assert(vsZero == YES && fsZero == YES);
+
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        NmV2Device *rawDev = nullptr;
+        Ivar bbIvar = class_getInstanceVariable(object_getClass(ib), "_backendBox");
+        assert(bbIvar != nullptr);
+        id bbObj = object_getIvar(ib, bbIvar);
+        assert(bbObj != nil);
+        get_ivar_bytes(bbObj, "_dev", &rawDev, sizeof(rawDev));
+        assert(rawDev != nullptr);
+
+        auto runAndInspect = [&](void (^encode)(id<MTLRenderCommandEncoder> enc),
+                                 uint32_t &outDirect, uint32_t &outIndexed, uint32_t &outUbo,
+                                 std::vector<uint32_t> *outSeq = nullptr) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            [enc setRenderPipelineState:pso];
+            encode(enc);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert([cb status] == MTLCommandBufferStatusCompleted);
+            std::vector<uint8_t> batchBuf(262144);
+            size_t batchLen = 0;
+            uint64_t batchGen = 0;
+            assert(nm_v2_host_test_copy_last_frozen_batch(
+                       rawDev, batchBuf.data(), batchBuf.size(), &batchLen, &batchGen) == NM_V2_OK);
+            const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(batchBuf.data());
+            const auto *cmds = reinterpret_cast<const NmCommandRecord *>(batchBuf.data() + hdr->commands_offset);
+            outDirect = outIndexed = outUbo = 0u;
+            for (uint32_t ci = 0; ci < hdr->command_count; ++ci) {
+                const uint32_t op = cmds[ci].opcode;
+                if (op == NM_CMD_DRAW_PRIMITIVES) ++outDirect;
+                else if (op == NM_CMD_DRAW_INDEXED_PRIMITIVES) ++outIndexed;
+                else if (op == NM_CMD_SET_SHADER_UBO) ++outUbo;
+                if (outSeq && (op == NM_CMD_DRAW_PRIMITIVES || op == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
+                               op == NM_CMD_SET_VIEWPORT_SCISSOR)) {
+                    outSeq->push_back(op);
+                }
+            }
+        };
+
+        // 1. 70 consecutive pure drawPrimitives (1 initial + 64 batch flush + 5 remainder on endEncoding).
+        uint32_t nDir = 0, nIdx = 0, nUbo = 0;
+        runAndInspect(^(id<MTLRenderCommandEncoder> enc) {
+            for (NSUInteger i = 0; i < 70; ++i) {
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:(i * 3) vertexCount:3];
+            }
+        }, nDir, nIdx, nUbo);
+        assert(nDir == 70u && nIdx == 0u);
+
+        // 2. 70 consecutive setVertexBytes (32B changing payloads) + drawPrimitives -> batched transient UBO slices!
+        runAndInspect(^(id<MTLRenderCommandEncoder> enc) {
+            for (uint32_t i = 0; i < 70; ++i) {
+                uint32_t payload[8] = {i, i + 1u, i + 2u, i + 3u, 0x1111u, 0x2222u, 0x3333u, 0x4444u};
+                [enc setVertexBytes:payload length:sizeof(payload) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+        }, nDir, nIdx, nUbo);
+        assert(nDir == 70u && nIdx == 0u && nUbo == 70u);
+
+        // 3. Interleaved direct -> indexed -> viewport -> direct preserves strict command order.
+        std::vector<uint32_t> seq;
+        runAndInspect(^(id<MTLRenderCommandEncoder> enc) {
+            uint32_t p0[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+            uint32_t p1[8] = {9, 10, 11, 12, 13, 14, 15, 16};
+            [enc setVertexBytes:p0 length:sizeof(p0) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc setVertexBytes:p1 length:sizeof(p1) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:3 vertexCount:3];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                           indexBuffer:ib indexBufferOffset:0];
+            [enc setViewport:(MTLViewport){ 0.0, 0.0, 32.0, 32.0, 0.0, 1.0 }];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:6 vertexCount:3];
+        }, nDir, nIdx, nUbo, &seq);
+        assert(nDir == 3u && nIdx == 1u);
+        // After initial viewport + draw0, draw1 -> indexed -> viewport -> draw2 must stay in order.
+        assert(seq.size() >= 5u);
+        assert(seq[seq.size() - 5] == NM_CMD_DRAW_PRIMITIVES);
+        assert(seq[seq.size() - 4] == NM_CMD_DRAW_PRIMITIVES);
+        assert(seq[seq.size() - 3] == NM_CMD_DRAW_INDEXED_PRIMITIVES);
+        assert(seq[seq.size() - 2] == NM_CMD_SET_VIEWPORT_SCISSOR);
+        assert(seq[seq.size() - 1] == NM_CMD_DRAW_PRIMITIVES);
+
+        printf("PASS: test_p5b_batched_direct_draws_and_setvertexbytes\n");
+    }
+}
 #pragma clang diagnostic pop
 
 int main() {
@@ -9833,6 +9967,7 @@ int main() {
         NMV2_RUN_TEST(test_g05_g06_tensor_scales_and_subbyte, dev);
         NMV2_RUN_TEST(test_metal4_capabilities_and_sampler_reduction_mode, dev);
         NMV2_RUN_TEST(test_staging_pool_and_a830_shared_rt_ubwc_upload, dev);
+        NMV2_RUN_TEST(test_p5b_batched_direct_draws_and_setvertexbytes, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
