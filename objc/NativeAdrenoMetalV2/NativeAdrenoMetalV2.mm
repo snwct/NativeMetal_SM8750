@@ -166,6 +166,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NMV2MsaaResolve.h"
 #include "NMV2ResourceStateCommandEncoder.h"
 #include "NMV2MeshPipeline.h"
+#include "NMV2RayTracing.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #if __has_include("air_to_nir/le_codec.hpp")
@@ -23644,8 +23645,8 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     }
 }
 - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atIndex:(NSUInteger)index {
-    (void)accelerationStructure;
-    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
+    const uint64_t handle = accelerationStructure ? accelerationStructure.gpuResourceID._impl : 0ULL;
+    [self _writeHandle:handle expectedKind:kNMV2ArgBufVft atIndex:index];
 }
 - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)visibleFunctionTable atIndex:(NSUInteger)index {
     const uint64_t handle = visibleFunctionTable ? visibleFunctionTable.gpuResourceID._impl : 0ULL;
@@ -24691,8 +24692,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 #endif
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:
     (MTLIntersectionFunctionTableDescriptor *)descriptor {
-    (void)descriptor;
-    return nil;
+    return nmv2_rt_new_intersection_function_table(_device, descriptor);
 }
 - (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
                                                                               error:(NSError **)error {
@@ -24860,8 +24860,8 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:
                                         (MTLIntersectionFunctionTableDescriptor *)descriptor
                                                                          stage:(MTLRenderStages)stage {
-    (void)descriptor; (void)stage;
-    return nil;
+    (void)stage;
+    return nmv2_rt_new_intersection_function_table(_device, descriptor);
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithAdditionalBinaryFunctions:(id)functions
                                                                             error:(NSError **)error {
@@ -31432,6 +31432,12 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)descriptor {
     return nmv2_new_resource_state_encoder((id<MTLCommandBuffer>)self, descriptor);
 }
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
+    return nmv2_rt_new_command_encoder((id<MTLCommandBuffer>)self, nil);
+}
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)descriptor {
+    return nmv2_rt_new_command_encoder((id<MTLCommandBuffer>)self, descriptor);
+}
 struct NMV2PassSlotLayout {
     BOOL valid = NO;
     Class arrClass = Nil;
@@ -37356,6 +37362,29 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
                         atBufferIndex:(range.location + i)];
     }
 }
+- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
+                   atBufferIndex:(NSUInteger)bufferIndex {
+    id<MTLBuffer> backing = nmv2_rt_accel_backing_buffer(accelerationStructure);
+    [self setBuffer:backing offset:0u atIndex:bufferIndex];
+    if (accelerationStructure) {
+        if (_cmdBuf) nm_v2_cb_retain_fast(_cmdBuf, accelerationStructure);
+        for (id<MTLAccelerationStructure> blas in (nmv2_rt_accel_referenced_blases(accelerationStructure) ?: @[])) {
+            [self useResource:blas usage:MTLResourceUsageRead];
+        }
+    }
+}
+- (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable
+                       atBufferIndex:(NSUInteger)bufferIndex {
+    (void)bufferIndex;
+    if (intersectionFunctionTable && _cmdBuf) nm_v2_cb_retain_fast(_cmdBuf, intersectionFunctionTable);
+}
+- (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables
+                      withBufferRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setIntersectionFunctionTable:(intersectionFunctionTables ? intersectionFunctionTables[i] : nil)
+                             atBufferIndex:(range.location + i)];
+    }
+}
 - (void)_resetComputeBatchStateOnSplit {
     if (_pipeline) _computePipelineDirty = YES;
     _csBindlessDirty = YES;
@@ -37429,6 +37458,13 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
         if ((usage & MTLResourceUsageWrite) != 0) [icb nmv2MarkGpuDirty];
         nm_v2_cb_retain_fast(_cmdBuf, icb);
         resource = icb.backingBuffer;
+        if (!resource) return;
+    } else if ([resource isKindOfClass:[NMV2AccelerationStructure class]]) {
+        nm_v2_cb_retain_fast(_cmdBuf, resource);
+        for (id<MTLAccelerationStructure> blas in (nmv2_rt_accel_referenced_blases(resource) ?: @[])) {
+            [self useResource:blas usage:MTLResourceUsageRead];
+        }
+        resource = nmv2_rt_accel_backing_buffer(resource);
         if (!resource) return;
     }
     const BOOL isWriteBool = ((usage & MTLResourceUsageWrite) != 0) && !nm_v2_resource_is_gpu_ro(resource);
@@ -40012,6 +40048,32 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
     }
 }
 
+- (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
+                         atBufferIndex:(NSUInteger)bufferIndex {
+    id<MTLBuffer> backing = nmv2_rt_accel_backing_buffer(accelerationStructure);
+    [self setVertexBuffer:backing offset:0u atIndex:bufferIndex];
+    if (accelerationStructure) {
+        if (_cmdBuf) nm_v2_cb_retain_fast(_cmdBuf, accelerationStructure);
+        for (id<MTLAccelerationStructure> blas in (nmv2_rt_accel_referenced_blases(accelerationStructure) ?: @[])) {
+            [self useResource:blas usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        }
+    }
+}
+
+- (void)setVertexIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable
+                             atBufferIndex:(NSUInteger)bufferIndex {
+    (void)bufferIndex;
+    if (intersectionFunctionTable && _cmdBuf) nm_v2_cb_retain_fast(_cmdBuf, intersectionFunctionTable);
+}
+
+- (void)setVertexIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables
+                            withBufferRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setVertexIntersectionFunctionTable:(intersectionFunctionTables ? intersectionFunctionTables[i] : nil)
+                                   atBufferIndex:(range.location + i)];
+    }
+}
+
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     NM_CPUPROF_SCOPE(kNmProfSetBuf);
     if (_ended || !_slots || index >= kNMV2MaxComputeBufferSlots) return;
@@ -40153,6 +40215,47 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
         [self setFragmentVisibleFunctionTable:(functionTables ? functionTables[i] : nil)
                                 atBufferIndex:(range.location + i)];
     }
+}
+
+- (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
+                           atBufferIndex:(NSUInteger)bufferIndex {
+    id<MTLBuffer> backing = nmv2_rt_accel_backing_buffer(accelerationStructure);
+    [self setFragmentBuffer:backing offset:0u atIndex:bufferIndex];
+    if (accelerationStructure) {
+        if (_cmdBuf) nm_v2_cb_retain_fast(_cmdBuf, accelerationStructure);
+        for (id<MTLAccelerationStructure> blas in (nmv2_rt_accel_referenced_blases(accelerationStructure) ?: @[])) {
+            [self useResource:blas usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        }
+    }
+}
+
+- (void)setFragmentIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable
+                               atBufferIndex:(NSUInteger)bufferIndex {
+    (void)bufferIndex;
+    if (intersectionFunctionTable && _cmdBuf) nm_v2_cb_retain_fast(_cmdBuf, intersectionFunctionTable);
+}
+
+- (void)setFragmentIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables
+                              withBufferRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setFragmentIntersectionFunctionTable:(intersectionFunctionTables ? intersectionFunctionTables[i] : nil)
+                                     atBufferIndex:(range.location + i)];
+    }
+}
+
+- (void)setTileAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
+                       atBufferIndex:(NSUInteger)bufferIndex {
+    (void)accelerationStructure; (void)bufferIndex;
+}
+
+- (void)setTileIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable
+                           atBufferIndex:(NSUInteger)bufferIndex {
+    (void)intersectionFunctionTable; (void)bufferIndex;
+}
+
+- (void)setTileIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables
+                          withBufferRange:(NSRange)range {
+    (void)intersectionFunctionTables; (void)range;
 }
 
 - (BOOL)_flushPendingIndexedDraws {
@@ -42014,6 +42117,13 @@ regularIndexed:
         nm_v2_cb_retain_fast(_cmdBuf, icb);
         resource = icb.backingBuffer;
         if (!resource) return;
+    } else if ([resource isKindOfClass:[NMV2AccelerationStructure class]]) {
+        nm_v2_cb_retain_fast(_cmdBuf, resource);
+        for (id<MTLAccelerationStructure> blas in (nmv2_rt_accel_referenced_blases(resource) ?: @[])) {
+            [self useResource:blas usage:MTLResourceUsageRead stages:stages];
+        }
+        resource = nmv2_rt_accel_backing_buffer(resource);
+        if (!resource) return;
     }
     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
     const BOOL reqWrite = ((usage & MTLResourceUsageWrite) != 0);
@@ -43246,6 +43356,18 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
         }
     }];
 }
+- (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setVertexAccelerationStructure:accelerationStructure atBufferIndex:bufferIndex]; }];
+}
+- (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setFragmentAccelerationStructure:accelerationStructure atBufferIndex:bufferIndex]; }];
+}
+- (void)setVertexIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)t atBufferIndex:(NSUInteger)bufferIndex {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setVertexIntersectionFunctionTable:t atBufferIndex:bufferIndex]; }];
+}
+- (void)setFragmentIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)t atBufferIndex:(NSUInteger)bufferIndex {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setFragmentIntersectionFunctionTable:t atBufferIndex:bufferIndex]; }];
+}
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance {
     [self _push:^(NMV2RenderCommandEncoder *e) {
         [e drawPrimitives:primitiveType vertexStart:vertexStart vertexCount:vertexCount instanceCount:instanceCount baseInstance:baseInstance];
@@ -44302,8 +44424,20 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsPullModelInterpolation { return YES; }
 - (BOOL)supportsDynamicLibraries { return YES; }
 - (BOOL)supportsRenderDynamicLibraries { return YES; }
-- (BOOL)supportsRaytracing { return NO; }
-- (BOOL)supportsRaytracingFromRender { return NO; }
+- (BOOL)supportsRaytracing {
+#if NM_V2_HAS_AIR_COMPILER
+    return YES;
+#else
+    return NO;
+#endif
+}
+- (BOOL)supportsRaytracingFromRender {
+#if NM_V2_HAS_AIR_COMPILER
+    return YES;
+#else
+    return NO;
+#endif
+}
 - (BOOL)supportsFunctionPointers { return YES; }
 - (BOOL)supportsFunctionPointersFromRender { return YES; }
 - (BOOL)supportsPrimitiveMotionBlur { return NO; }
@@ -44425,7 +44559,13 @@ static inline Class nm_v2_device_superclass(void) {
     return NO;
 #endif
 }
-- (BOOL)requiresRaytracingEmulation { return NO; }
+- (BOOL)requiresRaytracingEmulation {
+#if NM_V2_HAS_AIR_COMPILER
+    return YES;
+#else
+    return NO;
+#endif
+}
 - (BOOL)supportsMTL4CommandQueue { return NO; }
 - (BOOL)supportsMTL4CommandAllocator { return NO; }
 - (BOOL)supportsMTL4Compiler { return NO; }
@@ -53069,9 +53209,29 @@ static void nm_v2_fill_base_limits(id device);
                                                       sizeHint:0u
                                                      alignHint:0u];
 }
-- (id)newIntersectionFunctionTableWithDescriptor:(id)descriptor {
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    return nmv2_rt_acceleration_structure_sizes((id<MTLDevice>)self, descriptor);
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
+    return nmv2_rt_new_acceleration_structure_with_size((id<MTLDevice>)self, size);
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    return nmv2_rt_new_acceleration_structure_with_descriptor((id<MTLDevice>)self, descriptor);
+}
+- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithSize:(NSUInteger)size {
+    (void)size;
+    return MTLSizeAndAlign{0u, 0u};
+}
+- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
     (void)descriptor;
-    return nil;
+    return MTLSizeAndAlign{0u, 0u};
+}
+- (id)newIntersectionFunctionTableWithDescriptor:(id)descriptor {
+    return nmv2_rt_new_intersection_function_table(
+        (id<MTLDevice>)self,
+        [descriptor isKindOfClass:[MTLIntersectionFunctionTableDescriptor class]]
+            ? (MTLIntersectionFunctionTableDescriptor *)descriptor
+            : nil);
 }
 // -newSharedTextureWithDescriptor: / -newSharedTextureWithHandle: are left to _MTLDevice, which builds them on
 // -copyIOSurfaceSharedTextureProperties: and -newTextureWithDescriptor:iosurface:plane: above.
@@ -53492,6 +53652,16 @@ void nm_v2_cb_emit_indirect_read_barrier(id<MTLCommandBuffer> cbObj) {
         64u | 128u);
 }
 
+void nm_v2_cb_record_error(id<MTLCommandBuffer> cbObj, NSString *message) {
+    if (![cbObj isKindOfClass:[NMV2CommandBuffer class]]) return;
+    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)cbObj;
+    NMV2_LOCK(cb) {
+        if (!cb->_error) {
+            cb->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, message ?: @"raytracing error");
+        }
+    }
+}
+
 static void nm_v2_fill_base_limits(id device) {
     Class base = objc_getClass("_MTLDevice");
     SEL limitsSel = sel_registerName("limits");
@@ -53624,6 +53794,11 @@ static void nm_v2_register_spi_protocols(void) {
             {"NMV2ResourceGroup", "MTLResourceGroupSPI"},
             {"NMV2VisibleFunctionTable", "MTLResourceSPI"},
             {"NMV2VisibleFunctionTable", "MTLVisibleFunctionTableSPI"},
+            {"NMV2AccelerationStructure", "MTLResourceSPI"},
+            {"NMV2AccelerationStructure", "MTLAccelerationStructureSPI"},
+            {"NMV2AccelerationStructureCommandEncoder", "MTLAccelerationStructureCommandEncoderSPI"},
+            {"NMV2IntersectionFunctionTable", "MTLResourceSPI"},
+            {"NMV2IntersectionFunctionTable", "MTLIntersectionFunctionTableSPI"},
             {"NMV2ResidencySet", "MTLResidencySetSPI"},
         };
         for (const Entry &e : entries) {

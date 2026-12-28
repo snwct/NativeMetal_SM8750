@@ -7706,6 +7706,118 @@ static void test_metal3_mesh_pipeline_and_encoder_state(id<MTLDevice> dev) {
     }
 }
 
+static void test_metal3_raytracing_accel_and_encoder(id<MTLDevice> dev) {
+    @autoreleasepool {
+#if defined(NM_V2_NO_AIR_COMPILER)
+        assert(dev.supportsRaytracing == NO);
+        assert(dev.supportsRaytracingFromRender == NO);
+#else
+        assert(dev.supportsRaytracing == YES);
+        assert(dev.supportsRaytracingFromRender == YES);
+#endif
+        // Unsupported RT sub-features & memoryless RT permanent red line MUST stay NO
+        assert(dev.supportsPrimitiveMotionBlur == NO);
+        assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsMemorylessRenderTargets")) == NO);
+
+        // 1. Triangle BLAS sizes & allocation
+        id<MTLBuffer> vbuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        assert(vbuf != nil);
+        MTLAccelerationStructureTriangleGeometryDescriptor *tri =
+            [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+        tri.vertexBuffer = vbuf;
+        tri.vertexStride = 12;
+        tri.triangleCount = 8;
+        tri.opaque = YES;
+        MTLPrimitiveAccelerationStructureDescriptor *blasDesc =
+            [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+        blasDesc.geometryDescriptors = @[tri];
+        blasDesc.usage = MTLAccelerationStructureUsageRefit;
+
+        MTLAccelerationStructureSizes blasSz = [dev accelerationStructureSizesWithDescriptor:blasDesc];
+        assert(blasSz.accelerationStructureSize >= 256u);
+        assert(blasSz.buildScratchBufferSize >= 256u);
+        assert(blasSz.refitScratchBufferSize >= 256u);
+
+        id<MTLAccelerationStructure> blas = [dev newAccelerationStructureWithDescriptor:blasDesc];
+        assert(blas != nil);
+        assert(blas.size == blasSz.accelerationStructureSize);
+        assert(blas.gpuResourceID._impl != 0ULL);
+
+        // 2. TLAS sizes (Default & UserID) + allocation
+        MTLInstanceAccelerationStructureDescriptor *tlasDesc =
+            [MTLInstanceAccelerationStructureDescriptor descriptor];
+        tlasDesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
+        tlasDesc.instanceCount = 4;
+        tlasDesc.instancedAccelerationStructures = @[blas];
+        MTLAccelerationStructureSizes tlasSz = [dev accelerationStructureSizesWithDescriptor:tlasDesc];
+        assert(tlasSz.accelerationStructureSize >= 256u);
+        assert(tlasSz.buildScratchBufferSize >= 256u);
+
+        id<MTLAccelerationStructure> tlas = [dev newAccelerationStructureWithSize:tlasSz.accelerationStructureSize];
+        assert(tlas != nil && tlas.size == tlasSz.accelerationStructureSize && tlas.gpuResourceID._impl != 0ULL);
+
+        // 3. Unsupported geometry types (BoundingBox / Curve / Motion) rejected cleanly
+        MTLAccelerationStructureBoundingBoxGeometryDescriptor *bb =
+            [MTLAccelerationStructureBoundingBoxGeometryDescriptor descriptor];
+        bb.boundingBoxCount = 2;
+        MTLPrimitiveAccelerationStructureDescriptor *badDesc =
+            [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+        badDesc.geometryDescriptors = @[bb];
+        MTLAccelerationStructureSizes badSz = [dev accelerationStructureSizesWithDescriptor:badDesc];
+        assert(badSz.accelerationStructureSize == 0u);
+        assert([dev newAccelerationStructureWithDescriptor:badDesc] == nil);
+
+        // 4. ArgumentEncoder writes exact accel gpuResourceID handle
+        MTLArgumentDescriptor *ad0 = [MTLArgumentDescriptor argumentDescriptor];
+        ad0.index = 0;
+        ad0.dataType = MTLDataTypeInstanceAccelerationStructure;
+        ad0.access = MTLArgumentAccessReadOnly;
+        MTLArgumentDescriptor *ad1 = [MTLArgumentDescriptor argumentDescriptor];
+        ad1.index = 1;
+        ad1.dataType = MTLDataTypePrimitiveAccelerationStructure;
+        ad1.access = MTLArgumentAccessReadOnly;
+        id<MTLArgumentEncoder> argEnc = [dev newArgumentEncoderWithArguments:@[ad0, ad1]];
+        assert(argEnc != nil && argEnc.encodedLength >= 16u);
+        id<MTLBuffer> argBuf = [dev newBufferWithLength:argEnc.encodedLength options:MTLResourceStorageModeShared];
+        [argEnc setArgumentBuffer:argBuf offset:0];
+        [argEnc setAccelerationStructure:tlas atIndex:0];
+        [argEnc setAccelerationStructure:blas atIndex:1];
+        const uint64_t *handles = (const uint64_t *)argBuf.contents;
+        assert(handles[0] == tlas.gpuResourceID._impl);
+        assert(handles[1] == blas.gpuResourceID._impl);
+
+        // 5. Encoder creation, copy, writeCompactedSize (u32 & u64), fence sync, and IFT container
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLAccelerationStructure> blasCopy = [dev newAccelerationStructureWithSize:blas.size];
+        id<MTLBuffer> szBuf = [dev newBufferWithLength:32 options:MTLResourceStorageModeShared];
+        id<MTLFence> fence = [dev newFence];
+        id<MTLAccelerationStructureCommandEncoder> asEnc = [cb accelerationStructureCommandEncoder];
+        assert(asEnc != nil);
+        [asEnc copyAccelerationStructure:blas toAccelerationStructure:blasCopy];
+        [asEnc writeCompactedAccelerationStructureSize:blas toBuffer:szBuf offset:0];
+        [asEnc writeCompactedAccelerationStructureSize:blas toBuffer:szBuf offset:8 sizeDataType:MTLDataTypeULong];
+        [asEnc updateFence:fence];
+        [asEnc endEncoding];
+
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce waitForFence:fence];
+        [ce setAccelerationStructure:tlas atBufferIndex:0];
+        [ce useResource:blas usage:MTLResourceUsageRead];
+        [ce endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+        MTLIntersectionFunctionTableDescriptor *iftDesc = [MTLIntersectionFunctionTableDescriptor intersectionFunctionTableDescriptor];
+        iftDesc.functionCount = 2;
+        id<MTLIntersectionFunctionTable> ift = [(id)dev newIntersectionFunctionTableWithDescriptor:iftDesc];
+        assert(ift != nil);
+
+        printf("PASS: test_metal3_raytracing_accel_and_encoder\n");
+    }
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -7782,6 +7894,7 @@ int main() {
         NMV2_RUN_TEST(test_metal3_indirect_command_buffers, dev);
         NMV2_RUN_TEST(test_metal3_sparse_textures_buffers_and_resource_state_encoder, dev);
         NMV2_RUN_TEST(test_metal3_mesh_pipeline_and_encoder_state, dev);
+        NMV2_RUN_TEST(test_metal3_raytracing_accel_and_encoder, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

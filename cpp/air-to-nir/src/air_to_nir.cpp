@@ -42,6 +42,8 @@ enum class PtrKind : uint8_t {
     PullInterpolant, // Metal interpolant<T, ...> [[stage_in]] pull-model varying handle
     MeshGridProperties, // Metal [[object]] mesh_grid_properties opaque handle
     MeshOutput, // Metal [[mesh]] metal::mesh<...> opaque handle
+    RayQuery, // Metal raytracing intersection_query opaque handle
+    IntersectionFuncTable, // Metal intersection_function_table opaque handle
 };
 
 static const char *ptr_kind_name(PtrKind k) {
@@ -67,6 +69,8 @@ static const char *ptr_kind_name(PtrKind k) {
         case PtrKind::PullInterpolant: return "PullInterpolant";
         case PtrKind::MeshGridProperties: return "MeshGridProperties";
         case PtrKind::MeshOutput: return "MeshOutput";
+        case PtrKind::RayQuery: return "RayQuery";
+        case PtrKind::IntersectionFuncTable: return "IntersectionFuncTable";
     }
     return "Unknown";
 }
@@ -102,6 +106,7 @@ struct PointerRef {
     std::string argbuf_name;
     uint32_t vft_location = 0;
     nir_def *vft_index = nullptr;
+    uint32_t ray_query_id = 0;
     const AirModule *fn_ref_mod = nullptr;
     const AirFunction *fn_ref = nullptr;
     nir_def *byte_offset = nullptr; // 32-bit byte offset from base
@@ -453,6 +458,10 @@ static bool ptr_same_storage_base(const PointerRef &a, const PointerRef &b) {
         case PtrKind::VisibleFuncTable:
         case PtrKind::VisibleFuncPtr:
             return a.vft_location == b.vft_location;
+        case PtrKind::RayQuery:
+            return a.ray_query_id == b.ray_query_id;
+        case PtrKind::IntersectionFuncTable:
+            return a.metal_index == b.metal_index;
         case PtrKind::BufferArray:
             return a.metal_index == b.metal_index && a.array_length == b.array_length;
         default:
@@ -3310,7 +3319,10 @@ private:
         if (arg.unused) {
             if (arg.kind == AirArgKind::Buffer || arg.kind == AirArgKind::Texture ||
                 arg.kind == AirArgKind::Sampler || arg.kind == AirArgKind::ArgumentBuffer ||
-                arg.kind == AirArgKind::VisibleFunctionTable) {
+                arg.kind == AirArgKind::VisibleFunctionTable ||
+                arg.kind == AirArgKind::PrimitiveAccelerationStructure ||
+                arg.kind == AirArgKind::InstanceAccelerationStructure ||
+                arg.kind == AirArgKind::IntersectionFunctionTable) {
                 uint32_t arr_cnt = 0, elem_tid = 0;
                 bool wrapped = false;
                 if (unwrap_resource_array_type(tid, arr_cnt, elem_tid, wrapped)) {
@@ -3685,6 +3697,27 @@ private:
                 av.ptr.byte_offset = nir_imm_int(&b_, 0);
                 mark_compact_slot_used(arg.location_index);
                 record_binding(NM_AIR_BIND_VISIBLE_FN_TABLE, arg, arg.location_index);
+                break;
+            }
+            case AirArgKind::PrimitiveAccelerationStructure:
+            case AirArgKind::InstanceAccelerationStructure: {
+                av.is_ptr = true;
+                av.ptr.kind = PtrKind::DeviceBuffer;
+                av.ptr.metal_index = arg.location_index;
+                av.ptr.desc_slot = arg.location_index;
+                av.ptr.access = NM_AIR_ACCESS_READ;
+                av.ptr.address_space = 1u;
+                av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                mark_compact_slot_used(arg.location_index);
+                record_binding(NM_AIR_BIND_BUFFER_DEVICE, arg, arg.location_index);
+                break;
+            }
+            case AirArgKind::IntersectionFunctionTable: {
+                av.is_ptr = true;
+                av.ptr.kind = PtrKind::IntersectionFuncTable;
+                av.ptr.metal_index = arg.location_index;
+                av.ptr.desc_slot = arg.location_index;
+                av.ptr.byte_offset = nir_imm_int(&b_, 0);
                 break;
             }
             case AirArgKind::VertexId:
@@ -5050,6 +5083,16 @@ private:
             out_ptr.kind = PtrKind::VisibleFuncTable;
             out_ptr.vft_location = field_id;
             if (record_meta) record_binding(NM_AIR_BIND_VISIBLE_FN_TABLE, rec_arg, slot);
+            return true;
+        }
+        if (hit->kind == AirArgKind::PrimitiveAccelerationStructure ||
+            hit->kind == AirArgKind::InstanceAccelerationStructure) {
+            out_ptr.kind = PtrKind::DeviceBuffer;
+            if (record_meta) record_binding(NM_AIR_BIND_BUFFER_DEVICE, rec_arg, slot);
+            return true;
+        }
+        if (hit->kind == AirArgKind::IntersectionFunctionTable) {
+            out_ptr.kind = PtrKind::IntersectionFuncTable;
             return true;
         }
         return false;
@@ -7753,6 +7796,7 @@ private:
 #include "air_barycentric.inc"
 #include "air_icb.inc"
 #include "air_mesh.inc"
+#include "air_raytracing.inc"
 
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
@@ -7790,6 +7834,9 @@ private:
 
         if (is_mesh_intrinsic(name))
             return lower_mesh_intrinsic(name, inst, args, out);
+
+        if (is_raytracing_intrinsic(name))
+            return lower_raytracing_intrinsic(name, inst, args, out);
 
         // No-op LLVM metadata/lifetime/hint intrinsics
         if (starts_with(name, "llvm.lifetime.") || starts_with(name, "llvm.dbg.") ||

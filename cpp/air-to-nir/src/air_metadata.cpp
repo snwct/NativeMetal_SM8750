@@ -161,6 +161,18 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::ArgumentBuffer;
         } else if (key == "air.visible_function_table") {
             arg.kind = AirArgKind::VisibleFunctionTable;
+        } else if (key == "air.primitive_acceleration_structure") {
+            arg.kind = AirArgKind::PrimitiveAccelerationStructure;
+            arg.address_space = 1u;
+            arg.access |= 1u;
+        } else if (key == "air.instance_acceleration_structure") {
+            arg.kind = AirArgKind::InstanceAccelerationStructure;
+            arg.address_space = 1u;
+            arg.access |= 1u;
+        } else if (key == "air.intersection_function_table") {
+            arg.kind = AirArgKind::IntersectionFunctionTable;
+            arg.address_space = 1u;
+            arg.access |= 1u;
         } else if (key == "air.struct_type_info") {
             if (i < node.operands.size()) {
                 const uint32_t md_id = node.operands[i++];

@@ -77,13 +77,13 @@ constexpr const char *kRevisionV34NoAliasRtNoPre =
     "air-to-nir-v34t2c-a750r3-up67-noaliasrt-nopreimm+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 
 constexpr const char *kRevisionAliasRtPre =
-    "air-to-nir-v41-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck-mesh+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
+    "air-to-nir-v42-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck-mesh-rt+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v41-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck-mesh+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
+    "air-to-nir-v42-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck-mesh-rt+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v41-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck-mesh+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
+    "air-to-nir-v42-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck-mesh-rt+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v41-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck-mesh+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
+    "air-to-nir-v42-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw-sparserck-mesh-rt+mesa-6faf5977d56fb4d7b859a6047590e30b2573f811";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -951,6 +951,9 @@ constexpr uint32_t kMtlArgThreadgroupMemory    = 1u;
 constexpr uint32_t kMtlArgTexture              = 2u;
 constexpr uint32_t kMtlArgSampler              = 3u;
 constexpr uint32_t kMtlArgVisibleFunctionTable = 24u;
+constexpr uint32_t kMtlArgPrimitiveAccel       = 25u;
+constexpr uint32_t kMtlArgInstanceAccel        = 26u;
+constexpr uint32_t kMtlArgIft                  = 27u;
 
 constexpr uint32_t kMtlAccessReadOnly  = 0u;
 constexpr uint32_t kMtlAccessReadWrite = 1u;
@@ -976,6 +979,9 @@ constexpr uint32_t kMtlDataPointer = 60u;
 constexpr uint32_t kMtlDataLong    = 103u;
 constexpr uint32_t kMtlDataULong   = 107u;
 constexpr uint32_t kMtlDataVft     = 115u;
+constexpr uint32_t kMtlDataIft     = 116u;
+constexpr uint32_t kMtlDataPrimAS  = 117u;
+constexpr uint32_t kMtlDataInstAS  = 118u;
 
 constexpr uint32_t kReflNoneIdx = 0xFFFFFFFFu;
 
@@ -1066,6 +1072,10 @@ uint32_t parse_mtl_data_type_name(const std::string &raw) {
     if (s.find("texture") != std::string::npos || s.find("depth") != std::string::npos) return kMtlDataTexture;
     if (s == "sampler") return kMtlDataSampler;
     if (s.find("visible_function_table") != std::string::npos) return kMtlDataVft;
+    if (s.find("intersection_function_table") != std::string::npos) return kMtlDataIft;
+    if (s.find("acceleration_structure") != std::string::npos) {
+        return (s.find("instancing") != std::string::npos) ? kMtlDataInstAS : kMtlDataPrimAS;
+    }
 
     auto match_mat = [](const std::string &n, const char *base, uint32_t base_id) -> uint32_t {
         const size_t bl = std::strlen(base);
@@ -1372,6 +1382,9 @@ struct ReflArenaBuilder {
                 bool ind_is_tex = false;
                 bool ind_is_smp = false;
                 bool ind_is_const = false;
+                bool ind_is_prim_as = false;
+                bool ind_is_inst_as = false;
+                bool ind_is_ift = false;
                 uint64_t indirect_first_id = 0u;
                 if (indirect_md != 0u) {
                     const auto *imd = get_md(indirect_md);
@@ -1397,6 +1410,12 @@ struct ReflArenaBuilder {
                                 ind_is_tex = true;
                             } else if (ik == "air.sampler") {
                                 ind_is_smp = true;
+                            } else if (ik == "air.primitive_acceleration_structure") {
+                                ind_is_prim_as = true;
+                            } else if (ik == "air.instance_acceleration_structure") {
+                                ind_is_inst_as = true;
+                            } else if (ik == "air.intersection_function_table") {
+                                ind_is_ift = true;
                             } else if (ik == "air.indirect_constant") {
                                 ind_is_const = true;
                             } else if (ik == "air.read") {
@@ -1436,6 +1455,12 @@ struct ReflArenaBuilder {
                     elem_type_idx = push_node(tx);
                 } else if (ind_is_smp || sm.data_type == kMtlDataSampler) {
                     sm.data_type = kMtlDataSampler;
+                } else if (ind_is_prim_as || sm.data_type == kMtlDataPrimAS) {
+                    sm.data_type = kMtlDataPrimAS;
+                } else if (ind_is_inst_as || sm.data_type == kMtlDataInstAS) {
+                    sm.data_type = kMtlDataInstAS;
+                } else if (ind_is_ift || sm.data_type == kMtlDataIft) {
+                    sm.data_type = kMtlDataIft;
                 } else if (ind_is_buf && !ind_is_const) {
                     sm.data_type = kMtlDataPointer;
                     uint32_t elem_idx = kReflNoneIdx;
@@ -1628,7 +1653,9 @@ struct ArgBufLayoutBuilder {
                                    ik == "air.render_pipeline_state" ||
                                    ik == "air.compute_pipeline_state" ||
                                    ik == "air.depth_stencil_state" ||
-                                   ik == "air.intersection_function_table") {
+                                   ik == "air.intersection_function_table" ||
+                                   ik == "air.primitive_acceleration_structure" ||
+                                   ik == "air.instance_acceleration_structure") {
                             kind = NM_AIR_ARGBUF_VFT; have_kind = true;
                         } else if (ik == "air.indirect_constant") {
                             kind = NM_AIR_ARGBUF_CONSTANT; have_kind = true;
@@ -1863,7 +1890,10 @@ static NmAirStatus nm_air_metallib_inspect_reflection_impl(
             raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
             raw_a.kind != nm::air::AirArgKind::Texture &&
             raw_a.kind != nm::air::AirArgKind::Sampler &&
-            raw_a.kind != nm::air::AirArgKind::VisibleFunctionTable) {
+            raw_a.kind != nm::air::AirArgKind::VisibleFunctionTable &&
+            raw_a.kind != nm::air::AirArgKind::PrimitiveAccelerationStructure &&
+            raw_a.kind != nm::air::AirArgKind::InstanceAccelerationStructure &&
+            raw_a.kind != nm::air::AirArgKind::IntersectionFunctionTable) {
             continue;
         }
 
@@ -1982,6 +2012,15 @@ static NmAirStatus nm_air_metallib_inspect_reflection_impl(
             ra.access = kMtlAccessReadOnly;
         } else if (raw_a.kind == nm::air::AirArgKind::VisibleFunctionTable) {
             ra.type = kMtlArgVisibleFunctionTable;
+            ra.access = kMtlAccessReadOnly;
+        } else if (raw_a.kind == nm::air::AirArgKind::PrimitiveAccelerationStructure) {
+            ra.type = kMtlArgPrimitiveAccel;
+            ra.access = kMtlAccessReadOnly;
+        } else if (raw_a.kind == nm::air::AirArgKind::InstanceAccelerationStructure) {
+            ra.type = kMtlArgInstanceAccel;
+            ra.access = kMtlAccessReadOnly;
+        } else if (raw_a.kind == nm::air::AirArgKind::IntersectionFunctionTable) {
+            ra.type = kMtlArgIft;
             ra.access = kMtlAccessReadOnly;
         }
 

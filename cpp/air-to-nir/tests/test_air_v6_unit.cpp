@@ -8558,6 +8558,251 @@ bool test_m3_p2_2_mesh_object_and_passthrough_vs_ir3(struct ir3_compiler *ir3) {
     std::printf("[PASS] m3_p2_2 object stage + mesh stage + passthrough VS (normal & binning) IR3 compile\n");
     return true;
 }
+
+bool test_m3_p2_3_raytracing_ir3(struct ir3_compiler *ir3) {
+    // 1. air.intersect.instancing.triangle_data.world_space_data -> IR3 compile
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv2f = mb.t_vec(tf32, 2);
+        const uint32_t tv3f = mb.t_vec(tf32, 3);
+        const uint32_t tp_as1 = mb.t_ptr(ti32, 1);
+        const uint32_t tp_f32 = mb.t_ptr(tf32, 1);
+        const uint32_t tp_gen = mb.t_ptr(ti32, 0);
+
+        const uint32_t res_st = mb.t_struct({
+            ti32, tf32, ti32, ti32, tp_as1,
+            ti32, ti32,
+            tv2f, ti1,
+            tv3f, tv3f, tv3f, tv3f,
+            tv3f, tv3f, tv3f, tv3f,
+        });
+        const uint32_t isect_t = mb.t_fn(res_st, {
+            tv3f, tv3f, tf32, tf32, tp_as1, ti32, tp_as1, tp_gen, ti64,
+            ti32, ti32, ti32, ti32, ti32, ti32, ti32, ti32, ti32, ti1, ti1,
+        });
+        const uint32_t null_ift_t = mb.t_fn(tp_as1, {});
+        const uint32_t main_t = mb.t_fn(tv, {tp_as1, tp_f32});
+        const uint32_t f_ift = mb.add_func("air.get_null_intersection_function_table", null_ift_t, true);
+        const uint32_t f_isect = mb.add_func("air.intersect.instancing.triangle_data.world_space_data", isect_t, true);
+        const uint32_t fidx = mb.add_func("m3_p2_3_rt_intersect_cs", main_t, false);
+
+        const uint32_t c_orig = mb.add_const_null(tv3f);
+        const uint32_t c_dir = mb.add_const_null(tv3f);
+        const uint32_t c_f0 = mb.add_const_float(tf32, 0.01f);
+        const uint32_t c_f100 = mb.add_const_float(tf32, 100.0f);
+        const uint32_t c_mask = mb.add_const_int(ti32, 0xFF);
+        const uint32_t c_nullp = mb.add_const_null(tp_gen);
+        const uint32_t c_i64_0 = mb.add_const_int(ti64, 0);
+        const uint32_t c_0 = mb.add_const_int(ti32, 0);
+        const uint32_t c_3 = mb.add_const_int(ti32, 3);
+        const uint32_t c_false = mb.add_const_int(ti1, 0);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst cift{}; cift.kind = InstKind::Call; cift.type_id = tp_as1;
+        cift.callee_val_id = mb.mod.functions[f_ift].value_id;
+        const uint32_t ift_v = mb.emit(fidx, 0, cift);
+
+        AirInst ci{}; ci.kind = InstKind::Call; ci.type_id = res_st;
+        ci.callee_val_id = mb.mod.functions[f_isect].value_id;
+        ci.operands = {
+            c_orig, c_dir, c_f0, c_f100, args[0], c_mask, ift_v, c_nullp, c_i64_0,
+            c_0, c_0, c_0, c_0, c_0, c_3, c_0, c_0, c_0, c_false, c_false,
+        };
+        const uint32_t rv = mb.emit(fidx, 0, ci);
+
+        AirInst ev_d{}; ev_d.kind = InstKind::ExtractValue; ev_d.type_id = tf32;
+        ev_d.operands = {rv}; ev_d.indices = {1};
+        const uint32_t dist_v = mb.emit(fidx, 0, ev_d);
+
+        AirInst ev_w{}; ev_w.kind = InstKind::ExtractValue; ev_w.type_id = tv3f;
+        ev_w.operands = {rv}; ev_w.indices = {16};
+        const uint32_t o2w3 = mb.emit(fidx, 0, ev_w);
+        AirInst ee{}; ee.kind = InstKind::ExtractElement; ee.type_id = tf32;
+        ee.operands = {o2w3, c_0};
+        const uint32_t tx = mb.emit(fidx, 0, ee);
+        AirInst addv{}; addv.kind = InstKind::BinOp; addv.type_id = tf32; addv.opcode = 0;
+        addv.operands = {dist_v, tx};
+        const uint32_t sum = mb.emit(fidx, 0, addv);
+
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {args[1], sum}; st.alignment = 4;
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "m3_p2_3_rt_intersect_cs";
+        AirArgMeta a0{}; a0.arg_index = 0; a0.kind = AirArgKind::InstanceAccelerationStructure;
+        a0.location_index = 0; a0.has_location_index = true; a0.address_space = 1; a0.access = 1;
+        ep.inputs = {a0, make_buf_arg(1, 1, 1, 0, 4)};
+
+        LoweringOptions opts{};
+        opts.bindless = true;
+        opts.capture_nir = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        bool has_va_tbl = false;
+        for (const auto &b : res.meta.bindings) {
+            if (b.desc_slot == 31u && b.kind == NM_AIR_BIND_BUFFER_CONSTANT &&
+                std::strcmp(b.name, "__nm_buf_va_table") == 0) {
+                has_va_tbl = true;
+            }
+        }
+        // Guard against 64-bit loop PHIs (Mesa ir3 emit_phi only handles 32-bit scalar PHIs).
+        bool has_64bit_phi = false;
+        {
+            size_t pos = 0;
+            while (pos < res.nir_text.size()) {
+                size_t nl = res.nir_text.find('\n', pos);
+                std::string line = (nl == std::string::npos)
+                    ? res.nir_text.substr(pos)
+                    : res.nir_text.substr(pos, nl - pos);
+                if (line.find(" = phi ") != std::string::npos &&
+                    (line.find("con 64 ") != std::string::npos ||
+                     line.find("div 64 ") != std::string::npos ||
+                     line.find(" 64 ") != std::string::npos)) {
+                    has_64bit_phi = true;
+                    break;
+                }
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+        }
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || !has_va_tbl || has_64bit_phi) {
+            std::fprintf(stderr, "[FAIL] m3_p2_3 air.intersect IR3 failed: st=%d err=%s va_tbl=%d phi64=%d\n",
+                         res.status, res.error_detail.c_str(), (int)has_va_tbl, (int)has_64bit_phi);
+            return false;
+        }
+    }
+
+    // 2. intersection_query lifecycle + honest rejection of unsupported .curve_data
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv3f = mb.t_vec(tf32, 3);
+        const uint32_t tp_as1 = mb.t_ptr(ti32, 1);
+        const uint32_t tp_f32 = mb.t_ptr(tf32, 1);
+        const uint32_t tp_q = mb.t_ptr(ti32, 0);
+
+        const uint32_t f_alloc = mb.add_func("air.allocate_intersection_query.instancing.triangle_data",
+                                             mb.t_fn(tp_q, {}), true);
+        const uint32_t f_reset = mb.add_func("air.reset_intersection_query.instancing.triangle_data",
+                                             mb.t_fn(tv, {tp_q, tv3f, tv3f, tf32, tf32, tp_as1, ti32,
+                                                          ti32, ti32, ti32, ti32, ti32, ti32, ti32, ti32, ti32, ti1, ti1}), true);
+        const uint32_t f_next = mb.add_func("air.next_intersection_query.instancing.triangle_data",
+                                            mb.t_fn(ti1, {tp_q}), true);
+        const uint32_t f_comm = mb.add_func("air.commit_triangle_intersection_intersection_query.instancing.triangle_data",
+                                            mb.t_fn(tv, {tp_q}), true);
+        const uint32_t f_dist = mb.add_func("air.get_committed_distance_intersection_query.instancing.triangle_data",
+                                            mb.t_fn(tf32, {tp_q}), true);
+        const uint32_t f_dealloc = mb.add_func("air.deallocate_intersection_query.instancing.triangle_data",
+                                               mb.t_fn(tv, {tp_q}), true);
+        const uint32_t fidx = mb.add_func("m3_p2_3_rt_query_cs", mb.t_fn(tv, {tp_as1, tp_f32}), false);
+
+        const uint32_t c_v0 = mb.add_const_null(tv3f);
+        const uint32_t c_f0 = mb.add_const_float(tf32, 0.01f);
+        const uint32_t c_f50 = mb.add_const_float(tf32, 50.0f);
+        const uint32_t c_mask = mb.add_const_int(ti32, 0xFF);
+        const uint32_t c_0 = mb.add_const_int(ti32, 0);
+        const uint32_t c_3 = mb.add_const_int(ti32, 3);
+        const uint32_t c_false = mb.add_const_int(ti1, 0);
+
+        mb.begin_func_body(fidx, 3);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst qa{}; qa.kind = InstKind::Call; qa.type_id = tp_q;
+        qa.callee_val_id = mb.mod.functions[f_alloc].value_id;
+        const uint32_t qv = mb.emit(fidx, 0, qa);
+
+        AirInst qr{}; qr.kind = InstKind::Call; qr.type_id = tv;
+        qr.callee_val_id = mb.mod.functions[f_reset].value_id;
+        qr.operands = {qv, c_v0, c_v0, c_f0, c_f50, args[0], c_mask,
+                       c_0, c_0, c_0, c_0, c_0, c_3, c_0, c_0, c_0, c_false, c_false};
+        mb.emit(fidx, 0, qr, false);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_true_bb = 1;
+        mb.emit(fidx, 0, br0, false);
+
+        AirInst qn{}; qn.kind = InstKind::Call; qn.type_id = ti1;
+        qn.callee_val_id = mb.mod.functions[f_next].value_id;
+        qn.operands = {qv};
+        const uint32_t has_next = mb.emit(fidx, 1, qn);
+        AirInst qc{}; qc.kind = InstKind::Call; qc.type_id = tv;
+        qc.callee_val_id = mb.mod.functions[f_comm].value_id;
+        qc.operands = {qv};
+        mb.emit(fidx, 1, qc, false);
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_is_cond = true;
+        br1.br_cond_val = has_next; br1.br_true_bb = 1; br1.br_false_bb = 2;
+        mb.emit(fidx, 1, br1, false);
+
+        AirInst qd{}; qd.kind = InstKind::Call; qd.type_id = tf32;
+        qd.callee_val_id = mb.mod.functions[f_dist].value_id;
+        qd.operands = {qv};
+        const uint32_t dv = mb.emit(fidx, 2, qd);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {args[1], dv}; st.alignment = 4;
+        mb.emit(fidx, 2, st, false);
+        AirInst qda{}; qda.kind = InstKind::Call; qda.type_id = tv;
+        qda.callee_val_id = mb.mod.functions[f_dealloc].value_id;
+        qda.operands = {qv};
+        mb.emit(fidx, 2, qda, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 2, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "m3_p2_3_rt_query_cs";
+        AirArgMeta a0{}; a0.arg_index = 0; a0.kind = AirArgKind::InstanceAccelerationStructure;
+        a0.location_index = 0; a0.has_location_index = true; a0.address_space = 1; a0.access = 1;
+        ep.inputs = {a0, make_buf_arg(1, 1, 1, 0, 4)};
+
+        LoweringOptions opts{};
+        opts.bindless = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] m3_p2_3 intersection_query IR3 failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+    }
+
+    // 3. Unsupported .curve_data tag must fail honestly
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tp_q = mb.t_ptr(ti32, 0);
+        const uint32_t f_curve = mb.add_func("air.allocate_intersection_query.curve_data", mb.t_fn(tp_q, {}), true);
+        const uint32_t fidx = mb.add_func("m3_p2_3_rt_curve_reject", mb.t_fn(tv, {}), false);
+        mb.begin_func_body(fidx, 1);
+        AirInst c{}; c.kind = InstKind::Call; c.type_id = tp_q; c.callee_val_id = mb.mod.functions[f_curve].value_id;
+        (void)mb.emit(fidx, 0, c);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "m3_p2_3_rt_curve_reject";
+        LoweringOptions opts{};
+        opts.bindless = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (res.status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
+            std::fprintf(stderr, "[FAIL] m3_p2_3 curve_data expected NM_AIR_ERR_UNSUPPORTED_INTRINSIC, got %d\n",
+                         res.status);
+            return false;
+        }
+    }
+
+    std::printf("[PASS] m3_p2_3 raytracing IR3 lowering: intersect.instancing.triangle_data.world_space_data + intersection_query loop + curve_data reject\n");
+    return true;
+}
 #endif
 
 int main() {
@@ -8915,6 +9160,7 @@ int main() {
     if (!test_m3_p1_3_bf16_convert_and_tex_cmpxchg_ptr(ir3)) ++failures;
     if (!test_m3_p2_2_mesh_metadata_layout()) ++failures;
     if (!test_m3_p2_2_mesh_object_and_passthrough_vs_ir3(ir3)) ++failures;
+    if (!test_m3_p2_3_raytracing_ir3(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

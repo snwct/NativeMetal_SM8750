@@ -247,6 +247,9 @@ enum class AirArgKind : uint8_t {
     Payload,
     MeshGridProperties,
     MeshOutput,
+    PrimitiveAccelerationStructure,
+    InstanceAccelerationStructure,
+    IntersectionFunctionTable,
 };
 
 enum class AirInterpMode : uint8_t {
