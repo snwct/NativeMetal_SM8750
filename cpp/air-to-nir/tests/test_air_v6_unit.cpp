@@ -8270,8 +8270,8 @@ static bool test_v122_vs_vertex_input_float_vs_int_reflection(ir3_compiler *ir3)
         return false;
     }
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strstr(rev, "air-to-nir-v128-") == nullptr) {
-        std::fprintf(stderr, "[FAIL] v122 expected compiler revision tag air-to-nir-v128-*, got %s\n",
+    if (!rev || std::strstr(rev, "air-to-nir-v129-") == nullptr) {
+        std::fprintf(stderr, "[FAIL] v122 expected compiler revision tag air-to-nir-v129-*, got %s\n",
                      rev ? rev : "(null)");
         return false;
     }

@@ -45631,6 +45631,56 @@ static inline BOOL nm_v2_metal4_enabled(void) {
 }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+// P4c: NativeMetal implements full branchless 32-lane virtual simdgroup_matrix_8x8
+// (init/load/store/multiply_accumulate/async_copy_2d + ggml mul_mv_mma shuffles).
+// ggml-metal queries `supportsFamily:MTLGPUFamilyApple7` solely to enable GPU
+// simdgroup matrix mul (`mul_mm`) and GPU FlashAttention (`flash_attn`).
+// Scope Apple7 strictly to non-system callers belonging to ggml-metal (never
+// WindowServer or macOS frameworks under /System/ or /usr/lib/) so graphics
+// frameworks never assume unsupported render-pass tile shaders or imageblocks.
+static BOOL nm_v2_caller_allows_ai_apple7(void) {
+    static const BOOL sDisabled = []() -> BOOL {
+        const char *dis = getenv("NM_V2_DISABLE_AI_APPLE7");
+        return (dis && dis[0] != '\0' && dis[0] != '0') ? YES : NO;
+    }();
+    if (sDisabled || nm_v2_is_window_server_proc()) return NO;
+
+    void *bt[6] = {};
+    const int n = backtrace(bt, 6);
+    Dl_info extCaller{};
+    BOOL foundExt = NO;
+    for (int i = 1; i < n; ++i) {
+        if (!bt[i]) continue;
+        Dl_info info{};
+        if (!dladdr(bt[i], &info) || !info.dli_fname) continue;
+        if (strstr(info.dli_fname, "NativeAdrenoMetal")) continue;
+        extCaller = info;
+        foundExt = YES;
+        break;
+    }
+    if (!foundExt || !extCaller.dli_fname) return NO;
+    if (strncmp(extCaller.dli_fname, "/System/", 8) == 0 ||
+        strncmp(extCaller.dli_fname, "/usr/lib/", 9) == 0) {
+        return NO;
+    }
+    if (extCaller.dli_sname &&
+        (strncmp(extCaller.dli_sname, "ggml_metal", 10) == 0 ||
+         strncmp(extCaller.dli_sname, "ggml_backend_metal", 18) == 0)) {
+        return YES;
+    }
+    if (strstr(extCaller.dli_fname, "ggml-metal") != nullptr ||
+        strstr(extCaller.dli_fname, "libggml") != nullptr) {
+        return YES;
+    }
+    static const BOOL sHasGgmlMetal = []() -> BOOL {
+        return (dlsym(RTLD_DEFAULT, "ggml_backend_metal_init") != nullptr ||
+                dlsym(RTLD_DEFAULT, "ggml_metal_device_get") != nullptr)
+                   ? YES
+                   : NO;
+    }();
+    return sHasGgmlMetal;
+}
+
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
     switch (gpuFamily) {
         case MTLGPUFamilyCommon1:
@@ -45719,6 +45769,16 @@ static inline BOOL nm_v2_metal4_enabled(void) {
                 return YES;
             }();
             return sWsApple4;
+        }
+        case MTLGPUFamilyApple7: {
+            if (nm_v2_caller_allows_ai_apple7()) {
+                return YES;
+            }
+            static const int sTestApple7 = []() {
+                const char *e = getenv("NM_V2_TEST_APPLE_FAMILY");
+                return (e && e[0]) ? atoi(e) : 0;
+            }();
+            return (sTestApple7 >= 7) ? YES : NO;
         }
         default: {
             static const int sTestAppleFam = []() {

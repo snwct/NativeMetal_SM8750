@@ -1133,6 +1133,94 @@ bool test_live_a830_cs_preamble_consts_and_pow2_spec(const ChipCompiler &c830_pr
     return true;
 }
 
+// 6. Wave 2 P4c: vectorized u16x4 load -> u2u32 -> iand(0x000F/0x00F0) -> i2f32 narrows to
+//    16-bit and.b + direct cov.u16f32 (0 cov.u16u32, 0 cov.s32f32) as in ggml mul_mv_q4_K.
+bool test_live_a830_p4c_vec_u16_quant_unpack(const ChipCompiler &c830) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti16 = mb.t_int(16);
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tv4u16 = mb.t_vec(ti16, 4);
+    const uint32_t tp_in = mb.t_ptr(tv4u16, 1);
+    const uint32_t tp_out = mb.t_ptr(tf32, 1);
+    const uint32_t fidx = mb.add_func("a830_p4c_vec_u16_unpack", mb.t_fn(tv, {tp_in, tp_out, ti32}), false);
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+    const uint32_t c1 = mb.add_const_int(ti32, 1);
+    const uint32_t c2 = mb.add_const_int(ti32, 2);
+    const uint32_t c3 = mb.add_const_int(ti32, 3);
+    const uint32_t cm_lo = mb.add_const_int(ti32, 0x000Fu);
+    const uint32_t cm_hi = mb.add_const_int(ti32, 0x00F0u);
+    mb.begin_func_body(fidx, 1);
+    const auto &a = mb.mod.functions[fidx].arg_value_ids;
+    AirInst gi{}; gi.kind = InstKind::Gep; gi.type_id = tp_in; gi.aux_type_id = tv4u16; gi.operands = {a[0], a[2]};
+    const uint32_t pi = mb.emit(fidx, 0, gi);
+    AirInst li{}; li.kind = InstKind::Load; li.type_id = tv4u16; li.operands = {pi}; li.alignment = 8;
+    const uint32_t v4 = mb.emit(fidx, 0, li);
+    uint32_t acc = 0;
+    const uint32_t lanes[4] = {c0, c1, c2, c3};
+    for (int k = 0; k < 4; ++k) {
+        AirInst ex{}; ex.kind = InstKind::ExtractElement; ex.type_id = ti16; ex.operands = {v4, lanes[k]};
+        const uint32_t h = mb.emit(fidx, 0, ex);
+        // ZExt i16 -> i32 (opcode 1)
+        AirInst zx{}; zx.kind = InstKind::Cast; zx.type_id = ti32; zx.opcode = 1; zx.operands = {h};
+        const uint32_t w = mb.emit(fidx, 0, zx);
+        // And i32 (opcode 10)
+        AirInst mlo{}; mlo.kind = InstKind::BinOp; mlo.type_id = ti32; mlo.opcode = 10; mlo.operands = {w, cm_lo};
+        const uint32_t vlo = mb.emit(fidx, 0, mlo);
+        AirInst mhi{}; mhi.kind = InstKind::BinOp; mhi.type_id = ti32; mhi.opcode = 10; mhi.operands = {w, cm_hi};
+        const uint32_t vhi = mb.emit(fidx, 0, mhi);
+        // SIToFP i32 -> f32 (opcode 5)
+        AirInst flo{}; flo.kind = InstKind::Cast; flo.type_id = tf32; flo.opcode = 5; flo.operands = {vlo};
+        const uint32_t f0 = mb.emit(fidx, 0, flo);
+        AirInst fhi{}; fhi.kind = InstKind::Cast; fhi.type_id = tf32; fhi.opcode = 5; fhi.operands = {vhi};
+        const uint32_t f1 = mb.emit(fidx, 0, fhi);
+        AirInst s{}; s.kind = InstKind::BinOp; s.type_id = tf32; s.opcode = 0; s.operands = {f0, f1};
+        const uint32_t sv = mb.emit(fidx, 0, s);
+        if (k == 0) {
+            acc = sv;
+        } else {
+            AirInst add{}; add.kind = InstKind::BinOp; add.type_id = tf32; add.opcode = 0; add.operands = {acc, sv};
+            acc = mb.emit(fidx, 0, add);
+        }
+    }
+    AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_out; go.aux_type_id = tf32; go.operands = {a[1], a[2]};
+    const uint32_t po = mb.emit(fidx, 0, go);
+    AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, acc}; st.alignment = 4;
+    mb.emit(fidx, 0, st, false);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "a830_p4c_vec_u16_unpack";
+    ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+    ep.inputs = {
+        make_buf_arg(0, 0, 1, 1, 0, 8),
+        make_buf_arg(1, 1, 1, 2, 0, 4),
+        make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+    };
+
+    LoweringOptions opts{};
+    opts.bindless = true;
+    opts.global_addr_buffer_mask = 1u;
+    opts.capture_disasm = true;
+
+    LoweringResult res = compile_air_entry_to_ir3(c830.ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+    if (!check(res.status == NM_AIR_OK, "P4c vec_u16_unpack compile OK")) return false;
+    if (!check(res.disasm_text.find("cov.u16f32") != std::string::npos &&
+               res.disasm_text.find("cov.u16u32") == std::string::npos &&
+               res.disasm_text.find("cov.s32f32") == std::string::npos,
+               "P4c vec_u16_unpack lowers to direct cov.u16f32 with 0 cov.u16u32 and 0 cov.s32f32")) {
+        std::fprintf(stderr, "  disasm:\n%s\n", res.disasm_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] A830 P4c vec u16x4 quant unpack: direct cov.u16f32, 0 cov.u16u32, 0 cov.s32f32 (full_r=%u)\n",
+                res.reflection.full_reg_footprint);
+    return true;
+}
+
 #endif // NM_AIR_HAS_MESA
 
 } // namespace
@@ -1176,6 +1264,7 @@ int main(int argc, char **argv) {
     if (!test_live_pvtmem_spill_qctdd10982019_and_cache(c740, c750, c830, dump_dir)) ++failures;
     if (!test_live_float_atomics_cas_lowering(c740, c750, c830, dump_dir)) ++failures;
     if (!test_live_a830_cs_preamble_consts_and_pow2_spec(c830)) ++failures;
+    if (!test_live_a830_p4c_vec_u16_quant_unpack(c830)) ++failures;
 
     c740.destroy();
     c750.destroy();

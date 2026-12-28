@@ -8503,6 +8503,30 @@ void simplify_sub16_unpack_and_rcp_chain(nir_shader *nir) {
         }
         return nullptr;
     };
+    static const bool s_no_vec_u16 = []() {
+        const char *e = std::getenv("NM_AIR_NO_VEC_U16_UNPACK");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    // Handles both scalar `u2u32(v16.k)` (e.g. from vectorized `ldg.u16.4` / `ldib.u16.4`)
+    // and lane extraction from vectorized `v32 = u2u32(v16); op(v32.k, ...)` so quantized
+    // unpacks like `float(q1[j] & 0x000f)` stay in 16-bit half regs and convert directly
+    // via `cov.u16f32` without burning full 32-bit regs on `cov.u16u32` + 32-bit `and.b`.
+    auto unwrap_u2u32_lane_from_16 = [&](nir_builder *b, nir_def *d, uint8_t swiz) -> nir_def * {
+        if (!d || d->bit_size != 32u || swiz >= d->num_components) return nullptr;
+        if (d->num_components == 1u && swiz == 0u) {
+            if (nir_def *sc = unwrap_u2u32_from_16(d)) return sc;
+        }
+        if (s_no_vec_u16) return nullptr;
+        nir_instr *ins = nir_def_instr(d);
+        if (!ins || ins->type != nir_instr_type_alu) return nullptr;
+        nir_alu_instr *a = nir_instr_as_alu(ins);
+        if (a->op != nir_op_u2u32) return nullptr;
+        nir_def *s = a->src[0].src.ssa;
+        if (!s || s->bit_size != 16u) return nullptr;
+        const uint8_t lane = a->src[0].swizzle[swiz];
+        if (lane >= s->num_components) return nullptr;
+        return (s->num_components == 1u) ? s : nir_channel(b, s, lane);
+    };
     auto unwrap_u8_to_u16_src = [&](nir_builder *b, nir_def *d) -> nir_def * {
         if (!is_scalar(d) || d->bit_size != 8u) return nullptr;
         uint32_t c = 0u;
@@ -8535,12 +8559,12 @@ void simplify_sub16_unpack_and_rcp_chain(nir_shader *nir) {
                         const unsigned bs = alu->def.bit_size;
 
                         // 1. ushr(u2u32(x16), k) (0 < k < 16) -> u2u32(ushr(x16, k))
-                        if (alu->op == nir_op_ushr && bs == 32u &&
-                            alu->src[0].swizzle[0] == 0u && alu->src[1].swizzle[0] == 0u) {
+                        if (alu->op == nir_op_ushr && bs == 32u && alu->src[1].swizzle[0] == 0u) {
                             uint32_t sh = 0u;
-                            if (nir_def *x16 = unwrap_u2u32_from_16(alu->src[0].src.ssa)) {
-                                if (get_u32_const(alu->src[1].src.ssa, sh) && sh > 0u && sh < 16u) {
-                                    b.cursor = nir_before_instr(&alu->instr);
+                            if (get_u32_const(alu->src[1].src.ssa, sh) && sh > 0u && sh < 16u) {
+                                b.cursor = nir_before_instr(&alu->instr);
+                                if (nir_def *x16 = unwrap_u2u32_lane_from_16(&b, alu->src[0].src.ssa,
+                                                                             alu->src[0].swizzle[0])) {
                                     nir_def *rep = nir_u2u32(&b, nir_ushr_imm(&b, x16, sh));
                                     nir_def_replace(&alu->def, rep);
                                     ++iter_hits;
@@ -8551,17 +8575,20 @@ void simplify_sub16_unpack_and_rcp_chain(nir_shader *nir) {
                         }
 
                         // 2. iand(u2u32(x16), m) (m <= 0xFFFF) -> u2u32(iand(x16, m))
-                        if (alu->op == nir_op_iand && bs == 32u &&
-                            alu->src[0].swizzle[0] == 0u && alu->src[1].swizzle[0] == 0u) {
+                        if (alu->op == nir_op_iand && bs == 32u) {
                             uint32_t m = 0u;
                             nir_def *x16 = nullptr;
-                            if (get_u32_const(alu->src[1].src.ssa, m) && m <= 0xFFFFu) {
-                                x16 = unwrap_u2u32_from_16(alu->src[0].src.ssa);
-                            } else if (get_u32_const(alu->src[0].src.ssa, m) && m <= 0xFFFFu) {
-                                x16 = unwrap_u2u32_from_16(alu->src[1].src.ssa);
+                            b.cursor = nir_before_instr(&alu->instr);
+                            if (alu->src[1].swizzle[0] == 0u &&
+                                get_u32_const(alu->src[1].src.ssa, m) && m <= 0xFFFFu) {
+                                x16 = unwrap_u2u32_lane_from_16(&b, alu->src[0].src.ssa,
+                                                                alu->src[0].swizzle[0]);
+                            } else if (alu->src[0].swizzle[0] == 0u &&
+                                       get_u32_const(alu->src[0].src.ssa, m) && m <= 0xFFFFu) {
+                                x16 = unwrap_u2u32_lane_from_16(&b, alu->src[1].src.ssa,
+                                                                alu->src[1].swizzle[0]);
                             }
                             if (x16) {
-                                b.cursor = nir_before_instr(&alu->instr);
                                 nir_def *v16 = (m == 0xFFu && is_u16_known_u8(x16))
                                     ? x16
                                     : nir_iand_imm(&b, x16, m);
@@ -8574,10 +8601,10 @@ void simplify_sub16_unpack_and_rcp_chain(nir_shader *nir) {
                         }
 
                         // 3. u2u8(u2u32(x16)) -> u2u8(x16), u2u16(u2u32(x16)) -> x16
-                        if ((alu->op == nir_op_u2u8 || alu->op == nir_op_u2u16) &&
-                            alu->src[0].swizzle[0] == 0u) {
-                            if (nir_def *x16 = unwrap_u2u32_from_16(alu->src[0].src.ssa)) {
-                                b.cursor = nir_before_instr(&alu->instr);
+                        if (alu->op == nir_op_u2u8 || alu->op == nir_op_u2u16) {
+                            b.cursor = nir_before_instr(&alu->instr);
+                            if (nir_def *x16 = unwrap_u2u32_lane_from_16(&b, alu->src[0].src.ssa,
+                                                                         alu->src[0].swizzle[0])) {
                                 nir_def *rep = (alu->op == nir_op_u2u16) ? x16 : nir_u2u8(&b, x16);
                                 nir_def_replace(&alu->def, rep);
                                 ++iter_hits;
@@ -8614,10 +8641,10 @@ void simplify_sub16_unpack_and_rcp_chain(nir_shader *nir) {
                         }
 
                         // 5. i2f32(u2u32(x16)) / u2f32(u2u32(x16)) -> u2f32(x16) (`cov.u16f32` directly!)
-                        if ((alu->op == nir_op_i2f32 || alu->op == nir_op_u2f32) && bs == 32u &&
-                            alu->src[0].swizzle[0] == 0u) {
-                            if (nir_def *x16 = unwrap_u2u32_from_16(alu->src[0].src.ssa)) {
-                                b.cursor = nir_before_instr(&alu->instr);
+                        if ((alu->op == nir_op_i2f32 || alu->op == nir_op_u2f32) && bs == 32u) {
+                            b.cursor = nir_before_instr(&alu->instr);
+                            if (nir_def *x16 = unwrap_u2u32_lane_from_16(&b, alu->src[0].src.ssa,
+                                                                         alu->src[0].swizzle[0])) {
                                 nir_def *rep = nir_u2f32(&b, x16);
                                 nir_def_replace(&alu->def, rep);
                                 ++iter_hits;
