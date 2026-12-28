@@ -164,6 +164,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NMV2IndirectCommandBuffer.h"
 #include "NMV2IndirectGpuEncoder.h"
 #include "NMV2BorderColorTable.h"
+#include "NMV2StagingPool.h"
 #include "NMV2MsaaResolve.h"
 #include "NMV2ResourceStateCommandEncoder.h"
 #include "NMV2MeshPipeline.h"
@@ -7361,6 +7362,7 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
     [self _reapPendingOwnedBos];
     [self _purgeOwnedBoPoolForFault:NO];
     [self _purgeTransientBoPool];
+    nmv2_staging_pool_drain_owner((__bridge const void *)self);
     [self _purgeSmallBufferSlabsForFault:NO];
     [self _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO];
     if (_dev) {
@@ -10323,6 +10325,7 @@ nmv2_ios_root_unlocked:
 
 - (void)dealloc {
     nmv2_border_color_release_owner((__bridge const void *)self);
+    nmv2_staging_pool_drain_owner((__bridge const void *)self);
     nmv2_msaa_resolve_release_owner((__bridge const void *)self);
     if (_rtCompletionExecutor) {
         _rtCompletionExecutor->stop();
@@ -16965,27 +16968,23 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         const uint64_t stageBytes = stageSliceBytes * (uint64_t)region.size.depth;
         id<MTLDevice> devObj = _device;
         if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) return;
-        id<MTLBuffer> stage = [devObj newBufferWithLength:(NSUInteger)stageBytes options:MTLResourceStorageModeShared];
+        NMV2DeviceState *st = nm_v2_state(devObj);
+        const void *poolOwner = st ? (__bridge const void *)st : (__bridge const void *)devObj;
+        id<MTLBuffer> stage = nmv2_staging_pool_acquire(poolOwner, devObj, stageBytes);
         if (!stage || !stage.contents) {
             nm_v2_oslog_err("replaceRegion tiled upload: staging buffer alloc failed bytes=%llu",
                             (unsigned long long)stageBytes);
             return;
         }
-        uint8_t *dstBytes = (uint8_t *)stage.contents;
-        const uint8_t *srcBytes = (const uint8_t *)pixelBytes;
-        for (NSUInteger z = 0; z < region.size.depth; ++z) {
-            uint8_t *dstSlice = dstBytes + (uint64_t)z * stageSliceBytes;
-            const uint8_t *srcSlice = srcBytes + (uint64_t)z * srcBpi;
-            for (uint64_t y = 0; y < copyBy; ++y) {
-                memcpy(dstSlice + y * stageBpr, srcSlice + y * srcBpr, (size_t)rowBytes);
-            }
-        }
-        NMV2DeviceState *st = nm_v2_state(devObj);
+        nmv2_staging_copy_2d_slices((uint8_t *)stage.contents, stageBpr, stageSliceBytes,
+                                    (const uint8_t *)pixelBytes, (uint64_t)srcBpr, srcBpi,
+                                    rowBytes, copyBy, (uint64_t)region.size.depth);
         id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
                                    : [devObj newCommandQueueWithMaxCommandBufferCount:1];
         id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
         id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
         if (!q || !cb || !blit) {
+            nmv2_staging_pool_release_buffer(poolOwner, stage);
             nm_v2_oslog_err("replaceRegion tiled upload: failed to create blit encoder (q=%d cb=%d blit=%d)",
                             q != nil, cb != nil, blit != nil);
             return;
@@ -17003,7 +17002,9 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+        if (cb.status == MTLCommandBufferStatusCompleted && cb.error == nil) {
+            nmv2_staging_pool_release_buffer(poolOwner, stage);
+        } else {
             nm_v2_oslog_err("replaceRegion tiled upload failed status=%lu err=%s",
                             (unsigned long)cb.status,
                             cb.error ? (cb.error.localizedDescription.UTF8String ?: "unknown") : "nil");
@@ -17301,14 +17302,18 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         const uint64_t stageBytes = stageSliceBytes * (uint64_t)region.size.depth;
         id<MTLDevice> devObj = _device;
         if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) return;
-        id<MTLBuffer> stage = [devObj newBufferWithLength:(NSUInteger)stageBytes options:MTLResourceStorageModeShared];
-        if (!stage || !stage.contents) return;
         NMV2DeviceState *st = nm_v2_state(devObj);
+        const void *poolOwner = st ? (__bridge const void *)st : (__bridge const void *)devObj;
+        id<MTLBuffer> stage = nmv2_staging_pool_acquire(poolOwner, devObj, stageBytes);
+        if (!stage || !stage.contents) return;
         id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
                                    : [devObj newCommandQueueWithMaxCommandBufferCount:1];
         id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
         id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
-        if (!q || !cb || !blit) return;
+        if (!q || !cb || !blit) {
+            nmv2_staging_pool_release_buffer(poolOwner, stage);
+            return;
+        }
         [blit copyFromTexture:(id<MTLTexture>)self
                   sourceSlice:slice
                   sourceLevel:level
@@ -17323,15 +17328,10 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.status == MTLCommandBufferStatusCompleted && cb.error == nil) {
-            const uint8_t *srcBytes = (const uint8_t *)stage.contents;
-            uint8_t *dstBytes = (uint8_t *)pixelBytes;
-            for (NSUInteger z = 0; z < region.size.depth; ++z) {
-                const uint8_t *srcSlice = srcBytes + (uint64_t)z * stageSliceBytes;
-                uint8_t *dstSlice = dstBytes + (uint64_t)z * dstBpi;
-                for (uint64_t y = 0; y < copyBy; ++y) {
-                    memcpy(dstSlice + y * dstBpr, srcSlice + y * stageBpr, (size_t)rowBytes);
-                }
-            }
+            nmv2_staging_copy_2d_slices((uint8_t *)pixelBytes, (uint64_t)dstBpr, dstBpi,
+                                        (const uint8_t *)stage.contents, stageBpr, stageSliceBytes,
+                                        rowBytes, copyBy, (uint64_t)region.size.depth);
+            nmv2_staging_pool_release_buffer(poolOwner, stage);
         }
         return;
     }

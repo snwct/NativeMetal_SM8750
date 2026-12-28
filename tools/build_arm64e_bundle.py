@@ -520,6 +520,7 @@ def compile_cpp_and_objc(
     units.append((objc_dir / "NMV2IndirectCommandBuffer.mm", obj_dir / "NMV2IndirectCommandBuffer.o", objc_flags))
     units.append((objc_dir / "NMV2IndirectGpuEncoder.mm", obj_dir / "NMV2IndirectGpuEncoder.o", objc_flags))
     units.append((objc_dir / "NMV2BorderColorTable.mm", obj_dir / "NMV2BorderColorTable.o", objc_flags))
+    units.append((objc_dir / "NMV2StagingPool.mm", obj_dir / "NMV2StagingPool.o", objc_flags))
     units.append((objc_dir / "NMV2MsaaResolve.mm", obj_dir / "NMV2MsaaResolve.o", objc_flags))
     units.append((objc_dir / "NMV2ResourceStateCommandEncoder.mm", obj_dir / "NMV2ResourceStateCommandEncoder.o", objc_flags))
     units.append((objc_dir / "NMV2MeshPipeline.mm", obj_dir / "NMV2MeshPipeline.o", objc_flags))

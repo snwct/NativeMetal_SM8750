@@ -33,6 +33,7 @@
 #import "../NativeMetalColorHelpers.h"
 #import "../NMV2CounterSampleBuffer.h"
 #import "../NMV2FunctionLinking.h"
+#import "../NMV2StagingPool.h"
 #import "../NMV2ResidencySet.h"
 #import "../NMV2LogState.h"
 #import "../NMV2MeshPipeline.h"
@@ -5826,6 +5827,21 @@ static void test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface(id<MTLDevi
         assert(a750SharedViewRt != nil);
         assert(nm_v2_host_test_texture_layout(a750SharedViewRt) != NM_LAYOUT_UBWC_4);
 
+        // Wave-1 P3: A830 default (unset) enables Shared-RT UBWC (NM_GPU_FEAT_SHARED_RT_UBWC_DEFAULT),
+        // excludes PixelFormatView, and honors NATIVE_METAL_DISABLE_SHARED_RT_UBWC=1 emergency opt-out.
+        (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_830);
+        id<MTLTexture> a830SharedRt = [dev newTextureWithDescriptor:sharedRtDesc];
+        assert(a830SharedRt != nil);
+        assert(nm_v2_host_test_texture_layout(a830SharedRt) == NM_LAYOUT_UBWC_4);
+        id<MTLTexture> a830SharedViewRt = [dev newTextureWithDescriptor:sharedViewRtDesc];
+        assert(a830SharedViewRt != nil);
+        assert(nm_v2_host_test_texture_layout(a830SharedViewRt) != NM_LAYOUT_UBWC_4);
+        setenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC", "1", 1);
+        id<MTLTexture> a830OptOutSharedRt = [dev newTextureWithDescriptor:sharedRtDesc];
+        assert(a830OptOutSharedRt != nil);
+        assert(nm_v2_host_test_texture_layout(a830OptOutSharedRt) == NM_LAYOUT_LINEAR);
+        unsetenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
+
         (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_740);
     }
 
@@ -9622,6 +9638,110 @@ static void test_metal4_capabilities_and_sampler_reduction_mode(id<MTLDevice> de
         printf("PASS: test_metal4_capabilities_and_sampler_reduction_mode\n");
     }
 }
+
+static void test_staging_pool_and_a830_shared_rt_ubwc_upload(id<MTLDevice> dev) {
+    const uint32_t savedChip = nm_v2_host_test_set_chip_id(dev, NM_ADRENO830_CHIP_ID);
+    const char *origDisPool = getenv("NATIVE_METAL_DISABLE_STAGING_POOL");
+    const bool hadOrigDisPool = (origDisPool != nullptr);
+    const std::string savedDisPool = origDisPool ? std::string(origDisPool) : std::string();
+    unsetenv("NATIVE_METAL_DISABLE_STAGING_POOL");
+
+    int ownerTag = 0;
+    const void *owner = &ownerTag;
+    nmv2_staging_pool_drain_owner(owner);
+
+    // 1. Acquire/release reuse exact same MTLBuffer + bucket rounding + concurrent distinct buffers.
+    id<MTLBuffer> b1 = nmv2_staging_pool_acquire(owner, dev, 1024u * 1024u);
+    assert(b1 != nil && b1.length == 1024u * 1024u);
+    id<MTLBuffer> b2 = nmv2_staging_pool_acquire(owner, dev, 1024u * 1024u);
+    assert(b2 != nil && b2 != b1);
+    nmv2_staging_pool_release_buffer(owner, b1);
+    nmv2_staging_pool_release_buffer(owner, b1); // duplicate return is a safe no-op
+    uint32_t idleCnt = 0u;
+    uint64_t idleBytes = 0ULL;
+    nmv2_staging_pool_idle_stats(owner, &idleCnt, &idleBytes);
+    assert(idleCnt == 1u && idleBytes == 1024ULL * 1024ULL);
+
+    id<MTLBuffer> b1Reuse = nmv2_staging_pool_acquire(owner, dev, 900u * 1024u);
+    assert(b1Reuse == b1);
+    nmv2_staging_pool_release_buffer(owner, b1Reuse);
+    nmv2_staging_pool_release_buffer(owner, b2);
+    nmv2_staging_pool_idle_stats(owner, &idleCnt, &idleBytes);
+    assert(idleCnt == 2u && idleBytes == 2ULL * 1024ULL * 1024ULL);
+
+    // 2. Total byte cap (48 MiB) LRU eviction + oversized (>32 MiB) non-pooling.
+    id<MTLBuffer> m1 = nmv2_staging_pool_acquire(owner, dev, 16ULL * 1024ULL * 1024ULL);
+    id<MTLBuffer> m2 = nmv2_staging_pool_acquire(owner, dev, 16ULL * 1024ULL * 1024ULL);
+    id<MTLBuffer> m3 = nmv2_staging_pool_acquire(owner, dev, 16ULL * 1024ULL * 1024ULL);
+    id<MTLBuffer> m4 = nmv2_staging_pool_acquire(owner, dev, 16ULL * 1024ULL * 1024ULL);
+    assert(m1 && m2 && m3 && m4);
+    assert(m1.length == 16ULL * 1024ULL * 1024ULL);
+    nmv2_staging_pool_release_buffer(owner, m1);
+    nmv2_staging_pool_release_buffer(owner, m2);
+    nmv2_staging_pool_release_buffer(owner, m3);
+    nmv2_staging_pool_release_buffer(owner, m4);
+    nmv2_staging_pool_idle_stats(owner, &idleCnt, &idleBytes);
+    assert(idleCnt <= 4u && idleBytes <= 48ULL * 1024ULL * 1024ULL);
+
+    id<MTLBuffer> huge = nmv2_staging_pool_acquire(owner, dev, 36ULL * 1024ULL * 1024ULL);
+    assert(huge != nil && huge.length >= 36ULL * 1024ULL * 1024ULL);
+    const uint64_t bytesBeforeHuge = idleBytes;
+    nmv2_staging_pool_release_buffer(owner, huge);
+    nmv2_staging_pool_idle_stats(owner, &idleCnt, &idleBytes);
+    assert(idleBytes == bytesBeforeHuge);
+
+    // 3. Drain releases all idle buffers back to zero.
+    nmv2_staging_pool_drain_owner(owner);
+    nmv2_staging_pool_idle_stats(owner, &idleCnt, &idleBytes);
+    assert(idleCnt == 0u && idleBytes == 0ULL);
+
+    // 4. Pitched & contiguous 2D/3D copy helper byte-exact verification.
+    {
+        std::vector<uint8_t> src(64u * 8u, 0u);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+        std::vector<uint8_t> dstContig(src.size(), 0xAAu);
+        nmv2_staging_copy_2d_slices(dstContig.data(), 64u, 256u, src.data(), 64u, 256u, 64u, 4u, 2u);
+        assert(dstContig == src);
+
+        // Pitched copy: copy 12 bytes/row out of 16-byte src stride into 32-byte dst stride, 3 rows x 2 slices.
+        std::vector<uint8_t> srcP(16u * 3u * 2u, 0u);
+        for (size_t i = 0; i < srcP.size(); ++i) srcP[i] = (uint8_t)((i * 19u + 7u) & 0xFFu);
+        std::vector<uint8_t> dstP(32u * 3u * 2u, 0x5Au);
+        nmv2_staging_copy_2d_slices(dstP.data(), 32u, 96u, srcP.data(), 16u, 48u, 12u, 3u, 2u);
+        for (uint64_t z = 0; z < 2; ++z) {
+            for (uint64_t y = 0; y < 3; ++y) {
+                for (uint64_t x = 0; x < 12; ++x) {
+                    assert(dstP[z * 96u + y * 32u + x] == srcP[z * 48u + y * 16u + x]);
+                }
+                for (uint64_t x = 12; x < 32; ++x) {
+                    assert(dstP[z * 96u + y * 32u + x] == 0x5Au);
+                }
+            }
+        }
+    }
+
+    // 5. A830 Shared RT UBWC replaceRegion: + getBytes: exercises pooled staging path without crash.
+    {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:137
+                                                                                     height:93
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+        assert(tex != nil && nm_v2_host_test_texture_layout(tex) == NM_LAYOUT_UBWC_4);
+        std::vector<uint8_t> pixels(137u * 93u * 4u, 0x3Cu);
+        std::vector<uint8_t> outPixels(137u * 93u * 4u, 0u);
+        [tex replaceRegion:MTLRegionMake2D(0, 0, 137, 93) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:137u * 4u];
+        [tex replaceRegion:MTLRegionMake2D(0, 0, 137, 93) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:137u * 4u];
+        [tex getBytes:outPixels.data() bytesPerRow:137u * 4u fromRegion:MTLRegionMake2D(0, 0, 137, 93) mipmapLevel:0];
+    }
+
+    if (hadOrigDisPool) setenv("NATIVE_METAL_DISABLE_STAGING_POOL", savedDisPool.c_str(), 1);
+    else unsetenv("NATIVE_METAL_DISABLE_STAGING_POOL");
+    (void)nm_v2_host_test_set_chip_id(dev, savedChip);
+    printf("PASS: NMV2StagingPool reuse/LRU-cap/drain/pitched-copy and A830 Shared-RT UBWC upload\n");
+}
 #pragma clang diagnostic pop
 
 int main() {
@@ -9712,6 +9832,7 @@ int main() {
         NMV2_RUN_TEST(test_g04_gpu_icb_encoder_fail_closed, dev);
         NMV2_RUN_TEST(test_g05_g06_tensor_scales_and_subbyte, dev);
         NMV2_RUN_TEST(test_metal4_capabilities_and_sampler_reduction_mode, dev);
+        NMV2_RUN_TEST(test_staging_pool_and_a830_shared_rt_ubwc_upload, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
