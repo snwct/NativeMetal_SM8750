@@ -100,7 +100,7 @@ static NSError *nmv2_m4_counter_error(NSString *msg) {
 - (void)setLabel:(NSString *)label {
     std::lock_guard<std::mutex> lock(_mu);
     _label = label ? [label copy] : nil;
-    _sampleBuffer.backingBuffer.label = _label;
+    if (_label) _sampleBuffer.backingBuffer.label = _label;
 }
 
 - (NSUInteger)count {

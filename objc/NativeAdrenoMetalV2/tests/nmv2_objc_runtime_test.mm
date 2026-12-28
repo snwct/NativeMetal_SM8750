@@ -8624,6 +8624,146 @@ static void test_metal4_compiler_archive_and_counter_heap(id<MTLDevice> dev) {
         assert([arch.label isEqualToString:@"m4_reloaded_archive"]);
         [[NSFileManager defaultManager] removeItemAtURL:tmpUrl error:nil];
 
+        // 3. Bug #R3-1 regression: MTL4Compiler / MTL4Archive / MTL4AccelerationStructure /
+        //    MTL4CounterHeap / MTLTensor must never forward nil label to Apple descriptors or
+        //    backing objects (macOS 27.3 MTL{Compute,Render}PipelineDescriptorInternal assert
+        //    `label must not be nil.` and SIGABRT).
+        {
+            Class libCls = objc_getClass("NMV2Library");
+            assert(libCls != Nil);
+            id<MTLLibrary> synthLib = [[libCls alloc] init];
+            Ivar devIv = class_getInstanceVariable(libCls, "_device");
+            Ivar fnsIv = class_getInstanceVariable(libCls, "_functions");
+            assert(devIv != nullptr && fnsIv != nullptr);
+            object_setIvar(synthLib, devIv, dev);
+            NSMutableDictionary *fns = [NSMutableDictionary dictionary];
+            fns[@"m4_nil_cs"] = make_synthetic_ir3_function(dev, @"m4_nil_cs", MTLFunctionTypeKernel);
+            fns[@"m4_nil_vs"] = make_synthetic_ir3_function(dev, @"m4_nil_vs", MTLFunctionTypeVertex);
+            fns[@"m4_nil_fs"] = make_synthetic_ir3_function(dev, @"m4_nil_fs", MTLFunctionTypeFragment);
+            fns[@"m4_nil_obj"] = make_synthetic_ir3_function(dev, @"m4_nil_obj", MTLFunctionTypeObject);
+            fns[@"m4_nil_mesh"] = make_synthetic_ir3_function(dev, @"m4_nil_mesh", MTLFunctionTypeMesh);
+            object_setIvar(synthLib, fnsIv, fns);
+
+            MTL4CompilerDescriptor *nilCompDesc = [[MTL4CompilerDescriptor alloc] init];
+            nilCompDesc.label = nil;
+            nilCompDesc.pipelineDataSetSerializer = serializer;
+            err = nil;
+            id<MTL4Compiler> nilComp = [dev newCompilerWithDescriptor:nilCompDesc error:&err];
+            assert(nilComp != nil && err == nil && nilComp.label == nil);
+
+            // Compute pipeline with nil label (direct + specialized descriptor with nil specializedName)
+            MTL4LibraryFunctionDescriptor *csFd = [[MTL4LibraryFunctionDescriptor alloc] init];
+            csFd.library = synthLib;
+            csFd.name = @"m4_nil_cs";
+            MTL4ComputePipelineDescriptor *csDesc4 = [[MTL4ComputePipelineDescriptor alloc] init];
+            csDesc4.label = nil;
+            csDesc4.computeFunctionDescriptor = csFd;
+            err = nil;
+            id<MTLComputePipelineState> csPso =
+                [nilComp newComputePipelineStateWithDescriptor:csDesc4 compilerTaskOptions:nil error:&err];
+            assert(csPso != nil && err == nil);
+
+            MTL4SpecializedFunctionDescriptor *specCsFd = [[MTL4SpecializedFunctionDescriptor alloc] init];
+            specCsFd.functionDescriptor = csFd;
+            specCsFd.specializedName = nil;
+            specCsFd.constantValues = nil;
+            MTL4ComputePipelineDescriptor *specCsDesc4 = [[MTL4ComputePipelineDescriptor alloc] init];
+            specCsDesc4.label = nil;
+            specCsDesc4.computeFunctionDescriptor = specCsFd;
+            err = nil;
+            id<MTLComputePipelineState> specCsPso =
+                [nilComp newComputePipelineStateWithDescriptor:specCsDesc4 compilerTaskOptions:nil error:&err];
+            assert(specCsPso != nil && err == nil);
+
+            // Render pipeline with nil label + specialization with nil label
+            MTL4LibraryFunctionDescriptor *vsFd = [[MTL4LibraryFunctionDescriptor alloc] init];
+            vsFd.library = synthLib;
+            vsFd.name = @"m4_nil_vs";
+            MTL4LibraryFunctionDescriptor *fsFd = [[MTL4LibraryFunctionDescriptor alloc] init];
+            fsFd.library = synthLib;
+            fsFd.name = @"m4_nil_fs";
+            MTL4RenderPipelineDescriptor *rpDesc4 = [[MTL4RenderPipelineDescriptor alloc] init];
+            rpDesc4.label = nil;
+            rpDesc4.vertexFunctionDescriptor = vsFd;
+            rpDesc4.fragmentFunctionDescriptor = fsFd;
+            rpDesc4.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            err = nil;
+            id<MTLRenderPipelineState> rpPso =
+                [nilComp newRenderPipelineStateWithDescriptor:rpDesc4 compilerTaskOptions:nil error:&err];
+            assert(rpPso != nil && err == nil);
+
+            MTL4RenderPipelineDescriptor *rpSpec4 = [[MTL4RenderPipelineDescriptor alloc] init];
+            rpSpec4.label = nil;
+            rpSpec4.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            err = nil;
+            id<MTLRenderPipelineState> rpSpecPso =
+                [nilComp newRenderPipelineStateBySpecializationWithDescriptor:rpSpec4 pipeline:rpPso error:&err];
+            assert(rpSpecPso != nil && err == nil);
+
+            // Mesh render pipeline with nil label
+            MTL4LibraryFunctionDescriptor *objFd = [[MTL4LibraryFunctionDescriptor alloc] init];
+            objFd.library = synthLib;
+            objFd.name = @"m4_nil_obj";
+            MTL4LibraryFunctionDescriptor *meshFd = [[MTL4LibraryFunctionDescriptor alloc] init];
+            meshFd.library = synthLib;
+            meshFd.name = @"m4_nil_mesh";
+            MTL4MeshRenderPipelineDescriptor *mpDesc4 = [[MTL4MeshRenderPipelineDescriptor alloc] init];
+            mpDesc4.label = nil;
+            mpDesc4.objectFunctionDescriptor = objFd;
+            mpDesc4.meshFunctionDescriptor = meshFd;
+            mpDesc4.fragmentFunctionDescriptor = fsFd;
+            mpDesc4.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            err = nil;
+            id<MTLRenderPipelineState> mpPso =
+                [nilComp newRenderPipelineStateWithDescriptor:mpDesc4 compilerTaskOptions:nil error:&err];
+            // Translation of MTL4MeshRenderPipelineDescriptor with label=nil MUST NOT SIGABRT;
+            // in NM_V2_NO_AIR_COMPILER host builds, synthetic IR3 functions lack AIR [[mesh]] metadata
+            // and fail cleanly inside nmv2_mesh_new_render_pipeline_state.
+            assert(mpPso != nil || (err != nil && [err.localizedDescription containsString:@"[[mesh]] AIR metadata"]));
+
+            // Archive / CounterHeap / Tensor / Accel geometry descriptors with nil label
+            arch.label = nil;
+            assert(arch.label == nil);
+            ch.label = nil;
+            assert(ch.label == nil);
+            {
+                const NSInteger d1[1] = {16};
+                MTLTensorDescriptor *nilTd = [[MTLTensorDescriptor alloc] init];
+                nilTd.dataType = MTLTensorDataTypeFloat32;
+                nilTd.dimensions = [[MTLTensorExtents alloc] initWithRank:1 values:d1];
+                err = nil;
+                id<MTLTensor> nilTensor = [dev newTensorWithDescriptor:nilTd error:&err];
+                assert(nilTensor != nil && err == nil);
+                nilTensor.label = nil;
+                assert(nilTensor.label == nil);
+            }
+            {
+                MTL4AccelerationStructureTriangleGeometryDescriptor *triNil =
+                    [[MTL4AccelerationStructureTriangleGeometryDescriptor alloc] init];
+                triNil.label = nil;
+                triNil.vertexBuffer = MTL4BufferRangeMake(resolvedBuf.gpuAddress, 256);
+                triNil.vertexFormat = MTLAttributeFormatFloat3;
+                triNil.vertexStride = 12;
+                triNil.triangleCount = 1;
+                MTL4AccelerationStructureBoundingBoxGeometryDescriptor *bbNil =
+                    [[MTL4AccelerationStructureBoundingBoxGeometryDescriptor alloc] init];
+                bbNil.label = nil;
+                bbNil.boundingBoxBuffer = MTL4BufferRangeMake(resolvedBuf.gpuAddress, 256);
+                bbNil.boundingBoxStride = 24;
+                bbNil.boundingBoxCount = 1;
+                MTL4PrimitiveAccelerationStructureDescriptor *primTriNil =
+                    [[MTL4PrimitiveAccelerationStructureDescriptor alloc] init];
+                primTriNil.geometryDescriptors = @[triNil];
+                MTLAccelerationStructureSizes szTri = [dev accelerationStructureSizesWithDescriptor:primTriNil];
+                assert(szTri.accelerationStructureSize > 0u);
+                MTL4PrimitiveAccelerationStructureDescriptor *primBbNil =
+                    [[MTL4PrimitiveAccelerationStructureDescriptor alloc] init];
+                primBbNil.geometryDescriptors = @[bbNil];
+                MTLAccelerationStructureSizes szBb = [dev accelerationStructureSizesWithDescriptor:primBbNil];
+                (void)szBb; // Bounding-box translation with label=nil completes without SIGABRT.
+            }
+        }
+
         printf("PASS: test_metal4_compiler_archive_and_counter_heap\n");
     }
 }

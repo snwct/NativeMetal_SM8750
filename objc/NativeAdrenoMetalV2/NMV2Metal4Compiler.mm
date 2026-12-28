@@ -100,8 +100,8 @@ static id<MTLFunction> _Nullable nmv2_m4_resolve_function(
             }
             MTLFunctionDescriptor *fdesc = [MTLFunctionDescriptor functionDescriptor];
             fdesc.name = base.name;
-            fdesc.specializedName = sd.specializedName;
-            fdesc.constantValues = sd.constantValues;
+            if (sd.specializedName) fdesc.specializedName = sd.specializedName;
+            if (sd.constantValues) fdesc.constantValues = sd.constantValues;
             if ([base.library respondsToSelector:@selector(newFunctionWithDescriptor:error:)]) {
                 return [base.library newFunctionWithDescriptor:fdesc error:error];
             }
@@ -230,7 +230,7 @@ static MTLComputePipelineDescriptor * _Nullable nmv2_m4_translate_compute_desc(
 
     MTLComputePipelineDescriptor *d = [[MTLComputePipelineDescriptor alloc] init];
     d.computeFunction = fn;
-    d.label = desc4.label;
+    if (desc4.label) d.label = desc4.label;
     d.threadGroupSizeIsMultipleOfThreadExecutionWidth = desc4.threadGroupSizeIsMultipleOfThreadExecutionWidth;
     d.maxTotalThreadsPerThreadgroup = desc4.maxTotalThreadsPerThreadgroup;
     d.supportIndirectCommandBuffers =
@@ -301,7 +301,7 @@ static MTLRenderPipelineDescriptor * _Nullable nmv2_m4_translate_render_desc(
     }
 
     MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
-    d.label = desc4.label;
+    if (desc4.label) d.label = desc4.label;
     d.vertexFunction = vs;
     d.fragmentFunction = fs;
     d.vertexDescriptor = desc4.vertexDescriptor;
@@ -374,7 +374,7 @@ static MTLMeshRenderPipelineDescriptor * _Nullable nmv2_m4_translate_mesh_desc(
     }
 
     MTLMeshRenderPipelineDescriptor *d = [[MTLMeshRenderPipelineDescriptor alloc] init];
-    d.label = desc4.label;
+    if (desc4.label) d.label = desc4.label;
     d.objectFunction = objFn;
     d.meshFunction = meshFn;
     d.fragmentFunction = fragFn;
@@ -539,7 +539,7 @@ static MTLMeshRenderPipelineDescriptor * _Nullable nmv2_m4_translate_mesh_desc(
 - (void)setLabel:(NSString *)label {
     std::lock_guard<std::mutex> lock(_mu);
     _label = label ? [label copy] : nil;
-    _binaryArchive.label = _label;
+    if (_label) _binaryArchive.label = _label;
 }
 
 - (id<MTLBinaryArchive>)nmv2BinaryArchive {

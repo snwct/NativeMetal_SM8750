@@ -198,7 +198,7 @@ MTLAccelerationStructureDescriptor * _Nullable nmv2_m4_translate_accel_descripto
                 t.opaque = t4.opaque;
                 t.allowDuplicateIntersectionFunctionInvocation =
                     t4.allowDuplicateIntersectionFunctionInvocation;
-                t.label = t4.label;
+                if (t4.label) t.label = t4.label;
                 t.vertexFormat = t4.vertexFormat;
                 t.vertexStride = t4.vertexStride;
                 t.indexType = t4.indexType;
@@ -232,7 +232,7 @@ MTLAccelerationStructureDescriptor * _Nullable nmv2_m4_translate_accel_descripto
                 b.opaque = b4.opaque;
                 b.allowDuplicateIntersectionFunctionInvocation =
                     b4.allowDuplicateIntersectionFunctionInvocation;
-                b.label = b4.label;
+                if (b4.label) b.label = b4.label;
                 b.boundingBoxStride = b4.boundingBoxStride;
                 b.boundingBoxCount = b4.boundingBoxCount;
                 if (b4.boundingBoxBuffer.bufferAddress != 0ULL) {

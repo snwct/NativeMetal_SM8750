@@ -890,7 +890,7 @@ static void nmv2_m4_copy_nd_cpu_subbyte_aligned(
 - (void)setLabel:(NSString *)label {
     std::lock_guard<std::mutex> lock(_mu);
     _label = label ? [label copy] : nil;
-    if (!_isBufferBacked) {
+    if (!_isBufferBacked && _label) {
         _dataBuffer.label = _label;
         if (_scalesBuffer) _scalesBuffer.label = _label;
     }
