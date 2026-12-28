@@ -34,6 +34,8 @@
 #import "../NMV2CounterSampleBuffer.h"
 #import "../NMV2FunctionLinking.h"
 #import "../NMV2ResidencySet.h"
+#import "../NMV2LogState.h"
+#import "../NMV2MeshPipeline.h"
 #import "../NMV2IndirectCommandBuffer.h"
 #import "../NMV2ResourceStateCommandEncoder.h"
 #import "../NMV2Metal31Support.h"
@@ -7979,6 +7981,225 @@ static void test_metal31_arch_compute_stride_and_atomic_texture(id<MTLDevice> de
     }
 }
 
+static void test_metal32_log_state_shader_logging_and_binary_archive(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. MTLLogStateDescriptor validation & defaults (matches Apple M4 empirical behavior).
+        NSError *err = nil;
+        MTLLogStateDescriptor *nilDesc = nil;
+        id<MTLLogState> nilLs = [dev newLogStateWithDescriptor:nilDesc error:&err];
+        assert(nilLs == nil && err != nil);
+        assert([err.domain isEqualToString:MTLLogStateErrorDomain]);
+        assert(err.code == (NSInteger)MTLLogStateErrorInvalid);
+
+        MTLLogStateDescriptor *smallDesc = [[MTLLogStateDescriptor alloc] init];
+        smallDesc.bufferSize = 512;
+        err = nil;
+        id<MTLLogState> smallLs = [dev newLogStateWithDescriptor:smallDesc error:&err];
+        assert(smallLs == nil && err != nil);
+        assert([err.domain isEqualToString:MTLLogStateErrorDomain]);
+        assert(err.code == (NSInteger)MTLLogStateErrorInvalidSize);
+
+        MTLLogStateDescriptor *lsDesc = [[MTLLogStateDescriptor alloc] init];
+        assert(lsDesc.level == MTLLogLevelDebug);
+        assert(lsDesc.bufferSize == 1048576);
+        err = nil;
+        id<MTLLogState> ls = [dev newLogStateWithDescriptor:lsDesc error:&err];
+        assert(ls != nil && err == nil && [ls isKindOfClass:[NMV2LogState class]]);
+        NMV2LogState *nmLs = (NMV2LogState *)ls;
+
+        NSMutableArray<NSString *> *h1Msgs = [NSMutableArray array];
+        __block int h2Count = 0;
+        [ls addLogHandler:^(NSString *sub, NSString *cat, MTLLogLevel lvl, NSString *msg) {
+            [h1Msgs addObject:[NSString stringWithFormat:@"%@|%@|%ld|%@",
+                                                         sub ?: @"<nil>", cat ?: @"<nil>",
+                                                         (long)lvl, msg ?: @""]];
+        }];
+        [ls addLogHandler:^(NSString *sub, NSString *cat, MTLLogLevel lvl, NSString *msg) {
+            (void)sub; (void)cat; (void)lvl; (void)msg;
+            h2Count += 1;
+        }];
+        assert(nmLs.nmv2HandlerCount == 2u);
+
+        // 2. Wire-format NMLT v1 table + GPU log buffer decoder (scalar, signed i8, i64/u64, %v2hlf, %p, disabled).
+        std::vector<uint8_t> table;
+        auto put_u8 = [&](uint8_t v) { table.push_back(v); };
+        auto put_u16 = [&](uint16_t v) { table.push_back(v & 0xFFu); table.push_back((v >> 8u) & 0xFFu); };
+        auto put_u32 = [&](uint32_t v) {
+            for (int k = 0; k < 4; ++k) table.push_back((v >> (k * 8)) & 0xFFu);
+        };
+        auto put_str = [&](const char *s) {
+            const uint16_t n = (uint16_t)strlen(s);
+            put_u16(n);
+            table.insert(table.end(), s, s + n);
+        };
+        put_u32(NM_AIR_LOG_TABLE_MAGIC);
+        put_u32(NM_AIR_LOG_TABLE_VERSION);
+        put_u32(4u); // 4 sites
+        // Site 0: os_log_default, Debug, "dbg val=%d c=%d"
+        put_u8(0u); put_u8(1u); put_u16(2u);
+        put_str(""); put_str(""); put_str("dbg val=%d c=%d");
+        put_u8(NM_AIR_LOG_ARG_I32); put_u8(1u); put_u8(4u); put_u8(1u);
+        put_u8(NM_AIR_LOG_ARG_I32); put_u8(1u); put_u8(1u); put_u8(1u);
+        // Site 1: custom sub/cat, Error, "err i64=%ld u64=%lu"
+        put_u8(NM_AIR_LOG_SITE_HAS_SUBSYSTEM | NM_AIR_LOG_SITE_HAS_CATEGORY); put_u8(4u); put_u16(2u);
+        put_str("com.nm.sub"); put_str("cat_compute"); put_str("err i64=%ld u64=%lu");
+        put_u8(NM_AIR_LOG_ARG_I64); put_u8(1u); put_u8(8u); put_u8(2u);
+        put_u8(NM_AIR_LOG_ARG_I64); put_u8(1u); put_u8(8u); put_u8(2u);
+        // Site 2: custom sub/cat, Fault, "fault v=%v2hlf p=%p"
+        put_u8(NM_AIR_LOG_SITE_HAS_SUBSYSTEM | NM_AIR_LOG_SITE_HAS_CATEGORY); put_u8(5u); put_u16(2u);
+        put_str("com.nm.sub"); put_str("cat_compute"); put_str("fault v=%v2hlf p=%p");
+        put_u8(NM_AIR_LOG_ARG_F32); put_u8(2u); put_u8(4u); put_u8(2u);
+        put_u8(NM_AIR_LOG_ARG_PTR); put_u8(1u); put_u8(8u); put_u8(2u);
+        // Site 3: disabled
+        put_u8(NM_AIR_LOG_SITE_DISABLED); put_u8(5u); put_u16(1u);
+        put_str(""); put_str(""); put_str("disabled %d");
+        put_u8(NM_AIR_LOG_ARG_I32); put_u8(1u); put_u8(4u); put_u8(1u);
+
+        NSData *tableData = [NSData dataWithBytes:table.data() length:table.size()];
+        std::vector<uint8_t> gpuBuf(1024u, 0u);
+        size_t off = NM_AIR_LOG_BUF_HEADER_BYTES;
+        auto append_rec = [&](uint32_t sid, uint32_t lvl, uint32_t site, const std::vector<uint32_t> &words) {
+            NmAirLogRecordHeader rh{};
+            rh.magic = NM_AIR_LOG_RECORD_MAGIC;
+            rh.record_bytes = NM_AIR_LOG_RECORD_HDR_BYTES + (uint32_t)(words.size() * 4u);
+            rh.shader_log_id = sid;
+            rh.level_and_site = (lvl << 16u) | (site & 0xFFFFu);
+            memcpy(gpuBuf.data() + off, &rh, sizeof(rh));
+            off += sizeof(rh);
+            if (!words.empty()) {
+                memcpy(gpuBuf.data() + off, words.data(), words.size() * 4u);
+                off += words.size() * 4u;
+            }
+        };
+        append_rec(1u, 1u, 0u, {42u, (uint32_t)(uint8_t)(int8_t)-7});
+        const uint64_t neg64 = (uint64_t)(int64_t)-9876543210LL;
+        const uint64_t pos64 = 12345678901ULL;
+        append_rec(1u, 4u, 1u, {(uint32_t)neg64, (uint32_t)(neg64 >> 32), (uint32_t)pos64, (uint32_t)(pos64 >> 32)});
+        float f1 = 1.5f, f2 = 2.5f;
+        uint32_t u1 = 0u, u2 = 0u;
+        memcpy(&u1, &f1, 4u);
+        memcpy(&u2, &f2, 4u);
+        const uint64_t ptrVal = 0x1000003c500ULL;
+        append_rec(1u, 5u, 2u, {u1, u2, (uint32_t)ptrVal, (uint32_t)(ptrVal >> 32)});
+        append_rec(1u, 5u, 3u, {999u});
+
+        NmAirLogBufferHeader bh{};
+        bh.write_offset = (uint32_t)off;
+        bh.capacity_bytes = (uint32_t)gpuBuf.size();
+        bh.min_log_level = 1u;
+        bh.dropped_count = 0u;
+        memcpy(gpuBuf.data(), &bh, sizeof(bh));
+
+        const NSUInteger nDecoded = nmv2_log_state_decode_buffer(
+            gpuBuf.data(), gpuBuf.size(), @{@(1u): tableData}, nmLs);
+        assert(nDecoded == 3u && h1Msgs.count == 3u && h2Count == 3);
+        assert([h1Msgs[0] isEqualToString:@"<nil>|<nil>|1|dbg val=42 c=-7"]);
+        assert([h1Msgs[1] isEqualToString:@"com.nm.sub|cat_compute|4|err i64=-9876543210 u64=12345678901"]);
+        assert([h1Msgs[2] isEqualToString:@"com.nm.sub|cat_compute|5|fault v=1.500000,2.500000 p=0x1000003c500"]);
+
+        // Re-decode with min_log_level = Error (4): only Error + Fault pass.
+        bh.min_log_level = 4u;
+        memcpy(gpuBuf.data(), &bh, sizeof(bh));
+        [h1Msgs removeAllObjects];
+        const NSUInteger nErrOnly = nmv2_log_state_decode_buffer(
+            gpuBuf.data(), gpuBuf.size(), @{@(1u): tableData}, nmLs);
+        assert(nErrOnly == 2u && h1Msgs.count == 2u);
+
+        // 3. MTLCommandQueueDescriptor.logState + MTLCommandBufferDescriptor.logState override.
+        MTLCommandQueueDescriptor *qd = [[MTLCommandQueueDescriptor alloc] init];
+        qd.maxCommandBufferCount = 16;
+        qd.logState = ls;
+        id<MTLCommandQueue> q = [dev newCommandQueueWithDescriptor:qd];
+        assert(q != nil);
+
+        MTLLogStateDescriptor *cbLsDesc = [[MTLLogStateDescriptor alloc] init];
+        cbLsDesc.level = MTLLogLevelError;
+        cbLsDesc.bufferSize = 4096;
+        id<MTLLogState> cbLs = [dev newLogStateWithDescriptor:cbLsDesc error:&err];
+        assert(cbLs != nil);
+        MTLCommandBufferDescriptor *cbd = [[MTLCommandBufferDescriptor alloc] init];
+        cbd.logState = cbLs;
+        id<MTLCommandBuffer> cb = [q commandBufferWithDescriptor:cbd];
+        assert(cb != nil);
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+
+        // 4. MTLCompileOptions 3.2 default version (nil options), explicit 3_2, enableLogging,
+        //    maxTotalThreadsPerThreadgroup, mathMode.
+        NSString *defaultArgs = nm_v2_host_test_msl_compile_args(nil, nil);
+        assert([defaultArgs containsString:@"-std=metal3.2"]);
+        MTLCompileOptions *opt32 = [[MTLCompileOptions alloc] init];
+        opt32.languageVersion = MTLLanguageVersion3_2;
+        opt32.enableLogging = YES;
+        opt32.maxTotalThreadsPerThreadgroup = 128;
+        opt32.mathMode = MTLMathModeRelaxed;
+        opt32.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        assert(nm_v2_host_test_msl_options_supported_inprocess(opt32) == YES);
+        NSString *ck32 = nil;
+        NSString *args32 = nm_v2_host_test_msl_compile_args(opt32, &ck32);
+        assert([args32 containsString:@"-std=metal3.2"]);
+        assert([args32 containsString:@"-fmetal-enable-logging"]);
+        assert([args32 containsString:@"-fmax-total-threads-per-threadgroup=128"]);
+        assert([args32 containsString:@"-fmetal-math-mode=relaxed"]);
+        assert([args32 containsString:@"-fmetal-math-fp32-functions=precise"]);
+
+        // 5. MTLBinaryArchive Metal 3.2: Mesh pipeline roundtrip + FailOnBinaryArchiveMiss.
+        MTLBinaryArchiveDescriptor *bad = [[MTLBinaryArchiveDescriptor alloc] init];
+        id<MTLBinaryArchive> arc = [dev newBinaryArchiveWithDescriptor:bad error:&err];
+        assert(arc != nil && err == nil);
+        id<MTLFunction> objFn = make_synthetic_ir3_function(dev, @"m32_obj", MTLFunctionTypeObject);
+        id<MTLFunction> meshFn = make_synthetic_ir3_function(dev, @"m32_mesh", MTLFunctionTypeMesh);
+        id<MTLFunction> fragFn = make_synthetic_ir3_function(dev, @"m32_frag", MTLFunctionTypeFragment);
+        assert(objFn && meshFn && fragFn);
+        MTLMeshRenderPipelineDescriptor *mpd = [[MTLMeshRenderPipelineDescriptor alloc] init];
+        mpd.objectFunction = objFn;
+        mpd.meshFunction = meshFn;
+        mpd.fragmentFunction = fragFn;
+        mpd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        mpd.binaryArchives = @[arc];
+        // Miss with FailOnBinaryArchiveMiss MUST fail closed.
+        id<MTLFunction> ioObj = objFn, ioMesh = meshFn, ioFrag = fragFn;
+        err = nil;
+        assert(!nm_v2_mesh_lookup_binary_archive(dev, mpd, YES, &ioObj, &ioMesh, &ioFrag, &err));
+        assert(err != nil);
+        // Add mesh pipeline to archive, serialize, reload, and verify hit!
+        err = nil;
+        assert([arc addMeshRenderPipelineFunctionsWithDescriptor:mpd error:&err]);
+        assert(err == nil);
+        NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"nmv2_m32_mesh_arc_%d.nmba", getpid()]];
+        NSURL *tmpUrl = [NSURL fileURLWithPath:tmpPath];
+        err = nil;
+        assert([arc serializeToURL:tmpUrl error:&err]);
+        MTLBinaryArchiveDescriptor *reloadDesc = [[MTLBinaryArchiveDescriptor alloc] init];
+        reloadDesc.url = tmpUrl;
+        id<MTLBinaryArchive> reloaded = [dev newBinaryArchiveWithDescriptor:reloadDesc error:&err];
+        [[NSFileManager defaultManager] removeItemAtURL:tmpUrl error:nil];
+        assert(reloaded != nil && err == nil);
+        mpd.binaryArchives = @[reloaded];
+        ioObj = objFn; ioMesh = meshFn; ioFrag = fragFn;
+        err = nil;
+        assert(nm_v2_mesh_lookup_binary_archive(dev, mpd, YES, &ioObj, &ioMesh, &ioFrag, &err));
+        assert(ioObj != nil && ioMesh != nil && ioFrag != nil);
+
+        // 6. MTLShaderValidation honest Disabled state (matching Apple M4 without validation layer)
+        //    + permanent supportsMemorylessRenderTargets == NO redline.
+        MTLComputePipelineDescriptor *cpd = [[MTLComputePipelineDescriptor alloc] init];
+        cpd.computeFunction = make_synthetic_ir3_function(dev, @"m32_cs", MTLFunctionTypeKernel);
+        cpd.maxTotalThreadsPerThreadgroup = 128;
+        cpd.shaderValidation = MTLShaderValidationEnabled;
+        id<MTLComputePipelineState> cpso = [dev newComputePipelineStateWithDescriptor:cpd options:0 reflection:nil error:&err];
+        assert(cpso != nil);
+        assert(cpso.maxTotalThreadsPerThreadgroup == 128u);
+        assert(cpso.shaderValidation == MTLShaderValidationDisabled);
+        assert([dev respondsToSelector:@selector(supportsMemorylessRenderTargets)] == NO ||
+               ((BOOL (*)(id, SEL))objc_msgSend)(dev, @selector(supportsMemorylessRenderTargets)) == NO);
+
+        printf("PASS: test_metal32_log_state_shader_logging_and_binary_archive\n");
+    }
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -8057,6 +8278,7 @@ int main() {
         NMV2_RUN_TEST(test_metal3_mesh_pipeline_and_encoder_state, dev);
         NMV2_RUN_TEST(test_metal3_raytracing_accel_and_encoder, dev);
         NMV2_RUN_TEST(test_metal31_arch_compute_stride_and_atomic_texture, dev);
+        NMV2_RUN_TEST(test_metal32_log_state_shader_logging_and_binary_archive, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

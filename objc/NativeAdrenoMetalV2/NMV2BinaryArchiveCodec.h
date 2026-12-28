@@ -42,6 +42,7 @@ enum NMV2BinaryArchiveEntryKind : uint32_t {
     kNMV2ArchiveEntryRender          = 2u,
     kNMV2ArchiveEntryFunction        = 3u,
     kNMV2ArchiveEntryStitchedLibrary = 4u,
+    kNMV2ArchiveEntryMesh            = 5u,
 };
 
 enum NMV2BinaryArchiveStageRole : uint32_t {
@@ -51,6 +52,8 @@ enum NMV2BinaryArchiveStageRole : uint32_t {
     kNMV2ArchiveStageBinningVs = 4u,
     kNMV2ArchiveStageFunction  = 5u,
     kNMV2ArchiveStageStitched  = 6u,
+    kNMV2ArchiveStageObject    = 7u,
+    kNMV2ArchiveStageMesh      = 8u,
 };
 
 enum NMV2BinaryArchiveStageCodec : uint32_t {

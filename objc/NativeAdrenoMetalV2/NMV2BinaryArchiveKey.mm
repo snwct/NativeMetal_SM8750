@@ -322,3 +322,59 @@ void nmba_finalize_render_pipeline_key(uint32_t chipId,
 
     nmba_sha256_bytes(buf.data(), buf.size(), outPipeKey.data());
 }
+
+void nmba_finalize_mesh_pipeline_key(uint32_t chipId,
+                                     uint32_t abiVersion,
+                                     const char *compilerRev,
+                                     BOOL hasObject,
+                                     const uint8_t objStageKey[32],
+                                     const uint8_t meshStageKey[32],
+                                     BOOL hasFs,
+                                     const uint8_t fsStageKey[32],
+                                     MTLMeshRenderPipelineDescriptor *descriptor,
+                                     std::array<uint8_t, 32> &outPipeKey) {
+    std::vector<uint8_t> buf;
+    buf.reserve(1024u);
+    nmba_append_common_key_prefix(buf, kNMV2ArchiveEntryMesh, chipId, abiVersion, compilerRev);
+    nm::le::put_u8(buf, hasObject ? 1u : 0u);
+    if (hasObject) nm::le::put_bytes(buf, objStageKey, 32u);
+    nm::le::put_bytes(buf, meshStageKey, 32u);
+    nm::le::put_u8(buf, hasFs ? 1u : 0u);
+    if (hasFs) nm::le::put_bytes(buf, fsStageKey, 32u);
+
+    for (NSUInteger i = 0u; i < 8u; ++i) {
+        MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
+        if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) {
+            nm::le::put_u32(buf, 0u);
+            continue;
+        }
+        nm::le::put_u32(buf, static_cast<uint32_t>(ca.pixelFormat));
+        nm::le::put_u32(buf, static_cast<uint32_t>(ca.writeMask));
+        nm::le::put_u8(buf, ca.isBlendingEnabled ? 1u : 0u);
+        nm::le::put_u32(buf, static_cast<uint32_t>(ca.sourceRGBBlendFactor));
+        nm::le::put_u32(buf, static_cast<uint32_t>(ca.destinationRGBBlendFactor));
+        nm::le::put_u32(buf, static_cast<uint32_t>(ca.rgbBlendOperation));
+        nm::le::put_u32(buf, static_cast<uint32_t>(ca.sourceAlphaBlendFactor));
+        nm::le::put_u32(buf, static_cast<uint32_t>(ca.destinationAlphaBlendFactor));
+        nm::le::put_u32(buf, static_cast<uint32_t>(ca.alphaBlendOperation));
+    }
+    nm::le::put_u32(buf, static_cast<uint32_t>(descriptor.depthAttachmentPixelFormat));
+    nm::le::put_u32(buf, static_cast<uint32_t>(descriptor.stencilAttachmentPixelFormat));
+    nm::le::put_u32(buf, static_cast<uint32_t>(descriptor.rasterSampleCount ? descriptor.rasterSampleCount : 1u));
+    nm::le::put_u8(buf, descriptor.isAlphaToCoverageEnabled ? 1u : 0u);
+    nm::le::put_u8(buf, descriptor.isAlphaToOneEnabled ? 1u : 0u);
+    nm::le::put_u8(buf, descriptor.isRasterizationEnabled ? 1u : 0u);
+    nm::le::put_u32(buf, static_cast<uint32_t>(descriptor.maxVertexAmplificationCount));
+    nm::le::put_u32(buf, static_cast<uint32_t>(descriptor.maxTotalThreadsPerObjectThreadgroup));
+    nm::le::put_u32(buf, static_cast<uint32_t>(descriptor.maxTotalThreadsPerMeshThreadgroup));
+    nm::le::put_u8(buf, descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth ? 1u : 0u);
+    nm::le::put_u8(buf, descriptor.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth ? 1u : 0u);
+    nm::le::put_u64(buf, static_cast<uint64_t>(descriptor.payloadMemoryLength));
+    nm::le::put_u32(buf, static_cast<uint32_t>(descriptor.maxTotalThreadgroupsPerMeshGrid));
+    nm::le::put_u8(buf, descriptor.supportIndirectCommandBuffers ? 1u : 0u);
+    nmba_append_buffer_mutabilities(buf, descriptor.objectBuffers);
+    nmba_append_buffer_mutabilities(buf, descriptor.meshBuffers);
+    nmba_append_buffer_mutabilities(buf, descriptor.fragmentBuffers);
+
+    nmba_sha256_bytes(buf.data(), buf.size(), outPipeKey.data());
+}

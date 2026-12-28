@@ -247,17 +247,17 @@ id<MTLRenderPipelineState> nmv2_mesh_new_render_pipeline_state(
     MTLPipelineOption options,
     MTLAutoreleasedRenderPipelineReflection *reflection,
     NSError **error) {
-    (void)options;
-    if (!device || !descriptor) {
-        if (error) *error = nmv2_mesh_make_error(@"mesh pipeline descriptor is nil");
-        return nil;
-    }
     id<MTLFunction> meshFn = descriptor.meshFunction;
     if (!meshFn) {
         if (error) *error = nmv2_mesh_make_error(@"MTLMeshRenderPipelineDescriptor.meshFunction is required");
         return nil;
     }
     id<MTLFunction> objFn = descriptor.objectFunction;
+    id<MTLFunction> fragFn = descriptor.fragmentFunction;
+    const BOOL failOnMiss = ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) != 0);
+    if (!nm_v2_mesh_lookup_binary_archive(device, descriptor, failOnMiss, &objFn, &meshFn, &fragFn, error)) {
+        return nil;
+    }
     const BOOL hasObject = (objFn != nil);
 
     NmAirMeshMetadata meshMeta{};
@@ -308,11 +308,11 @@ id<MTLRenderPipelineState> nmv2_mesh_new_render_pipeline_state(
     id<MTLFunction> synthVs = nm_v2_mesh_make_passthrough_vs(device, objFn, meshFn, &meshMeta, error);
     if (!synthVs) return nil;
 
-    // Build a standard MTLRenderPipelineDescriptor driven by synthVs + user's original fragmentFunction!
+    // Build a standard MTLRenderPipelineDescriptor driven by synthVs + resolved fragmentFunction!
     MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
     if (descriptor.label) rpd.label = descriptor.label;
     rpd.vertexFunction = synthVs;
-    if (descriptor.fragmentFunction) rpd.fragmentFunction = descriptor.fragmentFunction;
+    if (fragFn) rpd.fragmentFunction = fragFn;
     rpd.rasterSampleCount = descriptor.rasterSampleCount ? descriptor.rasterSampleCount : 1u;
     rpd.alphaToCoverageEnabled = descriptor.isAlphaToCoverageEnabled;
     rpd.alphaToOneEnabled = descriptor.isAlphaToOneEnabled;
@@ -340,10 +340,11 @@ id<MTLRenderPipelineState> nmv2_mesh_new_render_pipeline_state(
         dst.destinationAlphaBlendFactor = src.destinationAlphaBlendFactor;
     }
 
+    const MTLPipelineOption rpdOpts = (options & ~MTLPipelineOptionFailOnBinaryArchiveMiss);
     id<MTLRenderPipelineState> renderPso = nil;
     if (reflection) {
         renderPso = [device newRenderPipelineStateWithDescriptor:rpd
-                                                         options:options
+                                                         options:rpdOpts
                                                       reflection:reflection
                                                            error:error];
     } else {

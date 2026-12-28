@@ -49,6 +49,15 @@ id<MTLFunction> _Nullable nm_v2_mesh_make_passthrough_vs(
     const NmAirMeshMetadata *meshMeta,
     NSError * _Nullable * _Nullable error);
 
+BOOL nm_v2_mesh_lookup_binary_archive(
+    id<MTLDevice> device,
+    MTLMeshRenderPipelineDescriptor *descriptor,
+    BOOL failOnMiss,
+    id<MTLFunction> _Nullable * _Nonnull ioObjFn,
+    id<MTLFunction> _Nullable * _Nonnull ioMeshFn,
+    id<MTLFunction> _Nullable * _Nonnull ioFragFn,
+    NSError * _Nullable * _Nullable error);
+
 void nm_v2_render_pso_set_mesh_state(id<MTLRenderPipelineState> pso,
                                      NMV2MeshPipelineState *meshState);
 

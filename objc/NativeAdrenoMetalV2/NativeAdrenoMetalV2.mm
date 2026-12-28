@@ -169,6 +169,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NMV2RayTracing.h"
 #include "NMV2Metal31Support.h"
 #import "NMV2ResidencySet.h"
+#import "NMV2LogState.h"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #if __has_include("air_to_nir/le_codec.hpp")
@@ -11923,6 +11924,9 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     uint32_t _dynTgSlots[kNMV2MaxComputeBufferSlots];
     BOOL _usesDescSet1;
     BOOL _hasBindingReflection;
+    BOOL _usesShaderLogging;
+    NSData *_logTableData;
+    uint32_t _maxTotalThreadsPerThreadgroup;
     uint8_t _bitCodeHash[32];
     uint8_t _fcHash[32];
     // Cached unlinked, non-stitched, non-FC BinaryArchive stage keys (typically 1-2 per function:
@@ -12194,6 +12198,10 @@ struct NMV2FastSpecEntry {
     BOOL _isOpenCL;
     BOOL _supportIndirectCommandBuffers;
     uint64_t _icbPsoHandle;
+    BOOL _usesShaderLogging;
+    NSData *_logTableData;
+    uint32_t _maxTotalThreadsPerThreadgroupLimit;
+    MTLShaderValidation _requestedShaderValidation;
 }
 @property(readonly, nullable) NSString *label;
 - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLSize)tpg;
@@ -12327,6 +12335,11 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     BOOL _usesBufferVaTable;
     BOOL _vsUsesBufferVaTable;
     BOOL _fsUsesBufferVaTable;
+    BOOL _vsUsesShaderLogging;
+    BOOL _fsUsesShaderLogging;
+    NSData *_vsLogTableData;
+    NSData *_fsLogTableData;
+    MTLShaderValidation _requestedShaderValidation;
     BOOL _fsUsesDescSet1;
     BOOL _hasBindingReflection;
     BOOL _vsHasBindingReflection;
@@ -12984,6 +12997,7 @@ struct NMV2ThreadPtrScope {
     NSUInteger _numRequestedCounters;
     id _counterInfo;
     NSMutableArray<NMV2ResidencySet *> *_residencySets;
+    NMV2LogState *_logState;
     NSMutableArray<NMV2TransientBO *> *_queueOqScratchIdle;
 }
 - (NMV2TransientBO *)_takeQueueOqScratchBo;
@@ -13416,6 +13430,8 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint32_t _diagMaxCsRegs;
     NSMutableArray<NSArray<id<MTLAllocation>> *> *_residencySnapshots;
     NSMutableArray<NMV2ResidencySet *> *_attachedResidencySets;
+    NMV2LogState *_logState;
+    NMV2LogSession *_logSession;
     MTLCommandBufferErrorOption _errorOptions;
     BOOL _profilingEnabled;
     BOOL _sharedIndirectionTable;
@@ -13443,6 +13459,10 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
 @property(copy, nullable) NSString *label;
 - (NSMutableDictionary *)userDictionary;
 - (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor;
+- (BOOL)_bindShaderLogTable:(NSData *)logTable
+                outLogBufVa:(uint64_t *)outVa
+             outShaderLogId:(uint32_t *)outId
+                   outLogBo:(NMV2TransientBO * __autoreleasing *)outBo;
 - (void)_refreshAttachedResidencySetsAtCommit;
 - (BOOL)_sealCurrentBatchSegment;
 - (void)_emitPendingGpuRotPresents;
@@ -21693,6 +21713,11 @@ static void nm_v2_populate_function_from_air_compiled(NMV2Function *fn,
         fn->_usesArgbufSlots = NO;
         fn->_usesBufferVaTable = NO;
         fn->_imageblockSampleBytes = 0;
+        fn->_usesShaderLogging = ((r.flags & NM_AIR_REFL_USES_LOGGING) != 0u);
+        fn->_maxTotalThreadsPerThreadgroup = r.max_total_threads_per_threadgroup;
+        fn->_logTableData = (r.log_table_bytes != nullptr && r.log_table_size > 0u)
+            ? [NSData dataWithBytes:r.log_table_bytes length:r.log_table_size]
+            : nil;
         fn->_mipWriteSlotCount = 0u;
         fn->_mipWriteTexIndex = 0u;
         fn->_mipWriteBaseSlot = 0u;
@@ -21755,7 +21780,7 @@ static void nm_v2_populate_function_from_air_compiled(NMV2Function *fn,
             if (b.desc_slot == NM_A740_SLOT_BUF_VA_TABLE &&
                 strcmp(b.name, "__nm_buf_va_table") == 0) {
                 fn->_usesBufferVaTable = YES;
-                if (b.buffer_size == 400u) fn->_imageblockSampleBytes = b.type_size;
+                if (b.buffer_size >= 400u && b.type_size > 0u) fn->_imageblockSampleBytes = b.type_size;
             }
             if ((b.kind == NM_AIR_BIND_BUFFER_CONSTANT || b.kind == NM_AIR_BIND_ARGUMENT_BUFFER) &&
                 b.metal_index < kNMV2MaxComputeBufferSlots) {
@@ -23723,6 +23748,9 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_usesArgbufSlots = src->_usesArgbufSlots;
     fn->_usesBufferVaTable = src->_usesBufferVaTable;
     fn->_imageblockSampleBytes = src->_imageblockSampleBytes;
+    fn->_usesShaderLogging = src->_usesShaderLogging;
+    fn->_logTableData = src->_logTableData;
+    fn->_maxTotalThreadsPerThreadgroup = src->_maxTotalThreadsPerThreadgroup;
     fn->_mipWriteSlotCount = src->_mipWriteSlotCount;
     fn->_mipWriteTexIndex = src->_mipWriteTexIndex;
     fn->_mipWriteBaseSlot = src->_mipWriteBaseSlot;
@@ -24114,6 +24142,13 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     (void)functionCache;
     return [self newFunctionWithName:name constantValues:constantValues pipelineLibrary:nil error:error];
 }
+static BOOL nmba_lookup_standalone_function_in_archives(
+    id<MTLDevice> device,
+    MTLFunctionDescriptor *descriptor,
+    NMV2Function *baseFn,
+    NMV2Function * __autoreleasing *outDecodedFn,
+    NSError **error);
+
 - (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
                                        error:(NSError **)error {
     if (!descriptor || !descriptor.name) {
@@ -24141,6 +24176,25 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         nvFn->_options = descriptor.options;
         if (descriptor.specializedName && descriptor.specializedName.length > 0) {
             nvFn->_specializedName = [descriptor.specializedName copy];
+        }
+        const BOOL failOnMiss = ((descriptor.options & (MTLFunctionOptions)(1u << 2)) != 0);
+        NSArray<id<MTLBinaryArchive>> *archives = descriptor.binaryArchives;
+        if ((archives && archives.count > 0u) || failOnMiss) {
+            NMV2Function *decoded = nil;
+            NSError *arcErr = nil;
+            if (!nmba_lookup_standalone_function_in_archives(_device, descriptor, nvFn, &decoded, &arcErr)) {
+                if (error) {
+                    *error = arcErr ?: nm_make_library_error(
+                        MTLLibraryErrorCompileFailure,
+                        @"function not found in supplied binary archives (MTLFunctionOptionFailOnBinaryArchiveMiss)");
+                }
+                return nil;
+            }
+            if (decoded) {
+                decoded->_options = nvFn->_options;
+                if (nvFn->_specializedName) decoded->_specializedName = [nvFn->_specializedName copy];
+                fn = decoded;
+            }
         }
     }
     return fn;
@@ -24309,17 +24363,23 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLComputePipelineState"; }
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup {
+    NSUInteger hwMax = 1024u;
     if (_hasBarrier) {
         if (_maxWaves > 0u) {
             const NSUInteger hwWidth = _threadsizeMode ? 128u : 64u;
             const NSUInteger cap = (NSUInteger)_maxWaves * hwWidth;
-            return (cap < 1024u) ? ((cap >= 64u) ? cap : 64u) : 1024u;
+            hwMax = (cap < 1024u) ? ((cap >= 64u) ? cap : 64u) : 1024u;
+        } else {
+            // Unknown compiler occupancy for a barrier-using kernel: stay conservative instead of
+            // advertising 1024 threads, which can deadlock an A740 SP wave slot barrier.
+            hwMax = 256u;
         }
-        // Unknown compiler occupancy for a barrier-using kernel: stay conservative instead of
-        // advertising 1024 threads, which can deadlock an A740 SP wave slot barrier.
-        return 256u;
     }
-    return 1024u;
+    if (_maxTotalThreadsPerThreadgroupLimit > 0u &&
+        (NSUInteger)_maxTotalThreadsPerThreadgroupLimit < hwMax) {
+        return (NSUInteger)_maxTotalThreadsPerThreadgroupLimit;
+    }
+    return hwMax;
 }
 - (NSUInteger)threadExecutionWidth { return _usesSimdgroupMatrix ? 32 : (_threadsizeMode ? 128 : 64); }
 - (NSUInteger)staticThreadgroupMemoryLength { return _sharedSizeBytes; }
@@ -24330,7 +24390,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     return (size.width*size.height*_imageblockSampleBytes + 15u) & ~NSUInteger(15);
 }
 - (BOOL)supportIndirectCommandBuffers { return _supportIndirectCommandBuffers; }
-- (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+- (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
 - (NSInteger)shaderValidationState { return 0; }
 - (NSInteger)textureWriteRoundingMode { return 0; }
 - (NSUInteger)allocatedSize { return (NSUInteger)_shaderRes.size_bytes; }
@@ -24653,7 +24713,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     return 0;
 }
 - (BOOL)supportIndirectCommandBuffers { return _supportIndirectCommandBuffers; }
-- (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+- (MTLShaderValidation)shaderValidation { return MTLShaderValidationDisabled; }
 - (NSInteger)shaderValidationState { return 0; }
 - (NSInteger)textureWriteRoundingMode { return 0; }
 - (NSUInteger)allocatedSize { return (NSUInteger)(_vsRes.size_bytes + _fsRes.size_bytes); }
@@ -25579,6 +25639,96 @@ static BOOL nmba_compute_compute_pipeline_key(NMV2DeviceState *st,
     return YES;
 }
 
+static BOOL nmba_compute_mesh_pipeline_key(NMV2DeviceState *st,
+                                           MTLMeshRenderPipelineDescriptor *descriptor,
+                                           std::array<uint8_t, 32> &outPipeKey,
+                                           BOOL *outHasObj,
+                                           uint8_t outObjStageKey[32],
+                                           uint8_t outObjFcHash[32],
+                                           uint32_t *outObjCompileFlags,
+                                           uint8_t outMeshStageKey[32],
+                                           uint8_t outMeshFcHash[32],
+                                           uint32_t *outMeshCompileFlags,
+                                           BOOL *outHasFs,
+                                           uint8_t outFsStageKey[32],
+                                           uint8_t outFsFcHash[32],
+                                           uint32_t *outFsCompileFlags,
+                                           NSError **error) {
+    if (outHasObj) *outHasObj = NO;
+    if (outHasFs) *outHasFs = NO;
+    memset(outObjStageKey, 0, 32u);
+    memset(outObjFcHash, 0, 32u);
+    memset(outFsStageKey, 0, 32u);
+    memset(outFsFcHash, 0, 32u);
+    if (outObjCompileFlags) *outObjCompileFlags = 0u;
+    if (outMeshCompileFlags) *outMeshCompileFlags = 0u;
+    if (outFsCompileFlags) *outFsCompileFlags = 0u;
+    if (!st || !descriptor || ![descriptor.meshFunction isKindOfClass:[NMV2Function class]]) {
+        if (error) {
+            *error = nm_make_binary_archive_error(
+                MTLBinaryArchiveErrorUnexpectedElement,
+                @"mesh pipeline descriptor requires valid NativeAdrenoMetalV2 meshFunction");
+        }
+        return NO;
+    }
+    NMV2Function *meshFn = (NMV2Function *)descriptor.meshFunction;
+    NMV2Function *objFn = nil;
+    if (descriptor.objectFunction) {
+        if (![descriptor.objectFunction isKindOfClass:[NMV2Function class]]) {
+            if (error) {
+                *error = nm_make_binary_archive_error(
+                    MTLBinaryArchiveErrorUnexpectedElement,
+                    @"mesh pipeline objectFunction must be a NativeAdrenoMetalV2 function");
+            }
+            return NO;
+        }
+        objFn = (NMV2Function *)descriptor.objectFunction;
+    }
+    NMV2Function *fsFn = nil;
+    if (descriptor.fragmentFunction) {
+        if (![descriptor.fragmentFunction isKindOfClass:[NMV2Function class]]) {
+            if (error) {
+                *error = nm_make_binary_archive_error(
+                    MTLBinaryArchiveErrorUnexpectedElement,
+                    @"mesh pipeline fragmentFunction must be a NativeAdrenoMetalV2 function");
+            }
+            return NO;
+        }
+        fsFn = (NMV2Function *)descriptor.fragmentFunction;
+    }
+    MTLLinkedFunctions *objLinked = [descriptor respondsToSelector:@selector(objectLinkedFunctions)]
+        ? [descriptor valueForKey:@"objectLinkedFunctions"] : nil;
+    MTLLinkedFunctions *meshLinked = [descriptor respondsToSelector:@selector(meshLinkedFunctions)]
+        ? [descriptor valueForKey:@"meshLinkedFunctions"] : nil;
+    MTLLinkedFunctions *fragLinked = [descriptor respondsToSelector:@selector(fragmentLinkedFunctions)]
+        ? [descriptor valueForKey:@"fragmentLinkedFunctions"] : nil;
+    if (objFn) {
+        if (!nmba_compute_stage_key(st, objFn, objLinked, nil, NO, 1u, NO,
+                                    outObjStageKey, outObjFcHash, outObjCompileFlags, error)) {
+            return NO;
+        }
+        if (outHasObj) *outHasObj = YES;
+    }
+    if (!nmba_compute_stage_key(st, meshFn, meshLinked, nil, NO, 1u, NO,
+                                outMeshStageKey, outMeshFcHash, outMeshCompileFlags, error)) {
+        return NO;
+    }
+    if (fsFn) {
+        const uint32_t effSamples = (descriptor.rasterSampleCount > 1u)
+            ? (uint32_t)descriptor.rasterSampleCount : 1u;
+        if (!nmba_compute_stage_key(st, fsFn, fragLinked, nil, YES, effSamples, NO,
+                                    outFsStageKey, outFsFcHash, outFsCompileFlags, error)) {
+            return NO;
+        }
+        if (outHasFs) *outHasFs = YES;
+    }
+    nmba_finalize_mesh_pipeline_key(
+        nm_v2_state_chip_id(st), nmba_compiler_abi_version(), nm_v2_compiler_rev_str(),
+        objFn != nil, outObjStageKey, outMeshStageKey, fsFn != nil, outFsStageKey,
+        descriptor, outPipeKey);
+    return YES;
+}
+
 static BOOL nmba_compute_render_pipeline_key(NMV2DeviceState *st,
                                              MTLRenderPipelineDescriptor *descriptor,
                                              std::array<uint8_t, 32> &outPipeKey,
@@ -25859,6 +26009,61 @@ static NMV2BinaryArchive *nmba_create_archive(id<MTLDevice> device,
 }
 
 } // namespace
+
+static BOOL nmba_lookup_standalone_function_in_archives(
+    id<MTLDevice> device,
+    MTLFunctionDescriptor *descriptor,
+    NMV2Function *baseFn,
+    NMV2Function * __autoreleasing *outDecodedFn,
+    NSError **error) {
+    if (outDecodedFn) *outDecodedFn = nil;
+    NMV2DeviceState *st = nm_v2_state(device);
+    const BOOL failOnMiss = ((descriptor.options & (MTLFunctionOptions)(1u << 2)) != 0);
+    NSArray<id<MTLBinaryArchive>> *archives = descriptor.binaryArchives;
+    if (!st || !st->_dev) {
+        if (failOnMiss) {
+            if (error) *error = nm_make_library_error(MTLLibraryErrorCompileFailure, @"device unavailable for binary archive lookup");
+            return NO;
+        }
+        return YES;
+    }
+    const uint32_t chipId = nm_v2_state_chip_id(st);
+    const uint32_t abiVer = nmba_compiler_abi_version();
+    const std::string rev(nm_v2_compiler_rev_str());
+    std::array<uint8_t, 32> key{};
+    nmba_compute_standalone_function_key(
+        chipId, abiVer, rev, baseFn->_name, baseFn->_specializedName,
+        (uint32_t)baseFn->_functionType, baseFn->_bitCodeHash, baseFn->_fcHash, key.data());
+    BOOL hit = nmba_find_usable_entry_in_archives(
+        archives, device, chipId, kNMV2ArchiveEntryFunction, key,
+        [&](const NMV2BinaryArchiveEntry &ent) -> BOOL {
+            const NMV2BinaryArchiveStageRecord *rec = nmba_find_stage(ent, kNMV2ArchiveStageFunction);
+            if (!rec) return NO;
+            if (rec->codec == kNMV2ArchiveCodecAirBitcode) {
+                return YES; // Matched validated archived function bitcode/metadata.
+            }
+            NMV2Function *decoded = nmba_decode_compiled_stage(
+                baseFn, *rec, chipId, 0u, key.data(), baseFn->_fcHash);
+            if (decoded && outDecodedFn) {
+                *outDecodedFn = decoded;
+            }
+            return YES;
+        });
+    if (hit) {
+        g_nm_v2_binary_archive_hits.fetch_add(1u, std::memory_order_relaxed);
+        return YES;
+    }
+    if (failOnMiss) {
+        if (error) {
+            *error = nm_make_library_error(
+                MTLLibraryErrorCompileFailure,
+                @"function not found in supplied binary archives (MTLFunctionOptionFailOnBinaryArchiveMiss)");
+        }
+        return NO;
+    }
+    g_nm_v2_binary_archive_misses.fetch_add(1u, std::memory_order_relaxed);
+    return YES;
+}
 
 @implementation NMV2BinaryArchive
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLBinaryArchive"; }
@@ -26194,13 +26399,136 @@ static NMV2BinaryArchive *nmba_create_archive(id<MTLDevice> device,
 
 - (BOOL)addMeshRenderPipelineFunctionsWithDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
                                                error:(NSError **)error {
-    (void)descriptor;
-    if (error) {
-        *error = nm_make_binary_archive_error(
-            MTLBinaryArchiveErrorUnexpectedElement,
-            @"mesh render pipelines are unsupported in NativeAdrenoMetalV2 MTLBinaryArchive");
+    id<MTLDevice> dev = _device;
+    NMV2DeviceState *st = nm_v2_state(dev);
+    if (!st || !st->_dev || !_store) {
+        if (error) *error = nm_make_binary_archive_error(MTLBinaryArchiveErrorInternalError, @"binary archive device unavailable");
+        return NO;
     }
-    return NO;
+    if (!descriptor || !descriptor.meshFunction) {
+        if (error) {
+            *error = nm_make_binary_archive_error(
+                MTLBinaryArchiveErrorUnexpectedElement,
+                @"MTLMeshRenderPipelineDescriptor requires a valid meshFunction");
+        }
+        return NO;
+    }
+    std::array<uint8_t, 32> pipeKey{};
+    BOOL hasObj = NO, hasFs = NO;
+    uint8_t objStageKey[32]{}, objFcHash[32]{};
+    uint8_t meshStageKey[32]{}, meshFcHash[32]{};
+    uint8_t fsStageKey[32]{}, fsFcHash[32]{};
+    uint32_t objFlags = 0u, meshFlags = 0u, fsFlags = 0u;
+    if (!nmba_compute_mesh_pipeline_key(st, descriptor, pipeKey,
+                                        &hasObj, objStageKey, objFcHash, &objFlags,
+                                        meshStageKey, meshFcHash, &meshFlags,
+                                        &hasFs, fsStageKey, fsFcHash, &fsFlags, error)) {
+        return NO;
+    }
+    const uint32_t chipId = nm_v2_state_chip_id(st);
+    const uint32_t abiVer = nmba_compiler_abi_version();
+    const std::string rev(nm_v2_compiler_rev_str());
+    if (nmba_store_has_compat(_store, chipId, abiVer, rev, pipeKey)) {
+        return YES;
+    }
+
+    NMV2Function *origObj = hasObj ? (NMV2Function *)descriptor.objectFunction : nil;
+    NMV2Function *origMesh = (NMV2Function *)descriptor.meshFunction;
+    NMV2Function *origFs = hasFs ? (NMV2Function *)descriptor.fragmentFunction : nil;
+    NMV2Function *compiledObj = origObj;
+    NMV2Function *compiledMesh = origMesh;
+    NMV2Function *compiledFs = origFs;
+
+#if NM_V2_HAS_AIR_COMPILER
+    MTLLinkedFunctions *objLinked = [descriptor respondsToSelector:@selector(objectLinkedFunctions)]
+        ? [descriptor valueForKey:@"objectLinkedFunctions"] : nil;
+    MTLLinkedFunctions *meshLinked = [descriptor respondsToSelector:@selector(meshLinkedFunctions)]
+        ? [descriptor valueForKey:@"meshLinkedFunctions"] : nil;
+    MTLLinkedFunctions *fragLinked = [descriptor respondsToSelector:@selector(fragmentLinkedFunctions)]
+        ? [descriptor valueForKey:@"fragmentLinkedFunctions"] : nil;
+    if (origObj && nm_v2_fn_has_air_source(origObj)) {
+        compiledObj = nm_v2_clone_function_for_compile(origObj);
+        NSError *ce = nil;
+        if (!nm_v2_compile_air_function_ex(st, compiledObj, nil, objLinked, NO, NO, nullptr, &ce)) {
+            if (error) {
+                *error = nm_make_binary_archive_error(
+                    MTLBinaryArchiveErrorCompilationFailure,
+                    ce ? ce.localizedDescription : @"failed to compile mesh object function for binary archive");
+            }
+            return NO;
+        }
+    }
+    if (nm_v2_fn_has_air_source(origMesh)) {
+        compiledMesh = nm_v2_clone_function_for_compile(origMesh);
+        NSError *ce = nil;
+        if (!nm_v2_compile_air_function_ex(st, compiledMesh, nil, meshLinked, NO, NO, nullptr, &ce,
+                                           1u, nullptr, nil, NO, 0u, 0u, nullptr, nullptr, nullptr,
+                                           nullptr, NO, hasObj)) {
+            if (error) {
+                *error = nm_make_binary_archive_error(
+                    MTLBinaryArchiveErrorCompilationFailure,
+                    ce ? ce.localizedDescription : @"failed to compile mesh function for binary archive");
+            }
+            return NO;
+        }
+    }
+    if (origFs && nm_v2_fn_has_air_source(origFs)) {
+        compiledFs = nm_v2_clone_function_for_compile(origFs);
+        NSError *ce = nil;
+        const uint32_t effSamples = (descriptor.rasterSampleCount > 1u)
+            ? (uint32_t)descriptor.rasterSampleCount : 1u;
+        if (!nm_v2_compile_air_function_ex(st, compiledFs, nil, fragLinked, NO, YES, nullptr, &ce, effSamples)) {
+            if (error) {
+                *error = nm_make_binary_archive_error(
+                    MTLBinaryArchiveErrorCompilationFailure,
+                    ce ? ce.localizedDescription : @"failed to compile mesh fragment function for binary archive");
+            }
+            return NO;
+        }
+    }
+#elif defined(NM_V2_HOST_TEST)
+    if (compiledObj && !nmba_host_test_compile_synthetic_if_needed(st, compiledObj, objFlags)) {
+        if (error) *error = nm_make_binary_archive_error(MTLBinaryArchiveErrorCompilationFailure, @"object function has no IR3 bytecode");
+        return NO;
+    }
+    if (!nmba_host_test_compile_synthetic_if_needed(st, compiledMesh, meshFlags)) {
+        if (error) *error = nm_make_binary_archive_error(MTLBinaryArchiveErrorCompilationFailure, @"mesh function has no IR3 bytecode");
+        return NO;
+    }
+    if (compiledFs && !nmba_host_test_compile_synthetic_if_needed(st, compiledFs, fsFlags)) {
+        if (error) *error = nm_make_binary_archive_error(MTLBinaryArchiveErrorCompilationFailure, @"fragment function has no IR3 bytecode");
+        return NO;
+    }
+#endif
+
+    NMV2BinaryArchiveEntry entry{};
+    entry.pipeline_key = pipeKey;
+    entry.chip_id = chipId;
+    entry.compiler_abi_version = abiVer;
+    entry.entry_kind = kNMV2ArchiveEntryMesh;
+    entry.compiler_rev = rev;
+
+    NMV2BinaryArchiveStageRecord meshRec{};
+    if (!nmba_encode_compiled_stage(compiledMesh, kNMV2ArchiveStageMesh, meshStageKey, chipId, meshRec, error)) {
+        return NO;
+    }
+    entry.stages.push_back(std::move(meshRec));
+    if (compiledObj) {
+        NMV2BinaryArchiveStageRecord objRec{};
+        if (!nmba_encode_compiled_stage(compiledObj, kNMV2ArchiveStageObject, objStageKey, chipId, objRec, error)) {
+            return NO;
+        }
+        entry.stages.push_back(std::move(objRec));
+    }
+    if (compiledFs) {
+        NMV2BinaryArchiveStageRecord fsRec{};
+        if (!nmba_encode_compiled_stage(compiledFs, kNMV2ArchiveStageFragment, fsStageKey, chipId, fsRec, error)) {
+            return NO;
+        }
+        entry.stages.push_back(std::move(fsRec));
+    }
+    nmba_store_upsert(_store, chipId, abiVer, rev, pipeKey, std::move(entry));
+    return YES;
 }
 
 - (BOOL)addLibraryWithDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
@@ -27136,6 +27464,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     cb->_deviceState = st;
     cb->_backendBox = st->_backendBox;
     cb->_queue = self;
+    cb->_logState = _logState;
     cb->_status = MTLCommandBufferStatusNotEnqueued;
     cb->_retainedReferences = YES;
     // R7: Lazy-allocate rarely-used per-CB ObjC collections on first insert (nil-safe on all readers),
@@ -27372,6 +27701,56 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     if (!descriptor) return;
     _retainedReferences = descriptor.retainedReferences;
     _errorOptions = descriptor.errorOptions;
+    const SEL logSel = sel_registerName("logState");
+    if ([descriptor respondsToSelector:logSel]) {
+        id ls = ((id (*)(id, SEL))objc_msgSend)(descriptor, logSel);
+        if (ls && [ls isKindOfClass:[NMV2LogState class]]) {
+            _logState = (NMV2LogState *)ls;
+        }
+    }
+}
+- (BOOL)_bindShaderLogTable:(NSData *)logTable
+                outLogBufVa:(uint64_t *)outVa
+             outShaderLogId:(uint32_t *)outId
+                   outLogBo:(NMV2TransientBO * __autoreleasing *)outBo {
+    if (outVa) *outVa = 0ULL;
+    if (outId) *outId = 0u;
+    if (outBo) *outBo = nil;
+    if (!_logState || !logTable || logTable.length == 0u) return NO;
+    NMV2DeviceState *st = nm_v2_cb_device_state(self);
+    if (!st || !st->_dev) return NO;
+    NMV2LogSession *session = nil;
+    NMV2TransientBO *logBo = nil;
+    NMV2_LOCK(self) {
+        if (!_logSession) {
+            _logSession = [[NMV2LogSession alloc] initWithLogState:_logState];
+        }
+        session = _logSession;
+        if (!session.hasBuffer) {
+            const uint32_t cap = (uint32_t)std::max<NSInteger>(
+                _logState.bufferSize, (NSInteger)NM_AIR_LOG_MIN_BUFFER_BYTES);
+            logBo = nm_v2_alloc_pooled_staging_bo_state(st, nullptr, cap, cap, YES);
+            if (logBo && logBo->_res.cpu_ptr && logBo->_res.gpu_va != 0ULL && logBo->_res.token_id != 0) {
+                [session attachBufferOwner:logBo
+                                 mappedPtr:logBo->_res.cpu_ptr
+                                     gpuVa:logBo->_res.gpu_va
+                             capacityBytes:cap];
+                (void)nm_v2_resource_mark_cpu_written(
+                    st->_dev, logBo->_res.token_id, logBo->_res.token_generation,
+                    logBo->_res.token_kind, logBo->_res.token_flags);
+                nm_v2_cb_retain_fast(self, logBo);
+            }
+        } else {
+            logBo = (NMV2TransientBO *)session.bufferOwner;
+        }
+    }
+    if (!session || !session.hasBuffer || !logBo) return NO;
+    const uint32_t sid = [session registerShaderLogTable:logTable];
+    if (sid == 0u) return NO;
+    if (outVa) *outVa = session.gpuVa;
+    if (outId) *outId = sid;
+    if (outBo) *outBo = logBo;
+    return YES;
 }
 - (id)logs { return _logs ? _logs : @[]; }
 - (void)setLogs:(id)logs { _logs = logs; }
@@ -27884,6 +28263,13 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         if (_residencySnapshots.count > 0) {
             for (NSArray<id<MTLAllocation>> *snap in _residencySnapshots) {
                 nm_v2_apply_residency_allocs_to_batch(fresh, snap);
+            }
+        }
+        if (_logSession && _logSession.hasBuffer) {
+            NMV2TransientBO *logBo = (NMV2TransientBO *)_logSession.bufferOwner;
+            if (logBo && logBo->_res.token_id != 0) {
+                nm_v2_batch_use_resource(fresh, logBo->_res.token_id, logBo->_res.token_generation,
+                                         logBo->_res.token_kind, logBo->_res.token_flags, 1u);
             }
         }
     }
@@ -28950,6 +29336,24 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     if ((committedWrites.count > 0 || committedDirectWriteId != 0ULL) && shadowSt) {
         [shadowSt _finishCommittedShadowWrites:committedWrites
                         committedDirectWriteId:committedDirectWriteId];
+    }
+
+    // Metal 3.2 Shader Logging: invalidate CPU cache on the GPU-written shared log BO
+    // and dispatch decoded shader log records strictly AFTER fence retirement and BEFORE
+    // publishing completion status / invoking completedHandlers.
+    NMV2LogSession *logSession = nil;
+    NMV2_LOCK(self) {
+        logSession = _logSession;
+        _logSession = nil;
+    }
+    if (logSession && fenceRetired) {
+        NMV2TransientBO *logBo = (NMV2TransientBO *)logSession.bufferOwner;
+        if (logBo && logBo->_res.token_id != 0 && shadowSt && shadowSt->_dev) {
+            (void)nm_v2_resource_prepare_cpu_read(
+                shadowSt->_dev, logBo->_res.token_id, logBo->_res.token_generation,
+                logBo->_res.token_kind, logBo->_res.token_flags);
+        }
+        [logSession flushAndDispatch];
     }
 
     NSArray<NMV2PendingPresent *> *presents = nil;
@@ -38413,9 +38817,28 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
                 uint64_t slotVAs[32];
                 uint32_t dynTgBases[32];
                 uint32_t imageblock[4];
+                uint64_t logBufVa;
+                uint32_t shaderLogId;
+                uint32_t logReserved;
             } vaTable = {};
-            static_assert(offsetof(decltype(vaTable),imageblock)==384);
-            const uint32_t tableBytes = _pipeline->_imageblockSampleBytes ? sizeof(vaTable) : 384u;
+            static_assert(offsetof(decltype(vaTable), imageblock) == 384);
+            static_assert(offsetof(decltype(vaTable), logBufVa) == NM_AIR_LOG_VA_TABLE_OFFSET);
+            static_assert(sizeof(vaTable) == NM_AIR_LOG_VA_TABLE_BYTES);
+            uint32_t tableBytes = _pipeline->_imageblockSampleBytes ? 400u : 384u;
+            if (_pipeline->_usesShaderLogging && _pipeline->_logTableData) {
+                uint64_t logVa = 0ULL;
+                uint32_t logSid = 0u;
+                NMV2TransientBO *logBo = nil;
+                if ([_cmdBuf _bindShaderLogTable:_pipeline->_logTableData
+                                     outLogBufVa:&logVa
+                                  outShaderLogId:&logSid
+                                        outLogBo:&logBo]) {
+                    vaTable.logBufVa = logVa;
+                    vaTable.shaderLogId = logSid;
+                    if (logBo) pushRef(logBo->_res, 1u);
+                }
+                tableBytes = sizeof(vaTable);
+            }
             if (_pipeline->_imageblockSampleBytes) {
                 vaTable.imageblock[0]=_blockWidth;
                 vaTable.imageblock[1]=_blockHeight;
@@ -40686,7 +41109,8 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
                                         uint32_t inlineSampCount,
                                         const NMV2ArgbufTpPtrSlot *argbufTpPtrs,
                                         uint32_t argbufTpPtrCount,
-                                        uint32_t fbFetchMask) -> BOOL {
+                                        uint32_t fbFetchMask,
+                                        NSData *stageLogTable) -> BOOL {
             if (blCount >= 2u) return NO;
             NMV2BindlessRefStorage &rs = blRefs[blCount];
             rs.reset();
@@ -40972,13 +41396,30 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
                     uint64_t slotVAs[32];
                     uint32_t dynTgBases[32];
                     uint32_t vertexAmp[4];
+                    uint64_t logBufVa;
+                    uint32_t shaderLogId;
+                    uint32_t logReserved;
                 } vaTable = {};
-                static_assert(sizeof(vaTable) == 400u);
+                static_assert(offsetof(decltype(vaTable), logBufVa) == NM_AIR_LOG_VA_TABLE_OFFSET);
+                static_assert(sizeof(vaTable) == NM_AIR_LOG_VA_TABLE_BYTES);
                 memcpy(vaTable.slotVAs, slotVAs, sizeof(slotVAs));
                 vaTable.vertexAmp[0] = _currentAmpId;
                 vaTable.vertexAmp[1] = _vertexAmpCount ? _vertexAmpCount : 1u;
                 vaTable.vertexAmp[2] = _currentAmpVpOffset;
                 vaTable.vertexAmp[3] = _currentAmpRtOffset;
+                if (stageLogTable && stageLogTable.length > 0u) {
+                    uint64_t logVa = 0ULL;
+                    uint32_t logSid = 0u;
+                    NMV2TransientBO *logBo = nil;
+                    if ([_cmdBuf _bindShaderLogTable:stageLogTable
+                                         outLogBufVa:&logVa
+                                      outShaderLogId:&logSid
+                                            outLogBo:&logBo]) {
+                        vaTable.logBufVa = logVa;
+                        vaTable.shaderLogId = logSid;
+                        if (logBo) pushRef(logBo->_res, 1u);
+                    }
+                }
                 uint64_t vaOff = 0ULL;
                 NMV2TransientBO *vaBo = [_cmdBuf _allocDataArenaSlice:&vaTable
                                                               byteLen:sizeof(vaTable)
@@ -41311,7 +41752,7 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
                                           _slots->vertexSamplers, nullptr,
                                           _pipeline->_vsInlineSamplers, _pipeline->_vsInlineSamplerCount,
                                           _pipeline->_vsArgbufTpPtrs, _pipeline->_vsArgbufTpPtrCount,
-                                          0u)) {
+                                          0u, _pipeline->_vsLogTableData)) {
                     return NO;
                 }
                 preparedVsBindless = YES;
@@ -41331,7 +41772,7 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
                                           _slots->fragmentSamplers, nullptr,
                                           _pipeline->_fsInlineSamplers, _pipeline->_fsInlineSamplerCount,
                                           _pipeline->_fsArgbufTpPtrs, _pipeline->_fsArgbufTpPtrCount,
-                                          _pipeline->_fsFbFetchMask)) {
+                                          _pipeline->_fsFbFetchMask, _pipeline->_fsLogTableData)) {
                     return NO;
                 }
                 preparedFsBindless = YES;
@@ -41355,7 +41796,8 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
                                       _slots->fragmentSamplers, _slots->vertexSamplers,
                                       _pipeline->_inlineSamplers, _pipeline->_inlineSamplerCount,
                                       _pipeline->_vsArgbufTpPtrs, _pipeline->_vsArgbufTpPtrCount,
-                                      _pipeline->_fsFbFetchMask)) {
+                                      _pipeline->_fsFbFetchMask,
+                                      _pipeline->_fsLogTableData ?: _pipeline->_vsLogTableData)) {
                 return NO;
             }
             preparedVsBindless = YES;
@@ -48191,6 +48633,11 @@ static NMV2Texture *nm_v2_finalize_ycbcr_iosurface_texture(id<MTLDevice> device,
     return rs;
 }
 
+- (nullable id<MTLLogState>)newLogStateWithDescriptor:(MTLLogStateDescriptor *)descriptor
+                                                error:(NSError * _Nullable * _Nullable)error {
+    return nmv2_new_log_state((id<MTLDevice>)self, descriptor, error);
+}
+
 - (id<MTLCommandQueue>)newCommandQueue {
     NMV2DeviceState *st = nm_v2_state(self);
     NMV2CommandQueue *q = [[NMV2CommandQueue alloc] init];
@@ -48260,6 +48707,13 @@ static NMV2Texture *nm_v2_finalize_ycbcr_iosurface_texture(id<MTLDevice> device,
         SEL glModeSel = sel_registerName("openGLModeEnabled");
         if ([descriptor respondsToSelector:glModeSel]) {
             nq->_openGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, glModeSel);
+        }
+        SEL logSel = sel_registerName("logState");
+        if ([descriptor respondsToSelector:logSel]) {
+            id ls = ((id (*)(id, SEL))objc_msgSend)(descriptor, logSel);
+            if (ls && [ls isKindOfClass:[NMV2LogState class]]) {
+                nq->_logState = (NMV2LogState *)ls;
+            }
         }
     }
     return q;
@@ -49052,7 +49506,7 @@ static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options,
     NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:@"--driver-mode=metal", @"-x", @"metal", nil];
     const NSUInteger version = (options && options.languageVersion)
         ? (NSUInteger)options.languageVersion
-        : (NSUInteger)MTLLanguageVersion3_1;
+        : (NSUInteger)((3u << 16) | 2u) /* MTLLanguageVersion3_2 */;
     const unsigned major = (unsigned)(version >> 16);
     const unsigned minor = (unsigned)(version & 0xffffu);
 #if TARGET_OS_OSX
@@ -49093,6 +49547,16 @@ static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options,
     }
     if (options && options.optimizationLevel == MTLLibraryOptimizationLevelSize) {
         [args addObject:@"-Os"];
+    }
+    if (options && [options respondsToSelector:@selector(maxTotalThreadsPerThreadgroup)] &&
+        options.maxTotalThreadsPerThreadgroup > 0u) {
+        [args addObject:[NSString stringWithFormat:@"-fmax-total-threads-per-threadgroup=%lu",
+                                                   (unsigned long)options.maxTotalThreadsPerThreadgroup]];
+    }
+    const SEL logOptSel = sel_registerName("enableLogging");
+    if (options && [options respondsToSelector:logOptSel] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(options, logOptSel)) {
+        [args addObject:@"-fmetal-enable-logging"];
     }
     NSDictionary<NSString *, NSObject *> *macros = options ? options.preprocessorMacros : nil;
     if (macros.count > 0) {
@@ -49167,10 +49631,6 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
         options.optimizationLevel != MTLLibraryOptimizationLevelSize) {
         return NO;
     }
-    if ([options respondsToSelector:@selector(maxTotalThreadsPerThreadgroup)] &&
-        options.maxTotalThreadsPerThreadgroup != 0) {
-        return NO;
-    }
     const SEL undefSel = sel_registerName("allowReferencingUndefinedSymbols");
     if ([options respondsToSelector:undefSel] &&
         ((BOOL (*)(id, SEL))objc_msgSend)(options, undefSel)) {
@@ -49184,11 +49644,6 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
     const SEL langSel = sel_registerName("sourceLanguage");
     if ([options respondsToSelector:langSel] &&
         ((NSInteger (*)(id, SEL))objc_msgSend)(options, langSel) != 0) {
-        return NO;
-    }
-    const SEL logSel = sel_registerName("enableLogging");
-    if ([options respondsToSelector:logSel] &&
-        ((BOOL (*)(id, SEL))objc_msgSend)(options, logSel)) {
         return NO;
     }
     const SEL roundSel = sel_registerName("floatingPointConversionRoundingMode");
@@ -50131,6 +50586,67 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
         [resolvedFuncs addObject:cf];
     }
 
+    // Metal 3.2: check MTLStitchedLibraryDescriptor.binaryArchives & FailOnBinaryArchiveMiss.
+    {
+        NSArray<id<MTLBinaryArchive>> *archives = nil;
+        NSUInteger stitchOpts = 0u;
+        const SEL baSel = sel_registerName("binaryArchives");
+        const SEL optSel = sel_registerName("options");
+        if ([descriptor respondsToSelector:baSel]) {
+            archives = ((id (*)(id, SEL))objc_msgSend)(descriptor, baSel);
+        }
+        if ([descriptor respondsToSelector:optSel]) {
+            stitchOpts = ((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, optSel);
+        }
+        const BOOL failOnMiss = ((stitchOpts & (1u << 0)) != 0u);
+        if ((archives && archives.count > 0u) || failOnMiss) {
+            NMV2DeviceState *st = nm_v2_state(self);
+            if (st && st->_dev) {
+                std::vector<std::array<uint8_t, 32>> fnHashes;
+                for (NMV2Function *cf in resolvedFuncs) {
+                    std::array<uint8_t, 32> h{};
+                    memcpy(h.data(), cf->_bitCodeHash, 32u);
+                    fnHashes.push_back(h);
+                }
+                const uint32_t chipId = nm_v2_state_chip_id(st);
+                const uint32_t abiVer = nmba_compiler_abi_version();
+                const std::string rev(nm_v2_compiler_rev_str());
+                std::array<uint8_t, 32> key{};
+                nmba_compute_stitched_library_key(chipId, abiVer, rev, descriptor, fnHashes, key.data());
+                NSData *cachedMetallib = nil;
+                const BOOL archiveHit = nmba_find_usable_entry_in_archives(
+                    archives, (id<MTLDevice>)self, chipId, kNMV2ArchiveEntryStitchedLibrary, key,
+                    [&](const NMV2BinaryArchiveEntry &ent) -> BOOL {
+                        const NMV2BinaryArchiveStageRecord *rec = nmba_find_stage(ent, kNMV2ArchiveStageStitched);
+                        if (!rec || rec->blob.empty()) return NO;
+                        if (rec->blob.size() >= 4u && memcmp(rec->blob.data(), "MTLB", 4u) == 0) {
+                            cachedMetallib = [NSData dataWithBytes:rec->blob.data() length:rec->blob.size()];
+                        }
+                        return YES;
+                    });
+                if (archiveHit) {
+                    g_nm_v2_binary_archive_hits.fetch_add(1u, std::memory_order_relaxed);
+                    if (cachedMetallib) {
+                        id<MTLLibrary> hitLib = [self newLibraryWithData:dispatch_data_create(
+                            cachedMetallib.bytes, cachedMetallib.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT)
+                                                                   error:error];
+                        if (hitLib) return hitLib;
+                    }
+                } else {
+                    if (failOnMiss) {
+                        if (error) {
+                            *error = nm_make_library_error(
+                                MTLLibraryErrorCompileFailure,
+                                @"stitched library not found in supplied binary archives (MTLStitchedLibraryOptionFailOnBinaryArchiveMiss)");
+                        }
+                        return nil;
+                    }
+                    g_nm_v2_binary_archive_misses.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+
     // Prefer Apple's MTLCompiler request 14 via _MTLDevice's newDagStringWithGraphs: when all
     // callee functions carry raw AIR MTLB bitcode (required for CoreImage metallibV2 DAGs with
     // builtin/buffer nodes and attributes, and emits a standard standalone AIR MTLB for air-to-nir).
@@ -50498,6 +51014,9 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
     fn->_usesBufferVaTable = src->_usesBufferVaTable;
     fn->_imageblockSampleBytes = src->_imageblockSampleBytes;
+    fn->_usesShaderLogging = src->_usesShaderLogging;
+    fn->_logTableData = src->_logTableData;
+    fn->_maxTotalThreadsPerThreadgroup = src->_maxTotalThreadsPerThreadgroup;
     fn->_mipWriteSlotCount = src->_mipWriteSlotCount;
     fn->_mipWriteTexIndex = src->_mipWriteTexIndex;
     fn->_mipWriteBaseSlot = src->_mipWriteBaseSlot;
@@ -50962,6 +51481,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_usesArgbufSlots = fn->_usesArgbufSlots;
     pso->_usesBufferVaTable = fn->_usesBufferVaTable;
     pso->_imageblockSampleBytes = fn->_imageblockSampleBytes;
+    pso->_usesShaderLogging = fn->_usesShaderLogging;
+    pso->_logTableData = fn->_logTableData;
+    pso->_maxTotalThreadsPerThreadgroupLimit = fn->_maxTotalThreadsPerThreadgroup;
     pso->_mipWriteSlotCount = fn->_mipWriteSlotCount;
     pso->_mipWriteTexIndex = fn->_mipWriteTexIndex;
     pso->_mipWriteBaseSlot = fn->_mipWriteBaseSlot;
@@ -51128,6 +51650,21 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                                    uboSpecValues:nullptr
                                                                fromBinaryArchive:fromArchive
                                                                            error:error];
+    if ([pso isKindOfClass:[NMV2ComputePipelineState class]]) {
+        NMV2ComputePipelineState *cpso = (NMV2ComputePipelineState *)pso;
+        if (descriptor.maxTotalThreadsPerThreadgroup > 0u) {
+            const uint32_t descMax = (uint32_t)std::min<NSUInteger>(descriptor.maxTotalThreadsPerThreadgroup, 1024u);
+            if (cpso->_maxTotalThreadsPerThreadgroupLimit == 0u ||
+                descMax < cpso->_maxTotalThreadsPerThreadgroupLimit) {
+                cpso->_maxTotalThreadsPerThreadgroupLimit = descMax;
+            }
+        }
+        const SEL svSel = sel_registerName("shaderValidation");
+        if ([descriptor respondsToSelector:svSel]) {
+            cpso->_requestedShaderValidation =
+                ((MTLShaderValidation (*)(id, SEL))objc_msgSend)(descriptor, svSel);
+        }
+    }
     if (descriptor.supportIndirectCommandBuffers && [pso isKindOfClass:[NMV2ComputePipelineState class]]) {
         NMV2ComputePipelineState *cpso = (NMV2ComputePipelineState *)pso;
         cpso->_supportIndirectCommandBuffers = YES;
@@ -52336,6 +52873,17 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_usesBufferVaTable = (vsFn->_usesBufferVaTable || fsFn->_usesBufferVaTable);
     pso->_vsUsesBufferVaTable = vsFn->_usesBufferVaTable;
     pso->_fsUsesBufferVaTable = fsFn->_usesBufferVaTable;
+    pso->_vsUsesShaderLogging = vsFn->_usesShaderLogging;
+    pso->_fsUsesShaderLogging = fsFn->_usesShaderLogging;
+    pso->_vsLogTableData = vsFn->_logTableData;
+    pso->_fsLogTableData = fsFn->_logTableData;
+    {
+        const SEL svSel = sel_registerName("shaderValidation");
+        if (descriptor && [descriptor respondsToSelector:svSel]) {
+            pso->_requestedShaderValidation =
+                ((MTLShaderValidation (*)(id, SEL))objc_msgSend)(descriptor, svSel);
+        }
+    }
     pso->_fsUsesDescSet1 = fsFn->_usesDescSet1;
     pso->_vsMaxBindlessSlot = vsFn->_maxReflectedBindlessSlot;
     pso->_fsMaxBindlessSlot = fsFn->_maxReflectedBindlessSlot;
@@ -53594,6 +54142,88 @@ id<MTLComputePipelineState> nm_v2_mesh_compile_compute_stage(
     NSError **error) {
     return nm_v2_mesh_compile_compute_stage_vft(device, fnObj, linkedFunctions, meshHasObject,
                                                 label, nullptr, error);
+}
+
+BOOL nm_v2_mesh_lookup_binary_archive(
+    id<MTLDevice> device,
+    MTLMeshRenderPipelineDescriptor *descriptor,
+    BOOL failOnMiss,
+    id<MTLFunction> *ioObjFn,
+    id<MTLFunction> *ioMeshFn,
+    id<MTLFunction> *ioFragFn,
+    NSError **error) {
+    NSArray<id<MTLBinaryArchive>> *archives = nil;
+    const SEL baSel = sel_registerName("binaryArchives");
+    if (descriptor && [descriptor respondsToSelector:baSel]) {
+        archives = ((id (*)(id, SEL))objc_msgSend)(descriptor, baSel);
+    }
+    if ((!archives || archives.count == 0u) && !failOnMiss) {
+        return YES;
+    }
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (!st || !st->_dev) {
+        if (failOnMiss) {
+            nmba_record_fail_on_miss(nil, @"device unavailable for mesh binary archive lookup", error);
+            return NO;
+        }
+        return YES;
+    }
+    std::array<uint8_t, 32> pipeKey{};
+    BOOL hasObj = NO, hasFs = NO;
+    uint8_t objStageKey[32]{}, objFcHash[32]{};
+    uint8_t meshStageKey[32]{}, meshFcHash[32]{};
+    uint8_t fsStageKey[32]{}, fsFcHash[32]{};
+    uint32_t objFlags = 0u, meshFlags = 0u, fsFlags = 0u;
+    NSError *keyErr = nil;
+    BOOL hit = NO;
+    if (nmba_compute_mesh_pipeline_key(st, descriptor, pipeKey,
+                                       &hasObj, objStageKey, objFcHash, &objFlags,
+                                       meshStageKey, meshFcHash, &meshFlags,
+                                       &hasFs, fsStageKey, fsFcHash, &fsFlags, &keyErr)) {
+        const uint32_t chipId = nm_v2_state_chip_id(st);
+        hit = nmba_find_usable_entry_in_archives(
+            archives, device, chipId, kNMV2ArchiveEntryMesh, pipeKey,
+            [&](const NMV2BinaryArchiveEntry &ent) -> BOOL {
+                const NMV2BinaryArchiveStageRecord *meshRec = nmba_find_stage(ent, kNMV2ArchiveStageMesh);
+                if (!meshRec) return NO;
+                NMV2Function *decMesh = nmba_decode_compiled_stage(
+                    (NMV2Function *)(*ioMeshFn), *meshRec, chipId, meshFlags, meshStageKey, meshFcHash);
+                if (!decMesh) return NO;
+                NMV2Function *decObj = nil;
+                if (hasObj) {
+                    const NMV2BinaryArchiveStageRecord *objRec = nmba_find_stage(ent, kNMV2ArchiveStageObject);
+                    if (!objRec) return NO;
+                    decObj = nmba_decode_compiled_stage(
+                        (NMV2Function *)(*ioObjFn), *objRec, chipId, objFlags, objStageKey, objFcHash);
+                    if (!decObj) return NO;
+                }
+                NMV2Function *decFs = nil;
+                if (hasFs) {
+                    const NMV2BinaryArchiveStageRecord *fsRec = nmba_find_stage(ent, kNMV2ArchiveStageFragment);
+                    if (!fsRec) return NO;
+                    decFs = nmba_decode_compiled_stage(
+                        (NMV2Function *)(*ioFragFn), *fsRec, chipId, fsFlags, fsStageKey, fsFcHash);
+                    if (!decFs) return NO;
+                }
+                *ioMeshFn = decMesh;
+                if (hasObj) *ioObjFn = decObj;
+                if (hasFs) *ioFragFn = decFs;
+                return YES;
+            });
+    }
+    if (hit) {
+        g_nm_v2_binary_archive_hits.fetch_add(1u, std::memory_order_relaxed);
+        return YES;
+    }
+    if (failOnMiss) {
+        nmba_record_fail_on_miss(
+            keyErr,
+            @"mesh render pipeline not found in supplied binary archives (MTLPipelineOptionFailOnBinaryArchiveMiss)",
+            error);
+        return NO;
+    }
+    g_nm_v2_binary_archive_misses.fetch_add(1u, std::memory_order_relaxed);
+    return YES;
 }
 
 id<MTLFunction> nm_v2_mesh_make_passthrough_vs(

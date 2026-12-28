@@ -27,3 +27,14 @@ void nmba_finalize_render_pipeline_key(uint32_t chipId,
                                        uint32_t effSamples,
                                        MTLRenderPipelineDescriptor *descriptor,
                                        std::array<uint8_t, 32> &outPipeKey);
+
+void nmba_finalize_mesh_pipeline_key(uint32_t chipId,
+                                     uint32_t abiVersion,
+                                     const char *compilerRev,
+                                     BOOL hasObject,
+                                     const uint8_t objStageKey[32],
+                                     const uint8_t meshStageKey[32],
+                                     BOOL hasFs,
+                                     const uint8_t fsStageKey[32],
+                                     MTLMeshRenderPipelineDescriptor *descriptor,
+                                     std::array<uint8_t, 32> &outPipeKey);
