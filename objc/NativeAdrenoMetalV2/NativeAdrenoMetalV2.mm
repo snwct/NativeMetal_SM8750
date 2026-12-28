@@ -37362,6 +37362,22 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         nm_v2_m4_cb_record_error(_cmdBuf, err.localizedDescription ?: @"copyFromTensor failed");
     }
 }
+- (void)copyFromTensor:(id<MTLTensor>)sourceTensor
+          sourceOrigin:(MTLTensorExtents *)sourceOrigin
+      sourceDimensions:(MTLTensorExtents *)sourceDimensions
+           sourcePlane:(NMV2TensorPlaneType)sourcePlane
+              toTensor:(id<MTLTensor>)destinationTensor
+     destinationOrigin:(MTLTensorExtents *)destinationOrigin
+ destinationDimensions:(MTLTensorExtents *)destinationDimensions
+      destinationPlane:(NMV2TensorPlaneType)destinationPlane {
+    NSError *err = nil;
+    if (!nmv2_m4_blit_copy_tensor_plane((id<MTLBlitCommandEncoder>)self,
+                                        sourceTensor, sourceOrigin, sourceDimensions, (NSInteger)sourcePlane,
+                                        destinationTensor, destinationOrigin, destinationDimensions, (NSInteger)destinationPlane,
+                                        &err) && _cmdBuf) {
+        nm_v2_m4_cb_record_error(_cmdBuf, err.localizedDescription ?: @"copyFromTensor:plane: failed");
+    }
+}
 #pragma clang diagnostic pop
 @end
 
@@ -54268,19 +54284,31 @@ static void nm_v2_fill_base_limits(id device);
 - (id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor error:(NSError **)error {
     return nmv2_m4_new_tensor((id<MTLDevice>)self, descriptor, error);
 }
+- (id<MTLTensor>)mtlTensorFromGpuResourceID:(MTLResourceID)resourceID {
+    id obj = nm_v2_m4_lookup_resource_for_id(resourceID._impl);
+    return [obj isKindOfClass:[NMV2Metal4Tensor class]] ? (id<MTLTensor>)obj : nil;
+}
 #if defined(__MAC_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_27_0
+- (id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor
+                             attachments:(MTLTensorBufferAttachments *)attachments
+                                   error:(NSError **)error {
+    return nmv2_m4_new_tensor_with_attachments((id<MTLDevice>)self, descriptor, attachments, error);
+}
 - (id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor
                        bufferAttachments:(MTLTensorBufferAttachments *)bufferAttachments
                                    error:(NSError **)error {
-    if (!bufferAttachments) {
-        return nmv2_m4_new_tensor((id<MTLDevice>)self, descriptor, error);
-    }
-    id<MTLBuffer> dataBuf = [bufferAttachments bufferForPlane:MTLTensorPlaneTypeData];
-    const NSUInteger dataOff = [bufferAttachments offsetForPlane:MTLTensorPlaneTypeData];
-    if (!dataBuf) {
-        return nmv2_m4_new_tensor((id<MTLDevice>)self, descriptor, error);
-    }
-    return nmv2_m4_new_tensor_from_buffer((id<MTLDevice>)self, dataBuf, descriptor, dataOff, error);
+    return nmv2_m4_new_tensor_with_attachments((id<MTLDevice>)self, descriptor, bufferAttachments, error);
+}
+#else
+- (id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor
+                             attachments:(id)attachments
+                                   error:(NSError **)error {
+    return nmv2_m4_new_tensor_with_attachments((id<MTLDevice>)self, descriptor, attachments, error);
+}
+- (id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor
+                       bufferAttachments:(id)bufferAttachments
+                                   error:(NSError **)error {
+    return nmv2_m4_new_tensor_with_attachments((id<MTLDevice>)self, descriptor, bufferAttachments, error);
 }
 #endif
 #pragma clang diagnostic pop

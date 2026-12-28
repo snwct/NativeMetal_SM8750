@@ -802,20 +802,31 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
      destinationOrigin:(MTLTensorExtents *)destinationOrigin
  destinationDimensions:(MTLTensorExtents *)destinationDimensions
       destinationPlane:(MTLTensorPlaneType)destinationPlane {
-    if (sourcePlane == MTLTensorPlaneTypeData && destinationPlane == MTLTensorPlaneTypeData) {
-        [self copyFromTensor:sourceTensor sourceOrigin:sourceOrigin sourceDimensions:sourceDimensions
-                    toTensor:destinationTensor destinationOrigin:destinationOrigin
-       destinationDimensions:destinationDimensions];
-        return;
-    }
+#else
+- (void)copyFromTensor:(id<MTLTensor>)sourceTensor
+          sourceOrigin:(MTLTensorExtents *)sourceOrigin
+      sourceDimensions:(MTLTensorExtents *)sourceDimensions
+           sourcePlane:(NSInteger)sourcePlane
+              toTensor:(id<MTLTensor>)destinationTensor
+     destinationOrigin:(MTLTensorExtents *)destinationOrigin
+ destinationDimensions:(MTLTensorExtents *)destinationDimensions
+      destinationPlane:(NSInteger)destinationPlane {
+#endif
+    if (!sourceTensor || !destinationTensor) return;
     _usedStages |= MTLStageBlit;
+    MTLTensorExtents *sOrig = [sourceOrigin copy];
+    MTLTensorExtents *sDims = [sourceDimensions copy];
+    MTLTensorExtents *dOrig = [destinationOrigin copy];
+    MTLTensorExtents *dDims = [destinationDimensions copy];
+    const NSInteger sPlane = (NSInteger)sourcePlane;
+    const NSInteger dPlane = (NSInteger)destinationPlane;
     [self _addOp:^BOOL(id<MTLCommandBuffer> cb, id stateObj, NSError **outErr) {
-        (void)cb; (void)stateObj;
-        if (outErr) *outErr = nmv2_m4_enc_error(@"auxiliary tensor planes (macOS 27.0) are not supported");
-        return NO;
+        NMV2M4UnifiedReplayState *st = (NMV2M4UnifiedReplayState *)stateObj;
+        [st closeAll];
+        return nm_v2_m4_encode_copy_tensor_plane(cb, sourceTensor, sOrig, sDims, sPlane,
+                                                 destinationTensor, dOrig, dDims, dPlane, outErr);
     }];
 }
-#endif
 
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
     if (!texture) return;
@@ -2026,6 +2037,23 @@ BOOL nm_v2_m4_encode_copy_tensor(id<MTLCommandBuffer> cb,
                                  NSError * _Nullable * _Nullable error) {
     (void)cb; (void)sourceTensor; (void)sourceOrigin; (void)sourceDimensions;
     (void)destinationTensor; (void)destinationOrigin; (void)destinationDimensions;
+    if (error) *error = nmv2_m4_enc_error(@"MTLTensor copy requires M4-4 module");
+    return NO;
+}
+
+__attribute__((weak))
+BOOL nm_v2_m4_encode_copy_tensor_plane(id<MTLCommandBuffer> cb,
+                                       id<MTLTensor> sourceTensor,
+                                       MTLTensorExtents *sourceOrigin,
+                                       MTLTensorExtents *sourceDimensions,
+                                       NSInteger sourcePlane,
+                                       id<MTLTensor> destinationTensor,
+                                       MTLTensorExtents *destinationOrigin,
+                                       MTLTensorExtents *destinationDimensions,
+                                       NSInteger destinationPlane,
+                                       NSError * _Nullable * _Nullable error) {
+    (void)cb; (void)sourceTensor; (void)sourceOrigin; (void)sourceDimensions; (void)sourcePlane;
+    (void)destinationTensor; (void)destinationOrigin; (void)destinationDimensions; (void)destinationPlane;
     if (error) *error = nmv2_m4_enc_error(@"MTLTensor copy requires M4-4 module");
     return NO;
 }

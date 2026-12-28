@@ -38,6 +38,8 @@
 #import "../NMV2MeshPipeline.h"
 #import "../NMV2IndirectCommandBuffer.h"
 #import "../NMV2IndirectGpuEncoder.h"
+#import "../NMV2Metal4Tensor.h"
+#import "../NMV2Metal4Bridge.h"
 #import "../NMV2RayTracing.h"
 #import "../NMV2ResourceStateCommandEncoder.h"
 #import "../NMV2Metal31Support.h"
@@ -9075,6 +9077,343 @@ static void test_g04_gpu_icb_encoder_fail_closed(id<MTLDevice> dev) {
     }
 }
 
+// G05/G06: sub-byte (Int4/UInt4/Float4E2M1/Int2/UInt2) & FP8 (E5M2/E4M3) tensor types
+// allocate with packed/128B-aligned storage + CPU & GPU blit slice round-trips;
+// Scales auxiliary plane validates Apple M4 rules, separates standalone vs buffer-backed
+// attachments storage, and routes CPU & GPU blit plane copies; invalid descriptors
+// (including UE8M0 on data plane & Bool=53) fail closed with NSError.
+static void test_g05_g06_tensor_scales_and_subbyte(id<MTLDevice> dev) {
+    @autoreleasepool {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+        // --- G06: 2D UInt4 [32, 2] packed round-trip + partial byte-aligned sub-slice + zero-dim safety ---
+        {
+            NSError *err = nil;
+            MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
+            td.dataType = (MTLTensorDataType)144; // MTLTensorDataTypeUInt4
+            const NSInteger dims[2] = {32, 2};
+            td.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:dims];
+            td.usage = MTLTensorUsageCompute;
+            td.storageMode = MTLStorageModeShared;
+            MTLSizeAndAlign sa = [dev tensorSizeAndAlignWithDescriptor:td];
+            assert(sa.align == 128u && sa.size >= 128u);
+
+            id<MTLTensor> t = [dev newTensorWithDescriptor:td error:&err];
+            assert(t != nil && err == nil && t.dataType == (MTLTensorDataType)144);
+            assert([(NMV2Metal4Tensor *)t nmv2ElementBits] == 4u);
+            id<MTLTensor> resolvedTensor = ((id<MTLTensor> (*)(id, SEL, MTLResourceID))objc_msgSend)(
+                dev, sel_registerName("mtlTensorFromGpuResourceID:"), t.gpuResourceID);
+            assert(resolvedTensor == t);
+
+            // Verify nm::le GPU descriptor layout (288B)
+            id<MTLBuffer> descBuf = [(NMV2Metal4Tensor *)t nmv2DescriptorBuffer];
+            nm::le::Reader rd{(const uint8_t *)descBuf.contents, 288u, 0u};
+            uint64_t dataVa = 0, byteLen = 0, ext0 = 0, ext1 = 0;
+            uint32_t rank = 0, dt = 0, eb = 0, res0 = 0;
+            assert(rd.get_u64(dataVa) && dataVa == [(NMV2Metal4Tensor *)t nmv2DataBuffer].gpuAddress);
+            assert(rd.get_u32(rank) && rank == 2u);
+            assert(rd.get_u32(dt) && dt == 144u);
+            assert(rd.get_u32(eb) && eb == 1u);
+            assert(rd.get_u32(res0) && res0 == 0u);
+            assert(rd.get_u64(byteLen) && byteLen >= 32ULL);
+            assert(rd.get_u64(ext0) && ext0 == 32ULL);
+            assert(rd.get_u64(ext1) && ext1 == 2ULL);
+
+            uint8_t inBytes[32];
+            for (int i = 0; i < 32; ++i) inBytes[i] = (uint8_t)(0xA0 + i);
+            const NSInteger z[2] = {0, 0}, full[2] = {32, 2}, str[2] = {1, 32};
+            [t replaceSliceOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:z]
+                  sliceDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:full]
+                        withBytes:inBytes
+                          strides:[[MTLTensorExtents alloc] initWithRank:2 values:str]];
+            uint8_t outBytes[32] = {};
+            [t getBytes:outBytes
+                strides:[[MTLTensorExtents alloc] initWithRank:2 values:str]
+        fromSliceOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:z]
+        sliceDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:full]];
+            assert(std::memcmp(inBytes, outBytes, 32) == 0);
+
+            // Partial byte-aligned slice: origin={2, 1}, dims={4, 1} -> matches Apple M4 {0xB1, 0xB2}
+            uint8_t subOut[2] = {};
+            const NSInteger so[2] = {2, 1}, sd2[2] = {4, 1}, sstr[2] = {1, 4};
+            [t getBytes:subOut
+                strides:[[MTLTensorExtents alloc] initWithRank:2 values:sstr]
+        fromSliceOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:so]
+        sliceDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:sd2]];
+            assert(subOut[0] == inBytes[16 + 1] && subOut[1] == inBytes[16 + 2]);
+
+            // Zero-dimension slice must be a safe no-op (never access memory or hang).
+            uint8_t sentinel[2] = {0x5A, 0xA5};
+            const NSInteger zd[2] = {0, 2};
+            [t getBytes:sentinel
+                strides:[[MTLTensorExtents alloc] initWithRank:2 values:str]
+        fromSliceOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:z]
+        sliceDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:zd]];
+            assert(sentinel[0] == 0x5A && sentinel[1] == 0xA5);
+
+            // GPU blit copy of byte-aligned UInt4 tensor succeeds; misaligned nibble copy fails closed!
+            id<MTLTensor> tDst = [dev newTensorWithDescriptor:td error:&err];
+            assert(tDst != nil && err == nil);
+            id<MTLCommandQueue> q = [dev newCommandQueue];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+            [be copyFromTensor:t
+                  sourceOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:z]
+              sourceDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:full]
+                      toTensor:tDst
+             destinationOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:z]
+         destinationDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:full]];
+            [be endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+            // Odd nibble origin (1) in GPU blit copy fails closed with command-buffer error.
+            id<MTLCommandBuffer> badCb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> badBe = [badCb blitCommandEncoder];
+            const NSInteger oddO[2] = {1, 0}, oddD[2] = {2, 1};
+            [badBe copyFromTensor:t
+                     sourceOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:oddO]
+                 sourceDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:oddD]
+                         toTensor:tDst
+                destinationOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:z]
+            destinationDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:oddD]];
+            [badBe endEncoding];
+            [badCb commit];
+            [badCb waitUntilCompleted];
+            assert(badCb.status == MTLCommandBufferStatusError && badCb.error != nil);
+        }
+
+        // --- G06: All remaining format types (Int4/FP4E2M1/Int2/UInt2/FP8E5M2/FP8E4M3) + strict rejections ---
+        {
+            const NSInteger validFormatTypes[] = {141, 142, 143, 148, 149, 150};
+            for (NSInteger dt : validFormatTypes) {
+                NSError *err = nil;
+                MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
+                td.dataType = (MTLTensorDataType)dt;
+                const NSInteger d32[1] = {32};
+                td.dimensions = [[MTLTensorExtents alloc] initWithRank:1 values:d32];
+                td.usage = MTLTensorUsageCompute;
+                td.storageMode = MTLStorageModeShared;
+                id<MTLTensor> t = [dev newTensorWithDescriptor:td error:&err];
+                assert(t != nil && err == nil);
+
+                // Int2 (150) 2-bit packed round-trip (32 elems = 8 bytes).
+                if (dt == 150) {
+                    uint8_t in8[8] = {0x1B, 0xE4, 0x2D, 0x78, 0x90, 0xAB, 0xCD, 0xEF};
+                    uint8_t out8[8] = {};
+                    const NSInteger z[1] = {0}, one[1] = {1};
+                    [t replaceSliceOrigin:[[MTLTensorExtents alloc] initWithRank:1 values:z]
+                          sliceDimensions:[[MTLTensorExtents alloc] initWithRank:1 values:d32]
+                                withBytes:in8
+                                  strides:[[MTLTensorExtents alloc] initWithRank:1 values:one]];
+                    [t getBytes:out8
+                        strides:[[MTLTensorExtents alloc] initWithRank:1 values:one]
+                fromSliceOrigin:[[MTLTensorExtents alloc] initWithRank:1 values:z]
+                sliceDimensions:[[MTLTensorExtents alloc] initWithRank:1 values:d32]];
+                    assert(std::memcmp(in8, out8, 8) == 0);
+                }
+
+                // Non-multiple-of-32 dim0 rejected for ALL format types (including FP8!).
+                NSError *badErr = nil;
+                MTLTensorDescriptor *bad = [[MTLTensorDescriptor alloc] init];
+                bad.dataType = (MTLTensorDataType)dt;
+                const NSInteger d30[1] = {30};
+                bad.dimensions = [[MTLTensorExtents alloc] initWithRank:1 values:d30];
+                assert([dev newTensorWithDescriptor:bad error:&badErr] == nil && badErr != nil);
+            }
+
+            // UE8M0 (145) is scales-only (rejected on data plane) and Bool (53) is invalid per Apple M4.
+            const NSInteger rejectedDataTypes[] = {145, 53};
+            for (NSInteger dt : rejectedDataTypes) {
+                NSError *err = nil;
+                MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
+                td.dataType = (MTLTensorDataType)dt;
+                const NSInteger d32[1] = {32};
+                td.dimensions = [[MTLTensorExtents alloc] initWithRank:1 values:d32];
+                assert([dev newTensorWithDescriptor:td error:&err] == nil && err != nil);
+            }
+        }
+
+        // --- G05: Scales auxiliary plane (standalone + buffer-backed attachments + GPU blit copy + validation) ---
+#if defined(__MAC_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_27_0
+        if ([MTLTensorDescriptor instancesRespondToSelector:@selector(setAuxiliaryPlanes:)]) {
+            auto makeScalesDesc = ^(MTLTensorDataType dt, NSUInteger rank, const NSInteger *dims,
+                                    const NSInteger *bfs, MTLTensorDataType scalesDT, MTLTensorUsage usage) {
+                MTLTensorDescriptor *td = [[MTLTensorDescriptor alloc] init];
+                td.dataType = dt;
+                td.dimensions = [[MTLTensorExtents alloc] initWithRank:rank values:dims];
+                td.usage = usage;
+                td.storageMode = MTLStorageModeShared;
+                MTLTensorAuxiliaryPlaneDescriptor *sd = [[MTLTensorAuxiliaryPlaneDescriptor alloc] init];
+                sd.dataType = scalesDT;
+                if (bfs) sd.blockFactors = [[MTLTensorExtents alloc] initWithRank:rank values:bfs];
+                MTLTensorAuxiliaryPlaneDescriptorMap *map = [[MTLTensorAuxiliaryPlaneDescriptorMap alloc] init];
+                [map setDescriptor:sd forPlane:MTLTensorPlaneTypeScales];
+                td.auxiliaryPlanes = map;
+                return td;
+            };
+
+            // (1) Standalone 2D Int4 [64, 2] with Scales UE8M0 [32, 1]: auxPlane.buffer == nil, bufferOffset == 0
+            NSError *err = nil;
+            const NSInteger dims2d[2] = {64, 2};
+            const NSInteger bf2d[2] = {32, 1};
+            MTLTensorDescriptor *td2d = makeScalesDesc(MTLTensorDataTypeInt4, 2, dims2d, bf2d,
+                                                       MTLTensorDataTypeMetalFloat8UE8M0, MTLTensorUsageCompute);
+            id<MTLTensor> t1 = [dev newTensorWithDescriptor:td2d error:&err];
+            assert(t1 != nil && err == nil);
+            assert(t1.auxiliaryPlanes.count == 1u);
+            id<MTLTensorAuxiliaryPlane> aux = t1.auxiliaryPlanes[0];
+            assert(aux.planeType == MTLTensorPlaneTypeScales);
+            assert(aux.dataType == MTLTensorDataTypeMetalFloat8UE8M0);
+            assert(aux.buffer == nil && aux.bufferOffset == 0u); // standalone contract matching Apple M4!
+
+            // Write & read Scales plane (shape [2, 2] = 4 UE8M0 bytes) without touching Data plane.
+            uint8_t sIn[4] = {0x7e, 0x7f, 0x80, 0x81};
+            uint8_t sOut[4] = {};
+            const NSInteger z2[2] = {0, 0}, sd2[2] = {2, 2}, ss2[2] = {1, 2};
+            [t1 replaceSliceOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:z2]
+                   sliceDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:sd2]
+                             plane:MTLTensorPlaneTypeScales
+                         withBytes:sIn
+                           strides:[[MTLTensorExtents alloc] initWithRank:2 values:ss2]];
+            [t1 getBytes:sOut
+                 strides:[[MTLTensorExtents alloc] initWithRank:2 values:ss2]
+         fromSliceOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:z2]
+         sliceDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:sd2]
+                   plane:MTLTensorPlaneTypeScales];
+            assert(std::memcmp(sIn, sOut, 4) == 0);
+
+            // GPU blit copy of Scales plane on MTLBlitCommandEncoder + MTL4ComputeCommandEncoder + cross-plane fail-closed!
+            id<MTLTensor> t2 = [dev newTensorWithDescriptor:td2d error:&err];
+            assert(t2 != nil && err == nil);
+            id<MTLCommandQueue> q = [dev newCommandQueue];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+            [be copyFromTensor:t1
+                  sourceOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:z2]
+              sourceDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:sd2]
+                   sourcePlane:MTLTensorPlaneTypeScales
+                      toTensor:t2
+             destinationOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:z2]
+         destinationDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:sd2]
+              destinationPlane:MTLTensorPlaneTypeScales];
+            [be endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+            // Also verify MTL4ComputeCommandEncoder copyFromTensor:sourcePlane:Scales...destinationPlane:Scales!
+            {
+                NSError *m4Err = nil;
+                id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+                id<MTL4CommandAllocator> alloc4 = [dev newCommandAllocator];
+                id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+                assert(q4 != nil && alloc4 != nil && cb4 != nil);
+                [cb4 beginCommandBufferWithAllocator:alloc4];
+                id<MTL4ComputeCommandEncoder> ce4 = [cb4 computeCommandEncoder];
+                assert(ce4 != nil);
+                [ce4 copyFromTensor:t1
+                       sourceOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:z2]
+                   sourceDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:sd2]
+                        sourcePlane:MTLTensorPlaneTypeScales
+                           toTensor:t2
+                  destinationOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:z2]
+              destinationDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:sd2]
+                   destinationPlane:MTLTensorPlaneTypeScales];
+                [ce4 endEncoding];
+                [cb4 endCommandBuffer];
+                __block BOOL gotFeedback = NO;
+                __block NSError *fbErr = nil;
+                MTL4CommitOptions *co = [[MTL4CommitOptions alloc] init];
+                [co addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                    fbErr = fb.error;
+                    gotFeedback = YES;
+                }];
+                id<MTL4CommandBuffer> cbs[1] = { cb4 };
+                [q4 commit:cbs count:1 options:co];
+                id<MTLSharedEvent> ev = [dev newSharedEvent];
+                [q4 signalEvent:ev value:1];
+                while (ev.signaledValue < 1 && !gotFeedback) usleep(1000);
+                assert(fbErr == nil);
+                (void)m4Err;
+            }
+
+            // Cross-plane copy (Data -> Scales) fails closed with CB error.
+            id<MTLCommandBuffer> badCross = [q commandBuffer];
+            id<MTLBlitCommandEncoder> badBe = [badCross blitCommandEncoder];
+            [badBe copyFromTensor:t1
+                     sourceOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:z2]
+                 sourceDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:sd2]
+                      sourcePlane:MTLTensorPlaneTypeData
+                         toTensor:t2
+                destinationOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:z2]
+            destinationDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:sd2]
+                 destinationPlane:MTLTensorPlaneTypeScales];
+            [badBe endEncoding];
+            [badCross commit];
+            [badCross waitUntilCompleted];
+            assert(badCross.status == MTLCommandBufferStatusError && badCross.error != nil);
+
+            // (2) Buffer-backed multi-plane via newTensorWithDescriptor:attachments:error:
+            id<MTLBuffer> db = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> sb = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+            const NSInteger validStr[2] = {1, 256}; // 128B aligned for 4-bit
+            td2d.strides = [[MTLTensorExtents alloc] initWithRank:2 values:validStr];
+            MTLTensorBufferAttachments *att = [[MTLTensorBufferAttachments alloc] init];
+            [att setBuffer:db offset:0 forPlane:MTLTensorPlaneTypeData];
+            [att setBuffer:sb offset:128 forPlane:MTLTensorPlaneTypeScales];
+            err = nil;
+            id<MTLTensor> tb = [dev newTensorWithDescriptor:td2d attachments:att error:&err];
+            assert(tb != nil && err == nil);
+            assert(tb.buffer == db && tb.bufferOffset == 0u);
+            assert(tb.auxiliaryPlanes.count == 1u);
+            assert(tb.auxiliaryPlanes[0].buffer == sb && tb.auxiliaryPlanes[0].bufferOffset == 128u);
+
+            // Writing Scales plane updates sb.contents + 128 directly!
+            [tb replaceSliceOrigin:[[MTLTensorExtents alloc] initWithRank:2 values:z2]
+                   sliceDimensions:[[MTLTensorExtents alloc] initWithRank:2 values:sd2]
+                             plane:MTLTensorPlaneTypeScales
+                         withBytes:sIn
+                           strides:[[MTLTensorExtents alloc] initWithRank:2 values:ss2]];
+            assert(std::memcmp((const uint8_t *)sb.contents + 128, sIn, 4) == 0);
+
+            // Buffer-backed rejections: bad stride (64 elems = 32B != 128B), bad scales offset (64 != 128B),
+            // missing scales attachment, and MTLBuffer newTensorWithDescriptor:offset: with Scales.
+            const NSInteger badStr[2] = {1, 64};
+            td2d.strides = [[MTLTensorExtents alloc] initWithRank:2 values:badStr];
+            err = nil;
+            assert([dev newTensorWithDescriptor:td2d attachments:att error:&err] == nil && err != nil);
+            td2d.strides = [[MTLTensorExtents alloc] initWithRank:2 values:validStr];
+            [att setBuffer:sb offset:64 forPlane:MTLTensorPlaneTypeScales];
+            err = nil;
+            assert([dev newTensorWithDescriptor:td2d attachments:att error:&err] == nil && err != nil);
+            MTLTensorBufferAttachments *missingScales = [[MTLTensorBufferAttachments alloc] init];
+            [missingScales setBuffer:db offset:0 forPlane:MTLTensorPlaneTypeData];
+            err = nil;
+            assert([dev newTensorWithDescriptor:td2d attachments:missingScales error:&err] == nil && err != nil);
+            err = nil;
+            assert([db newTensorWithDescriptor:td2d offset:0 error:&err] == nil && err != nil);
+
+            // (3) Invalid Scales descriptors rejected: wrong scales dtype, data > 1B, ML usage, bad blockFactors.
+            const NSInteger d64[1] = {64}, bf32[1] = {32}, bf16[1] = {16}, bfBad2[2] = {32, 2};
+            err = nil;
+            assert([dev newTensorWithDescriptor:makeScalesDesc(MTLTensorDataTypeUInt8, 1, d64, bf32, MTLTensorDataTypeFloat32, MTLTensorUsageCompute) error:&err] == nil && err != nil);
+            err = nil;
+            assert([dev newTensorWithDescriptor:makeScalesDesc(MTLTensorDataTypeFloat32, 1, d64, bf32, MTLTensorDataTypeMetalFloat8UE8M0, MTLTensorUsageCompute) error:&err] == nil && err != nil);
+            err = nil;
+            assert([dev newTensorWithDescriptor:makeScalesDesc(MTLTensorDataTypeUInt8, 1, d64, bf32, MTLTensorDataTypeMetalFloat8UE8M0, MTLTensorUsageMachineLearning) error:&err] == nil && err != nil);
+            err = nil;
+            assert([dev newTensorWithDescriptor:makeScalesDesc(MTLTensorDataTypeUInt8, 1, d64, bf16, MTLTensorDataTypeMetalFloat8UE8M0, MTLTensorUsageCompute) error:&err] == nil && err != nil);
+            err = nil;
+            assert([dev newTensorWithDescriptor:makeScalesDesc(MTLTensorDataTypeInt4, 2, dims2d, bfBad2, MTLTensorDataTypeMetalFloat8UE8M0, MTLTensorUsageCompute) error:&err] == nil && err != nil);
+        }
+#endif
+#pragma clang diagnostic pop
+        printf("PASS: test_g05_g06_tensor_scales_and_subbyte\n");
+    }
+}
+
 static void test_metal4_capabilities_and_sampler_reduction_mode(id<MTLDevice> dev) {
     @autoreleasepool {
         // Honest Metal 4 capability alignment + permanent supportsMemorylessRenderTargets == NO red line
@@ -9215,6 +9554,7 @@ int main() {
         NMV2_RUN_TEST(test_g03_parallel_encoder_lodbias_forwarding, dev);
         NMV2_RUN_TEST(test_g01_intersection_function_table_registrations, dev);
         NMV2_RUN_TEST(test_g04_gpu_icb_encoder_fail_closed, dev);
+        NMV2_RUN_TEST(test_g05_g06_tensor_scales_and_subbyte, dev);
         NMV2_RUN_TEST(test_metal4_capabilities_and_sampler_reduction_mode, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }

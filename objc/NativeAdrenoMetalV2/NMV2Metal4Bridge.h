@@ -76,6 +76,17 @@ BOOL nm_v2_m4_encode_copy_tensor(id<MTLCommandBuffer> cb,
                                  MTLTensorExtents *destinationDimensions,
                                  NSError * _Nullable * _Nullable error);
 
+BOOL nm_v2_m4_encode_copy_tensor_plane(id<MTLCommandBuffer> cb,
+                                       id<MTLTensor> sourceTensor,
+                                       MTLTensorExtents *sourceOrigin,
+                                       MTLTensorExtents *sourceDimensions,
+                                       NSInteger sourcePlane,
+                                       id<MTLTensor> destinationTensor,
+                                       MTLTensorExtents *destinationOrigin,
+                                       MTLTensorExtents *destinationDimensions,
+                                       NSInteger destinationPlane,
+                                       NSError * _Nullable * _Nullable error);
+
 // Writes a GPU timestamp into an MTL4CounterHeap on `cb` (implemented by M4-3).
 BOOL nm_v2_m4_counter_heap_write_timestamp(id<MTLCommandBuffer> cb,
                                            id<MTL4CounterHeap> counterHeap,
