@@ -24381,7 +24381,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     }
     return hwMax;
 }
-- (NSUInteger)threadExecutionWidth { return _usesSimdgroupMatrix ? 32 : (_threadsizeMode ? 128 : 64); }
+- (NSUInteger)threadExecutionWidth { return (_usesSimdgroupMatrix || _usesSubgroups) ? 32 : (_threadsizeMode ? 128 : 64); }
 - (NSUInteger)staticThreadgroupMemoryLength { return _sharedSizeBytes; }
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)size {
     if (!_imageblockSampleBytes || !size.width || !size.height || size.depth != 1) return 0;

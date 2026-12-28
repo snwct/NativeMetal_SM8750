@@ -3959,27 +3959,27 @@ private:
             case AirArgKind::ThreadIndexInSimdgroup:
                 meta_.uses_subgroups = true;
                 av.ssa = cast_sysval_to_type(
-                    func_uses_sgm_ ? nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31)
-                                   : nir_load_subgroup_invocation(&b_),
+                    use_virtual_simd32() ? nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31)
+                                         : nir_load_subgroup_invocation(&b_),
                     tid);
                 break;
             case AirArgKind::SimdgroupIndexInThreadgroup:
                 meta_.uses_subgroups = true;
                 av.ssa = cast_sysval_to_type(
-                    func_uses_sgm_ ? nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 5)
-                                   : nir_load_subgroup_id(&b_),
+                    use_virtual_simd32() ? nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 5)
+                                         : nir_load_subgroup_id(&b_),
                     tid);
                 break;
             case AirArgKind::ThreadsPerSimdgroup:
                 meta_.uses_subgroups = true;
                 av.ssa = cast_sysval_to_type(
-                    func_uses_sgm_ ? nir_imm_int(&b_, 32)
-                                   : nir_load_subgroup_size(&b_),
+                    use_virtual_simd32() ? nir_imm_int(&b_, 32)
+                                         : nir_load_subgroup_size(&b_),
                     tid);
                 break;
             case AirArgKind::SimdgroupsPerThreadgroup:
                 meta_.uses_subgroups = true;
-                if (func_uses_sgm_) {
+                if (use_virtual_simd32()) {
                     nir_def *wgs = nir_load_workgroup_size(&b_);
                     nir_def *tot = nir_imul(&b_, nir_channel(&b_, wgs, 0),
                                             nir_imul(&b_, nir_channel(&b_, wgs, 1), nir_channel(&b_, wgs, 2)));
@@ -8258,7 +8258,7 @@ private:
             decode_air_barrier_args(is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP, modes, sem, mscope);
             idx.execution_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
             if (modes != 0 && sem != 0 && mscope > SCOPE_INVOCATION) {
-                idx.memory_scope = (is_simd && func_uses_sgm_ && mscope < SCOPE_WORKGROUP)
+                idx.memory_scope = (is_simd && use_virtual_simd32() && mscope < SCOPE_WORKGROUP)
                                        ? SCOPE_WORKGROUP
                                        : mscope;
                 idx.memory_semantics = sem;
@@ -9299,20 +9299,12 @@ private:
             else if (contains(op, "_and."))     rop = nir_op_iand;
             else if (contains(op, "_or."))      rop = nir_op_ior;
             else if (contains(op, "_xor."))     rop = nir_op_ixor;
-            struct _nir_reduce_indices ridx{};
-            ridx.reduction_op = static_cast<unsigned>(rop);
-            if (!is_quad && func_uses_sgm_) {
-                if (v->bit_size < 64u) {
-                    ridx.cluster_size = 32u;
-                    out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_reduce(&b_, c, ridx); });
-                } else {
-                    ridx.cluster_size = 0u;
-                    out.ssa = sgm_run_per_32lane_half(v->bit_size, v->num_components, [&]() {
-                        return apply_per_comp(v, [&](nir_def *c) { return _nir_build_reduce(&b_, c, ridx); });
-                    });
-                }
+            if (!is_quad && use_virtual_simd32()) {
+                out.ssa = sgm_reduce_or_scan_32lane(v, rop, SgmScanKind::Reduce);
                 return true;
             }
+            struct _nir_reduce_indices ridx{};
+            ridx.reduction_op = static_cast<unsigned>(rop);
             ridx.cluster_size = is_quad ? 4u : 0u;
             out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_reduce(&b_, c, ridx); });
             return true;
@@ -9329,18 +9321,20 @@ private:
             const bool is_fp = contains(op, "f32") || contains(op, "f16");
             const nir_op rop = is_prod ? (is_fp ? nir_op_fmul : nir_op_imul)
                                        : (is_fp ? nir_op_fadd : nir_op_iadd);
-            auto emit_scan = [&]() -> nir_def * {
-                if (is_inc) {
-                    struct _nir_inclusive_scan_indices sidx{};
-                    sidx.reduction_op = static_cast<unsigned>(rop);
-                    return apply_per_comp(v, [&](nir_def *c) { return _nir_build_inclusive_scan(&b_, c, sidx); });
-                }
+            if (use_virtual_simd32()) {
+                out.ssa = sgm_reduce_or_scan_32lane(
+                    v, rop, is_inc ? SgmScanKind::Inclusive : SgmScanKind::Exclusive);
+                return true;
+            }
+            if (is_inc) {
+                struct _nir_inclusive_scan_indices sidx{};
+                sidx.reduction_op = static_cast<unsigned>(rop);
+                out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_inclusive_scan(&b_, c, sidx); });
+            } else {
                 struct _nir_exclusive_scan_indices sidx{};
                 sidx.reduction_op = static_cast<unsigned>(rop);
-                return apply_per_comp(v, [&](nir_def *c) { return _nir_build_exclusive_scan(&b_, c, sidx); });
-            };
-            out.ssa = func_uses_sgm_ ? sgm_run_per_32lane_half(v->bit_size, v->num_components, emit_scan)
-                                     : emit_scan();
+                out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_exclusive_scan(&b_, c, sidx); });
+            }
             return true;
         }
         // 3. Subgroup shuffles & broadcasts
@@ -9351,38 +9345,29 @@ private:
         if (starts_with(op, "air.simd_shuffle.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             nir_def *lane = as_u32(a1());
-            if (func_uses_sgm_) lane = sgm_mask_lane(lane);
+            if (use_virtual_simd32()) lane = sgm_mask_lane(lane);
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, lane); });
             return true;
         }
         if (starts_with(op, "air.simd_shuffle_down.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             nir_def *delta = as_u32(a1());
-            if (func_uses_sgm_) {
-                nir_def *hw = nir_load_subgroup_invocation(&b_);
-                nir_def *tgt = sgm_mask_lane(nir_iadd(&b_, nir_iand_imm(&b_, hw, 31), delta));
-                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
-            } else {
-                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_down(&b_, c, delta); });
-            }
+            // Per MSL spec, tiisg + delta >= 32 is undefined; on a 64-lane wave
+            // hw + delta stays strictly inside each 32-lane half for all in-bounds lanes.
+            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_down(&b_, c, delta); });
             return true;
         }
         if (starts_with(op, "air.simd_shuffle_up.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             nir_def *delta = as_u32(a1());
-            if (func_uses_sgm_) {
-                nir_def *hw = nir_load_subgroup_invocation(&b_);
-                nir_def *tgt = sgm_mask_lane(nir_isub(&b_, nir_iand_imm(&b_, hw, 31), delta));
-                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
-            } else {
-                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_up(&b_, c, delta); });
-            }
+            // Per MSL spec, tiisg < delta is undefined; hw - delta stays inside each 32-lane half.
+            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_up(&b_, c, delta); });
             return true;
         }
         if (starts_with(op, "air.simd_shuffle_xor.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             nir_def *mask = as_u32(a1());
-            if (func_uses_sgm_) mask = nir_iand_imm(&b_, mask, 31);
+            if (use_virtual_simd32()) mask = nir_iand_imm(&b_, mask, 31);
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_xor(&b_, c, mask); });
             return true;
         }
@@ -9390,25 +9375,22 @@ private:
             a0() && a1()) {
             meta_.uses_subgroups = true;
             const bool is_down = starts_with(op, "air.simd_shuffle_rotate_down.");
-            nir_def *inv = nir_load_subgroup_invocation(&b_);
             nir_def *d = as_u32(a1());
-            nir_def *target = nullptr;
-            if (func_uses_sgm_) {
-                nir_def *sg = nir_iand_imm(&b_, inv, 31);
-                target = sgm_mask_lane(is_down ? nir_iadd(&b_, sg, d) : nir_isub(&b_, sg, d));
-            } else {
-                nir_def *sz_m1 = nir_iadd_imm(&b_, nir_load_subgroup_size(&b_), -1);
-                target = nir_iand(&b_, is_down ? nir_iadd(&b_, inv, d) : nir_isub(&b_, inv, d), sz_m1);
+            if (use_virtual_simd32()) {
+                out.ssa = sgm_shuffle_rotate_32lane(a0(), d, is_down);
+                return true;
             }
+            nir_def *inv = nir_load_subgroup_invocation(&b_);
+            nir_def *sz_m1 = nir_iadd_imm(&b_, nir_load_subgroup_size(&b_), -1);
+            nir_def *target = nir_iand(&b_, is_down ? nir_iadd(&b_, inv, d) : nir_isub(&b_, inv, d), sz_m1);
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, target); });
             return true;
         }
         if (starts_with(op, "air.simd_broadcast.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             nir_def *lane = as_u32(a1());
-            if (func_uses_sgm_) {
-                nir_def *tgt = sgm_mask_lane(lane);
-                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
+            if (use_virtual_simd32()) {
+                out.ssa = sgm_broadcast_32lane(a0(), lane);
             } else {
                 out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_read_invocation(&b_, c, lane); });
             }
@@ -9417,7 +9399,7 @@ private:
         if (starts_with(op, "air.simd_broadcast_first.") && a0()) {
             meta_.uses_subgroups = true;
             nir_def *v = a0();
-            out.ssa = func_uses_sgm_
+            out.ssa = use_virtual_simd32()
                           ? sgm_broadcast_first_32lane(v)
                           : apply_per_comp(v, [&](nir_def *c) { return _nir_build_read_first_invocation(&b_, c); });
             return true;
@@ -9426,15 +9408,15 @@ private:
         if (op == "air.simd_all" && a0()) {
             meta_.uses_subgroups = true;
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = func_uses_sgm_ ? sgm_vote_all_32lane(cond)
-                                     : _nir_build_vote_all(&b_, 1, cond);
+            out.ssa = use_virtual_simd32() ? sgm_vote_all_32lane(cond)
+                                           : _nir_build_vote_all(&b_, 1, cond);
             return true;
         }
         if (op == "air.simd_any" && a0()) {
             meta_.uses_subgroups = true;
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = func_uses_sgm_ ? sgm_vote_any_32lane(cond)
-                                     : _nir_build_vote_any(&b_, 1, cond);
+            out.ssa = use_virtual_simd32() ? sgm_vote_any_32lane(cond)
+                                           : _nir_build_vote_any(&b_, 1, cond);
             return true;
         }
         if (starts_with(op, "air.simd_ballot") && a0()) {
@@ -9442,22 +9424,22 @@ private:
             uint32_t dnc = 1, dbs = 64; bool dfp = false;
             get_vec_info(inst.type_id, dnc, dbs, dfp);
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = func_uses_sgm_ ? sgm_ballot_32lane(cond, dbs)
-                                     : _nir_build_ballot(&b_, 1, dbs, cond);
+            out.ssa = use_virtual_simd32() ? sgm_ballot_32lane(cond, dbs)
+                                           : _nir_build_ballot(&b_, 1, dbs, cond);
             return true;
         }
         if (starts_with(op, "air.simd_active_threads_mask")) {
             meta_.uses_subgroups = true;
             uint32_t dnc = 1, dbs = 64; bool dfp = false;
             get_vec_info(inst.type_id, dnc, dbs, dfp);
-            out.ssa = func_uses_sgm_ ? sgm_ballot_32lane(nir_imm_true(&b_), dbs)
-                                     : _nir_build_ballot(&b_, 1, dbs, nir_imm_true(&b_));
+            out.ssa = use_virtual_simd32() ? sgm_ballot_32lane(nir_imm_true(&b_), dbs)
+                                           : _nir_build_ballot(&b_, 1, dbs, nir_imm_true(&b_));
             return true;
         }
         if (op == "air.simd_is_first") {
             meta_.uses_subgroups = true;
-            out.ssa = func_uses_sgm_ ? sgm_elect_32lane()
-                                     : _nir_build_elect(&b_, 1);
+            out.ssa = use_virtual_simd32() ? sgm_elect_32lane()
+                                           : _nir_build_elect(&b_, 1);
             return true;
         }
         if (op == "air.simd_is_helper_thread") {
@@ -9484,8 +9466,8 @@ private:
                 }
                 return _nir_build_vote_all(&b_, 1, all_eq ? all_eq : nir_imm_true(&b_));
             };
-            nir_def *voted = func_uses_sgm_ ? sgm_is_uniform_32lane(v)
-                                            : emit_is_unif();
+            nir_def *voted = use_virtual_simd32() ? sgm_is_uniform_32lane(v)
+                                                  : emit_is_unif();
             uint32_t dnc = 1, dbs = 1; bool dfp = false;
             get_vec_info(inst.type_id, dnc, dbs, dfp);
             out.ssa = (dbs == 1) ? voted : nir_b2iN(&b_, voted, dbs);
@@ -9494,7 +9476,7 @@ private:
         if (starts_with(op, "air.get_simdgroup_size")) {
             meta_.uses_subgroups = true;
             out.ssa = cast_sysval_to_type(
-                func_uses_sgm_ ? nir_imm_int(&b_, 32) : nir_load_subgroup_size(&b_),
+                use_virtual_simd32() ? nir_imm_int(&b_, 32) : nir_load_subgroup_size(&b_),
                 inst.type_id);
             return true;
         }

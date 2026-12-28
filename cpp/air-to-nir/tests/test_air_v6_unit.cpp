@@ -8254,8 +8254,8 @@ static bool test_v122_vs_vertex_input_float_vs_int_reflection(ir3_compiler *ir3)
         return false;
     }
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strstr(rev, "air-to-nir-v122-") == nullptr) {
-        std::fprintf(stderr, "[FAIL] v122 expected compiler revision tag air-to-nir-v122-*, got %s\n",
+    if (!rev || std::strstr(rev, "air-to-nir-v123-") == nullptr) {
+        std::fprintf(stderr, "[FAIL] v122 expected compiler revision tag air-to-nir-v123-*, got %s\n",
                      rev ? rev : "(null)");
         return false;
     }
@@ -9246,6 +9246,117 @@ static bool test_m32_logging_global_bindings_coherent_and_rt_direct(struct ir3_c
     std::printf("[PASS] m32 MSL 3.2 IR3 lowering: air.os_log + !air.global_bindings + device_coherent tex/buf + max_work_group_size + RT direct_access\n");
     return true;
 }
+
+bool test_v123_branchless_virtual_simd32_no_getlast_loops(struct ir3_compiler *ir3) {
+    LoweringOptions opts{};
+    opts.bindless = true;
+    opts.capture_disasm = true;
+
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t ti64 = mb.t_int(64);
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tp_f32 = mb.t_ptr(tf32, 1);
+    const uint32_t tp_i64 = mb.t_ptr(ti64, 1);
+
+    const uint32_t f_sum = mb.add_func("air.simd_sum.f32", mb.t_fn(tf32, {tf32}), true);
+    const uint32_t f_inc = mb.add_func("air.simd_prefix_inclusive_sum.f32", mb.t_fn(tf32, {tf32}), true);
+    const uint32_t f_exc = mb.add_func("air.simd_prefix_exclusive_sum.f32", mb.t_fn(tf32, {tf32}), true);
+    const uint32_t f_bf  = mb.add_func("air.simd_broadcast_first.f32", mb.t_fn(tf32, {tf32}), true);
+    const uint32_t f_bc  = mb.add_func("air.simd_broadcast.f32", mb.t_fn(tf32, {tf32, ti32}), true);
+    const uint32_t f_rot = mb.add_func("air.simd_shuffle_rotate_down.f32", mb.t_fn(tf32, {tf32, ti32}), true);
+    const uint32_t f_s64 = mb.add_func("air.simd_sum.u.i64", mb.t_fn(ti64, {ti64}), true);
+
+    const uint32_t k_t = mb.t_fn(tv, {tp_f32, tp_i64, ti32, ti32, ti32});
+    const uint32_t k_f = mb.add_func("v123_simd32_branchless_cs", k_t, false);
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+    const uint32_t c3 = mb.add_const_int(ti32, 3);
+    const uint32_t c5 = mb.add_const_int(ti32, 5);
+
+    mb.begin_func_body(k_f, 1);
+    const auto &ka = mb.mod.functions[k_f].arg_value_ids;
+    // ka[0]=out_f32, ka[1]=out_i64, ka[2]=tid, ka[3]=tiisg, ka[4]=sgitg
+    AirInst to_f{}; to_f.kind = InstKind::Cast; to_f.opcode = 5; to_f.type_id = tf32; to_f.operands = {ka[3]}; // UIToFP
+    const uint32_t fv = mb.emit(k_f, 0, to_f);
+    AirInst s0{}; s0.kind = InstKind::Call; s0.type_id = tf32; s0.callee_val_id = mb.mod.functions[f_sum].value_id; s0.operands = {fv};
+    const uint32_t r_sum = mb.emit(k_f, 0, s0);
+    AirInst s1{}; s1.kind = InstKind::Call; s1.type_id = tf32; s1.callee_val_id = mb.mod.functions[f_inc].value_id; s1.operands = {fv};
+    const uint32_t r_inc = mb.emit(k_f, 0, s1);
+    AirInst s2{}; s2.kind = InstKind::Call; s2.type_id = tf32; s2.callee_val_id = mb.mod.functions[f_exc].value_id; s2.operands = {fv};
+    const uint32_t r_exc = mb.emit(k_f, 0, s2);
+    AirInst s3{}; s3.kind = InstKind::Call; s3.type_id = tf32; s3.callee_val_id = mb.mod.functions[f_bf].value_id; s3.operands = {fv};
+    const uint32_t r_bf = mb.emit(k_f, 0, s3);
+    AirInst s4{}; s4.kind = InstKind::Call; s4.type_id = tf32; s4.callee_val_id = mb.mod.functions[f_bc].value_id; s4.operands = {fv, c3};
+    const uint32_t r_bc = mb.emit(k_f, 0, s4);
+    AirInst s5{}; s5.kind = InstKind::Call; s5.type_id = tf32; s5.callee_val_id = mb.mod.functions[f_rot].value_id; s5.operands = {fv, c5};
+    const uint32_t r_rot = mb.emit(k_f, 0, s5);
+
+    auto fadd = [&](uint32_t a, uint32_t b) {
+        AirInst ins{}; ins.kind = InstKind::BinOp; ins.opcode = 1; ins.type_id = tf32; ins.operands = {a, b};
+        return mb.emit(k_f, 0, ins);
+    };
+    uint32_t acc = fadd(fadd(fadd(r_sum, r_inc), fadd(r_exc, r_bf)), fadd(r_bc, r_rot));
+    AirInst gp0{}; gp0.kind = InstKind::Gep; gp0.type_id = tp_f32; gp0.aux_type_id = tf32; gp0.operands = {ka[0], ka[2]};
+    const uint32_t p0 = mb.emit(k_f, 0, gp0);
+    AirInst st0{}; st0.kind = InstKind::Store; st0.type_id = tv; st0.operands = {p0, acc}; st0.alignment = 4;
+    mb.emit(k_f, 0, st0, false);
+
+    AirInst zext{}; zext.kind = InstKind::Cast; zext.opcode = 1; zext.type_id = ti64; zext.operands = {ka[4]}; // ZExt
+    const uint32_t v64 = mb.emit(k_f, 0, zext);
+    AirInst s6{}; s6.kind = InstKind::Call; s6.type_id = ti64; s6.callee_val_id = mb.mod.functions[f_s64].value_id; s6.operands = {v64};
+    const uint32_t r64 = mb.emit(k_f, 0, s6);
+    AirInst gp1{}; gp1.kind = InstKind::Gep; gp1.type_id = tp_i64; gp1.aux_type_id = ti64; gp1.operands = {ka[1], ka[2]};
+    const uint32_t p1 = mb.emit(k_f, 0, gp1);
+    AirInst st1{}; st1.kind = InstKind::Store; st1.type_id = tv; st1.operands = {p1, r64}; st1.alignment = 8;
+    mb.emit(k_f, 0, st1, false);
+
+    (void)c0;
+    AirInst rt{}; rt.kind = InstKind::Ret; rt.type_id = tv;
+    mb.emit(k_f, 0, rt, false);
+
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[k_f].value_id;
+    ep.func_name = "v123_simd32_branchless_cs";
+    ep.inputs = {
+        make_buf_arg(0, 0, 1),
+        make_buf_arg(1, 1, 1),
+        make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+        make_sys_arg(3, AirArgKind::ThreadIndexInSimdgroup),
+        make_sys_arg(4, AirArgKind::SimdgroupIndexInThreadgroup),
+    };
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+        std::fprintf(stderr, "[FAIL] v123 branchless simd32 compile failed: st=%d err=%s\n",
+                     res.status, res.error_detail.c_str());
+        return false;
+    }
+    if ((res.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS) == 0u ||
+        (res.reflection.flags & NM_AIR_REFL_CS_FORCE_LINEAR) == 0u ||
+        (res.reflection.flags & NM_AIR_REFL_DOUBLE_THREADSIZE) != 0u) {
+        std::fprintf(stderr, "[FAIL] v123 simd32 reflection flags wrong: 0x%x\n", res.reflection.flags);
+        return false;
+    }
+    if (res.disasm_text.find("brcst.active") == std::string::npos ||
+        res.disasm_text.find("movs") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] v123 simd32 disasm missing expected brcst.active/movs\n");
+        return false;
+    }
+    if (res.disasm_text.find("getlast") != std::string::npos) {
+        std::fprintf(stderr, "[FAIL] v123 simd32 disasm MUST NOT emit getlast macro loop!\n");
+        return false;
+    }
+    const size_t shpe_pos = res.disasm_text.find("shpe");
+    const size_t search_from = (shpe_pos == std::string::npos) ? 0u : (shpe_pos + 4u);
+    if (res.disasm_text.find("getone", search_from) != std::string::npos) {
+        std::fprintf(stderr, "[FAIL] v123 simd32 disasm MUST NOT emit getone in main body!\n");
+        return false;
+    }
+    std::printf("[PASS] v123 branchless virtual 32-lane simdgroup (A830 IR3=%zuB, brcst.active+movs, 0 getlast/getone)\n",
+                res.ir3_bytes.size());
+    return true;
+}
 #endif
 
 int main() {
@@ -9606,6 +9717,7 @@ int main() {
     if (!test_m3_p2_2_mesh_object_and_passthrough_vs_ir3(ir3)) ++failures;
     if (!test_m3_p2_3_raytracing_ir3(ir3)) ++failures;
     if (!test_m32_logging_global_bindings_coherent_and_rt_direct(ir3)) ++failures;
+    if (!test_v123_branchless_virtual_simd32_no_getlast_loops(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

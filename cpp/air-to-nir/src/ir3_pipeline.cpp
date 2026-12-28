@@ -11834,12 +11834,12 @@ static LoweringResult compile_built_nir_to_ir3(struct ir3_compiler *compiler,
     struct ir3_shader_options sh_opts{};
     if (!hw_supports_double_wave ||
         res.meta.uses_simdgroup_matrix ||
-        (entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
+        res.meta.uses_subgroups ||
         (s_small_tpg_single && tpg_total >= 1ULL && tpg_total <= 64ULL)) {
         // Force single wavesize (64) on Gen8 GPUs without double-threadsize waves (e.g. Adreno 830
-        // dual-wave dispatch, matching Mesa tu_shader.cc:4113-4115), for FS subgroup shaders so
-        // nir_load_subgroup_size folds to immediate 64 and 64-bit ballots never truncate lanes, and
-        // for <=64-thread compute dispatches.
+        // dual-wave dispatch, matching Mesa tu_shader.cc:4113-4115), for ALL subgroup/simdgroup
+        // shaders (Compute/Object/Mesh virtual 32-lane simdgroups pack 2x32 into one 64-lane wave
+        // and FS subgroup shaders fold nir_load_subgroup_size to 64), and for <=64-thread compute.
         sh_opts.api_wavesize = IR3_SINGLE_ONLY;
         sh_opts.real_wavesize = IR3_SINGLE_ONLY;
     } else {
@@ -13008,7 +13008,10 @@ static LoweringResult compile_built_nir_to_ir3(struct ir3_compiler *compiler,
     if (res.meta.uses_logging) refl.flags |= NM_AIR_REFL_USES_LOGGING;
     refl.max_total_threads_per_threadgroup = res.meta.max_total_threads_per_threadgroup;
     if (res.meta.uses_simdgroup_matrix) refl.flags |= NM_AIR_REFL_USES_SIMDGROUP_MATRIX;
-    if (entry.stage == AirStage::Compute && (v->cs.force_linear_dispatch || res.meta.uses_subgroups || res.meta.uses_simdgroup_matrix)) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
+    if ((entry.stage == AirStage::Compute || entry.stage == AirStage::Object || entry.stage == AirStage::Mesh) &&
+        (v->cs.force_linear_dispatch || res.meta.uses_subgroups || res.meta.uses_simdgroup_matrix)) {
+        refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
+    }
     if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
     if (entry.stage == AirStage::Compute && v->has_barrier)              refl.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
     if (entry.stage == AirStage::Compute && nir_cs_writes_3d_image)      refl.flags |= NM_AIR_REFL_CS_WRITES_3D_IMAGE;
