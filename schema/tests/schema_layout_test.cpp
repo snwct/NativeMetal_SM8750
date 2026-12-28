@@ -330,6 +330,8 @@ static void test_gpu_profiles() {
     assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_EARLY_PREAMBLE_DEFAULT) == 1);
     assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_PREAMBLE_CONSTS_DEFAULT) == 1);
     assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_SHARED_RT_UBWC_DEFAULT) == 1);
+    assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_HW_VSC_DEFAULT) == 1);
+    assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_BINNING_VS_DEFAULT) == 1);
     assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_DUAL_WAVE_DISPATCH) == 1);
     assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_PVTMEM_DOUBLE_PER_WAVE) == 1);
     assert(nm_gpu_profile_has_feature(p830, NM_GPU_FEAT_SCANOUT_UBWC_DIRECT) == 1);

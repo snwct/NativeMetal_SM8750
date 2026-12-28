@@ -507,8 +507,9 @@ static inline const NmGpuProfile *nm_gpu_profile_for_chip(uint32_t chip_id) {
                    NM_GPU_FEAT_EARLY_PREAMBLE_DEFAULT | NM_GPU_FEAT_PREAMBLE_CONSTS_DEFAULT |
                    NM_GPU_FEAT_NATIVE_MSAA_DEFAULT | NM_GPU_FEAT_SCHEDULED_PRESENT_DEFAULT |
                    NM_GPU_FEAT_SHARED_RT_UBWC_DEFAULT | NM_GPU_FEAT_REEMIT_CS_CONSTS_ON_BINDLESS |
-                   NM_GPU_FEAT_SCANOUT_UBWC_DIRECT | NM_GPU_FEAT_DUAL_WAVE_DISPATCH |
-                   NM_GPU_FEAT_PVTMEM_DOUBLE_PER_WAVE),
+                   NM_GPU_FEAT_HW_VSC_DEFAULT | NM_GPU_FEAT_BINNING_VS_DEFAULT |
+                   NM_GPU_FEAT_SCANOUT_UBWC_DIRECT |
+                   NM_GPU_FEAT_DUAL_WAVE_DISPATCH | NM_GPU_FEAT_PVTMEM_DOUBLE_PER_WAVE),
         /* Contract 7 (Phase 6): AIR->IR3, Gen8 Compute/2D Blit, Sysmem 3D, 12 MiB GMEM binning,
          * UBWC 5.0 direct surfaces, Sm8750Gpu XNU submit, and DPU 12.0 UBWC 5.0 direct scanout
          * (runtime-gated on Sm8750Gpu QUERY bits 11:10; fail-closed linear on older kernels). */

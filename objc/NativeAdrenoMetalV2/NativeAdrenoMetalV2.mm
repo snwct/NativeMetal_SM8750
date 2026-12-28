@@ -53582,7 +53582,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
                     uint32_t binSdsWords[512];
                     uint32_t binSdsWritten = 0u;
-                    if (nm_v2_compile_pso_draw_state(
+                    if (nm_v2_compile_pso_draw_state_binning(
                             st->_dev, &binTpl,
                             pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
                             &binLinkExt, &binExt2,
@@ -53720,7 +53720,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (binLinkOk || (pso->_descTemplate.fs_flags & 1u) != 0u) {
             uint32_t binSdsWords[512];
             uint32_t binSdsWritten = 0u;
-            if (nm_v2_compile_pso_draw_state(
+            if (nm_v2_compile_pso_draw_state_binning(
                     st->_dev, &binTpl,
                     pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
                     binLinkOk ? &binLinkExt : (pso->_hasLinkageExt ? &pso->_linkageExt : nullptr),

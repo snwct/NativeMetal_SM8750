@@ -7276,6 +7276,70 @@ void test_a830_l1_preemption_bin_preamble_and_per_tile_restore() {
         }
         nm_pm4_a740_result_free(&out);
     }
+
+    // 3. Validate HW-VSC + L1 SKIP_SAVE_RESTORE preemption safety: every post-Tile-0 tile
+    //    must re-program VSC_PIPE_DATA_* pseudo-regs (CP_SET_PSEUDO_REG) and reload CP OC_MEM
+    //    (CP_MEM_TO_OC_MEM) so a preempting ring running CP_RESET_CONTEXT_STATE or its own VSC
+    //    never corrupts subsequent tiles' visibility streams or OC_MEM empty-tile bitmasks.
+    for (int vsc_mode = 0; vsc_mode < 2; ++vsc_mode) {
+        NmRenderPassBeginPayload rp_vsc = rp;
+        rp_vsc.colors[0].load_action = (vsc_mode == 0) ? NM_LOAD_ACTION_CLEAR : NM_LOAD_ACTION_LOAD;
+        std::vector<uint8_t> pl2;
+        std::vector<NmCommandRecord> cmds2;
+        auto push_pl2 = [&](const void *data, size_t bytes) -> uint32_t {
+            const uint32_t off = static_cast<uint32_t>(pl2.size());
+            const auto *b = static_cast<const uint8_t *>(data);
+            pl2.insert(pl2.end(), b, b + bytes);
+            return off;
+        };
+        NmCommandRecord bp2 = bp;
+        bp2.payload_offset = push_pl2(&rp_vsc, sizeof(rp_vsc));
+        cmds2.push_back(bp2);
+        NmCommandRecord bind2 = bind;
+        bind2.payload_offset = push_pl2(&pso, sizeof(pso));
+        cmds2.push_back(bind2);
+        cmds2.push_back(draw);
+        cmds2.push_back(ep);
+
+        const auto batch2 = build_batch(kGen, cmds2, {}, {}, {}, pl2);
+        NmPm4EmitConfig cfg{};
+        cfg.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg.max_dwords_per_ib = 32768u;
+        cfg.flags = NM_PM4_EMIT_FLAG_PREFER_GMEM_1X | NM_PM4_EMIT_FLAG_GMEM_IB2;
+        cfg.vsc_bo_va = 0x180000000ULL;
+        cfg.vsc_bo_bytes = NM_A830_VSC_MIN_BO_BYTES;
+        nm_pm4_a830_bin_preamble_arm(kBrVa, br_dw, kBvVa, bv_dw);
+        NmPm4SegmentedResult out{};
+        assert(nm_pm4_a830_emit_batch(batch2.data(), batch2.size(), kGen, &cfg, &out) == NM_EMIT_OK);
+
+        uint32_t tile_starts = 0u;
+        uint32_t vsc_pseudo_cnt = 0u;
+        uint32_t vsc_oc_cnt = 0u;
+        for (uint32_t i = 0u; i < out.word_count;) {
+            const uint32_t h = out.words[i];
+            if ((h >> 28u) == 4u) {
+                i += 1u + (h & 0x7Fu);
+            } else if ((h >> 28u) == 7u) {
+                const uint32_t cnt = h & 0x7FFFu;
+                const uint32_t op = (h >> 16u) & 0x7Fu;
+                if (op == CP_SET_MARKER && cnt >= 1u && (out.words[i + 1u] & 0xFu) == RM6_BIN_RENDER_START) {
+                    ++tile_starts;
+                } else if (op == CP_SET_PSEUDO_REG && cnt == 9u) {
+                    ++vsc_pseudo_cnt;
+                } else if (op == CP_MEM_TO_OC_MEM && cnt == 4u) {
+                    ++vsc_oc_cnt;
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        // 1 in binning pass + (tile_starts - 1) per-tile restores on Tiles >= 1.
+        assert(tile_starts >= 2u);
+        assert(vsc_pseudo_cnt == tile_starts);
+        assert(vsc_oc_cnt == tile_starts);
+        nm_pm4_a740_result_free(&out);
+    }
     std::printf("PASS: test_a830_l1_preemption_bin_preamble_and_per_tile_restore\n");
 }
 

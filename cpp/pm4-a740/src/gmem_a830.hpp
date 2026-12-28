@@ -135,6 +135,12 @@ NmEmitStatus emit_a830_vsc_pseudo_regs(Gen8IbWriter &writer,
                                        uint64_t vsc_bo_va,
                                        const NmA740VscPlan &vsc);
 
+// Reload VSC_CHANNEL_VISIBILITY(0..31) snapshot from VSC state BO into CP on-chip memory
+// (used at binning-pass end and per-tile after L1 SKIP_SAVE_RESTORE preemption boundaries).
+NmEmitStatus emit_a830_vsc_load_oc_mem(Gen8IbWriter &writer,
+                                       uint64_t vsc_bo_va,
+                                       const NmA740VscPlan &vsc);
+
 NmEmitStatus emit_a830_binning_pass_begin(Gen8IbWriter &writer,
                                           const NmRenderPassBeginPayload &rp,
                                           const NmA740GmemTilePlan &plan,
@@ -166,7 +172,8 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
                                        A830GmemTileCondSkip *partial_cond_skip = nullptr,
                                        bool fb_fetch_active = false,
                                        const A830GmemClipRect *clip = nullptr,
-                                       const A830GmemTileStateRestore *tile_state = nullptr);
+                                       const A830GmemTileStateRestore *tile_state = nullptr,
+                                       uint64_t vsc_bo_va = 0ULL);
 
 NmEmitStatus emit_a830_gmem_tile_end_mrt(Gen8IbWriter &writer,
                                          const NmRenderPassBeginPayload &rp,

@@ -12089,13 +12089,15 @@ fn batch_commit_impl(
                             }
                             g.vsc_last_used = None;
                         }
-                        // Concurrent-binning chips (e.g. A750): double-buffered 82 MiB VSC BO
-                        // (2 x 41 MiB slots) for HW Concurrent Binning (BV + BR), zeroing only the
-                        // 8 KiB size+state tail per slot. Single-binning A740: 8..64 MiB (default 8 MiB).
+                        // Concurrent-binning A750: double-buffered 82 MiB VSC BO (2 x 41 MiB slots)
+                        // for HW Concurrent Binning (BV + BR), zeroing only the 8 KiB size+state
+                        // tail per slot. Single-binning A740 & BR-only A830: 8..64 MiB (default 8 MiB).
                         const CONCURRENT_VSC_SLOT_STRIDE: usize = 0x2900000;
-                        let concurrent_vsc = d
-                            .profile
-                            .has_feature(native_metal_schema::gpu_feature_flags::CONCURRENT_BINNING);
+                        let concurrent_vsc = d.profile.gpu_gen
+                            != (native_metal_schema::GpuGen::A8xx as u32)
+                            && d.profile.has_feature(
+                                native_metal_schema::gpu_feature_flags::CONCURRENT_BINNING,
+                            );
                         let vsc_bo_bytes_cfg: u64 = if concurrent_vsc {
                             (2 * CONCURRENT_VSC_SLOT_STRIDE) as u64
                         } else {

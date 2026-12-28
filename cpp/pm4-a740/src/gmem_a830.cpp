@@ -1922,6 +1922,20 @@ NmEmitStatus emit_a830_vsc_pseudo_regs(Gen8IbWriter &writer,
     return writer.emit_pkt7(CP_SET_PSEUDO_REG, pseudo_pkt, 9u);
 }
 
+NmEmitStatus emit_a830_vsc_load_oc_mem(Gen8IbWriter &writer,
+                                       uint64_t vsc_bo_va,
+                                       const NmA740VscPlan &vsc) {
+    if (vsc_bo_va == 0ULL || vsc.size_offset == 0u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    const uint64_t vsc_state_va = vsc_bo_va + static_cast<uint64_t>(vsc.size_offset) + 0x1000ULL;
+    const uint32_t mem2oc[4] = {
+        NM_A830_VSC_MAX_PIPES,
+        0u,
+        static_cast<uint32_t>(vsc_state_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((vsc_state_va >> 32u) & 0xFFFFFFFFu),
+    };
+    return writer.emit_pkt7(CP_MEM_TO_OC_MEM, mem2oc, 4u);
+}
+
 NmEmitStatus emit_a830_binning_pass_begin(Gen8IbWriter &writer,
                                           const NmRenderPassBeginPayload &rp,
                                           const NmA740GmemTilePlan &plan,
@@ -2057,13 +2071,7 @@ NmEmitStatus emit_a830_binning_pass_end(Gen8IbWriter &writer,
     st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0u);
     if (st != NM_EMIT_OK) return st;
 
-    const uint32_t mem2oc[4] = {
-        NM_A830_VSC_MAX_PIPES,
-        0u,
-        static_cast<uint32_t>(vsc_state_va & 0xFFFFFFFFu),
-        static_cast<uint32_t>((vsc_state_va >> 32u) & 0xFFFFFFFFu),
-    };
-    st = writer.emit_pkt7(CP_MEM_TO_OC_MEM, mem2oc, 4u);
+    st = emit_a830_vsc_load_oc_mem(writer, vsc_bo_va, vsc);
     if (st != NM_EMIT_OK) return st;
 
     return writer.emit_reg32(VPC_SO_OVERRIDE(A8XX, .disable = true));
@@ -2140,7 +2148,8 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
                                        A830GmemTileCondSkip *partial_cond_skip,
                                        bool fb_fetch_active,
                                        const A830GmemClipRect *clip,
-                                       const A830GmemTileStateRestore *tile_state) {
+                                       const A830GmemTileStateRestore *tile_state,
+                                       uint64_t vsc_bo_va) {
     A830GmemResolveRects rects{};
     if (!a830_gmem_resolve_rects(rp, plan, clip, rects)) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -2235,6 +2244,12 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
 
         st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0u);
         if (st != NM_EMIT_OK) return st;
+        if (vsc_bo_va != 0ULL) {
+            // Re-program VSC stream base pseudo-regs on tiles following an RM6_BIN_RENDER_END
+            // L1 preemption point, since CP_RESET_CONTEXT_STATE on another ring clears pseudo-regs.
+            st = emit_a830_vsc_pseudo_regs(writer, vsc_bo_va, *vsc);
+            if (st != NM_EMIT_OK) return st;
+        }
         const uint32_t mode0 = 0u;
         st = writer.emit_pkt7(CP_SET_MODE, &mode0, 1u);
         if (st != NM_EMIT_OK) return st;
@@ -2326,6 +2341,12 @@ NmEmitStatus emit_a830_gmem_tile_begin(Gen8IbWriter &writer,
 
         partial_cond_skip->pipe = tile_pipe;
         partial_cond_skip->slot = tile_slot;
+        if (vsc_bo_va != 0ULL) {
+            // Reload VSC visibility snapshot into CP OC_MEM after L1 preemption boundaries so
+            // CP_REG_TEST(SOURCE_OC_MEM) never observes another ring's OC_MEM contents.
+            st = emit_a830_vsc_load_oc_mem(writer, vsc_bo_va, *vsc);
+            if (st != NM_EMIT_OK) return st;
+        }
         const uint32_t reg_test =
             A6XX_CP_REG_TEST_0_OC_MEM_OFFSET(tile_pipe) |
             A6XX_CP_REG_TEST_0_SOURCE(SOURCE_OC_MEM) |

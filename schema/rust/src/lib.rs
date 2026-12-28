@@ -104,6 +104,8 @@ mod tests {
         assert!(p830.has_feature(gpu_feature_flags::EARLY_PREAMBLE_DEFAULT));
         assert!(p830.has_feature(gpu_feature_flags::PREAMBLE_CONSTS_DEFAULT));
         assert!(p830.has_feature(gpu_feature_flags::SHARED_RT_UBWC_DEFAULT));
+        assert!(p830.has_feature(gpu_feature_flags::HW_VSC_DEFAULT));
+        assert!(p830.has_feature(gpu_feature_flags::BINNING_VS_DEFAULT));
         assert!(p830.has_feature(gpu_feature_flags::DUAL_WAVE_DISPATCH));
         assert!(p830.has_feature(gpu_feature_flags::PVTMEM_DOUBLE_PER_WAVE));
         assert!(p830.has_feature(gpu_feature_flags::SCANOUT_UBWC_DIRECT));

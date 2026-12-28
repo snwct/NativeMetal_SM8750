@@ -294,6 +294,8 @@ pub static ADRENO830_PROFILE: NmGpuProfile = NmGpuProfile {
         | gpu_feature_flags::SCHEDULED_PRESENT_DEFAULT
         | gpu_feature_flags::SHARED_RT_UBWC_DEFAULT
         | gpu_feature_flags::REEMIT_CS_CONSTS_ON_BINDLESS
+        | gpu_feature_flags::HW_VSC_DEFAULT
+        | gpu_feature_flags::BINNING_VS_DEFAULT
         | gpu_feature_flags::SCANOUT_UBWC_DIRECT
         | gpu_feature_flags::DUAL_WAVE_DISPATCH
         | gpu_feature_flags::PVTMEM_DOUBLE_PER_WAVE,

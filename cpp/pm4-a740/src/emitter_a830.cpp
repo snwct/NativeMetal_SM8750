@@ -3575,6 +3575,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         : 0ULL;
                     const uint64_t per_tile_begin_est =
                         160ULL + 56ULL * n_atts +
+                        (run_hw_vsc ? 24ULL : 0ULL) +
                         (use_tile_state_ib2 ? 4ULL : static_cast<uint64_t>(tile_state_dw)) +
                         (gmem_fb_tex_count > 0u ? 16ULL : 0ULL);
                     const uint64_t per_tile_end_est =
@@ -3714,6 +3715,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                         const A830GmemClipRect *tile_clip =
                             scissor_clip.active ? &scissor_clip.rect : nullptr;
                         const bool gmem_has_oq = !pass_oq.slots.empty();
+                        uint32_t emitted_tile_idx = 0u;
                         for (uint32_t ty = 0u; ty < plan.tile_count_y; ++ty) {
                             const bool rev = ((ty & 1u) != 0u);
                             for (uint32_t step_x = 0u; step_x < plan.tile_count_x; ++step_x) {
@@ -3722,9 +3724,16 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                     !a830_gmem_tile_hits_clip(plan, scissor_clip.rect, tx, ty)) {
                                     continue;
                                 }
+                                const uint64_t tile_vsc_restore_va =
+                                    (run_hw_vsc && emitted_tile_idx > 0u) ? limits.vsc_bo_va : 0ULL;
                                 uint32_t cond_skip_dw_idx = UINT32_MAX;
                                 uint32_t cond_skip_start_wc = 0u;
                                 if (can_skip_empty_vsc_tiles) {
+                                    if (tile_vsc_restore_va != 0ULL) {
+                                        st = emit_a830_vsc_load_oc_mem(
+                                            writer, tile_vsc_restore_va, vsc_plan);
+                                        if (st != NM_EMIT_OK) return st;
+                                    }
                                     const uint32_t px = tx / vsc_plan.pipe_w;
                                     const uint32_t py = ty / vsc_plan.pipe_h;
                                     const uint32_t pipe = py * vsc_plan.pipe_count_x + px;
@@ -3754,7 +3763,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                     lrz_eligible, gmem_has_oq, sep_stencil_ptr, emit_a2d_scissor,
                                     use_partial_cond_skip ? &cond_skip : nullptr,
                                     gmem_fb_tex_count > 0u, tile_clip,
-                                    &tile_state_restore);
+                                    &tile_state_restore, tile_vsc_restore_va);
                                 if (st != NM_EMIT_OK) return st;
 
                                 if (split_body_for_fb) {
@@ -3791,6 +3800,7 @@ NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                     writer.patch_word(cond_skip_dw_idx,
                                                       writer.word_count() - cond_skip_start_wc);
                                 }
+                                ++emitted_tile_idx;
                             }
                         }
 
