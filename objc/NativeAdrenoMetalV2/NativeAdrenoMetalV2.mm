@@ -12188,6 +12188,7 @@ struct NMV2FastSpecEntry {
     NMV2Lock _lock;
     BOOL _isTpgSpecialized;
     BOOL _isUboDivSpecialized;
+    BOOL _isVftSpecialized;
     BOOL _needsWgsSpec;
     BOOL _needsVftSpec;
     BOOL _meshHasObject;
@@ -12980,6 +12981,7 @@ struct NMV2ThreadPtrScope {
     uint32_t _pendingEventWaitSubmitCount;               // Ready + running CBs with _waitFlagAtCommit (protected by _queueCond)
     uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
     std::atomic<uint32_t> _pendingCpuBlitCount;          // Live CBs on this queue holding >= 1 kNMV2SegCpuBlit segment
+    std::atomic<uint64_t> _pendingCompletionCount;       // Committed CBs on this queue awaiting completion publication
     NSUInteger _maxCommandBufferCount;
     NSUInteger _gpuPriority;
     NSUInteger _bgPriority;
@@ -13368,6 +13370,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     BOOL _completionStatePublished;
     BOOL _scheduledHandlersDone;
     BOOL _completedHandlersDone;
+    BOOL _countedPendingCompletion;
     BOOL _schedHandlersSealed;
     BOOL _compHandlersSealed;
     BOOL _schedDrainerActive;
@@ -24466,7 +24469,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     return nm_v2_new_visible_function_table(_device, descriptor);
 }
 - (BOOL)_eligibleForTpgSpecialization {
-    return (!_isTpgSpecialized &&
+    return (!_isTpgSpecialized && !_isVftSpecialized && !_needsVftSpec &&
             (_pvtmemSizePerItem != 0u || _threadsizeMode == 1u || _needsWgsSpec) &&
             _hasAirCompiled && _function != nil);
 }
@@ -24486,7 +24489,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
                                                            uboSpecOffsets:(const uint32_t *)uboSpecOffsets
                                                             uboSpecValues:(const uint32_t *)uboSpecValues
                                                                uboSpecKey:(NSString *)uboSpecKey {
-    if (!_hasAirCompiled || !_function) {
+    if (!_hasAirCompiled || !_function || _isVftSpecialized || _needsVftSpec) {
         return self;
     }
     const uint32_t wantMask = _globalAddrBufMask | largeBufMask;
@@ -24570,7 +24573,10 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
         [specPso isKindOfClass:[NMV2ComputePipelineState class]]
             ? (NMV2ComputePipelineState *)specPso
             : nil;
-    BOOL acceptResult = (result != nil && result != self);
+    BOOL acceptResult = (result != nil && result != self &&
+                         !result->_needsVftSpec &&
+                         result->_shaderRes.token_id != 0ULL &&
+                         result->_instrlenBlocks > 0u);
     if (acceptResult && !needMaskSpec && !needUboSpec) {
         if (wantNoSalu1x1) {
             acceptResult = (result->_pvtmemSizePerItem <= _pvtmemSizePerItem);
@@ -27877,10 +27883,28 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     if (_waitCondWaiters > 0u) [_waitCond broadcast];
     [_waitCond unlock];
 }
+- (void)_releasePendingCompletionCountLocked {
+    if (_countedPendingCompletion) {
+        _countedPendingCompletion = NO;
+        NMV2CommandQueue *q = _queue;
+        if (q) {
+            q->_pendingCompletionCount.fetch_sub(1ULL, std::memory_order_release);
+        }
+    }
+}
 - (void)_markCompletionStatePublished {
     [_waitCond lock];
     _completionStatePublished = YES;
     if (_waitCondWaiters > 0u) [_waitCond broadcast];
+    [_waitCond unlock];
+}
+- (void)_waitForCompletionStatePublished {
+    [_waitCond lock];
+    while (!_completionStatePublished) {
+        _waitCondWaiters += 1u;
+        [_waitCond wait];
+        _waitCondWaiters -= 1u;
+    }
     [_waitCond unlock];
 }
 - (void)_markScheduledHandlersDoneWithQueue:(dispatch_queue_t)cbQ {
@@ -27896,6 +27920,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     [_waitCond lock];
     _completionStatePublished = YES;
     _completedHandlersDone = YES;
+    [self _releasePendingCompletionCountLocked];
     if (_waitCondWaiters > 0u) [_waitCond broadcast];
     [_waitCond unlock];
 }
@@ -30516,6 +30541,20 @@ static inline void nm_v2_a830_dec_active_uncommitted_lockfree(NMV2IoSurfaceRoot 
         _countedDeferredPresent = YES;
         st->_pendingDeferredPresents.fetch_add(1u, std::memory_order_acq_rel);
     }
+    // Enforce strict per-queue FIFO completion visibility: if any earlier CB on
+    // `_queue` has not yet finished publishing its Completed status + handlers,
+    // disable caller-thread NM_V2_DIRECT_WAIT and empty-batch inline completion
+    // so this CB cannot overtake earlier CBs queued on serial `st->_completionQueue`.
+    const BOOL hasPriorPendingOnQueue =
+        (_queue && _queue->_pendingCompletionCount.load(std::memory_order_acquire) > 0ULL);
+    if (_queue) {
+        const uint64_t addCount = 1ULL + (uint64_t)coalescedFollowers.count;
+        _countedPendingCompletion = YES;
+        for (NMV2CommandBuffer *f in coalescedFollowers) {
+            f->_countedPendingCompletion = YES;
+        }
+        _queue->_pendingCompletionCount.fetch_add(addCount, std::memory_order_acq_rel);
+    }
     if (needSyncRetire) {
         int32_t finalRc = commitRc;
         BOOL allRetired = allSubmittedFencesRetired;
@@ -30606,7 +30645,8 @@ static inline void nm_v2_a830_dec_active_uncommitted_lockfree(NMV2IoSurfaceRoot 
                 return !e || !e[0] || e[0] != '0';
             }();
             BOOL canDirectWait = NO;
-            if (sDirectWaitEnabled && coalescedFollowers.count == 0 && !hasAnyPresent &&
+            if (sDirectWaitEnabled && !hasPriorPendingOnQueue &&
+                coalescedFollowers.count == 0 && !hasAnyPresent &&
                 st->_pendingDeferredPresents.load(std::memory_order_acquire) == 0u) {
                 NMV2_LOCK(self) {
                     canDirectWait =
@@ -30636,6 +30676,9 @@ static inline void nm_v2_a830_dec_active_uncommitted_lockfree(NMV2IoSurfaceRoot 
                 if (armedDirectWait) {
                     uint8_t expected = 1u;
                     if (!self->_directWaitState.compare_exchange_strong(expected, 2u, std::memory_order_acq_rel)) {
+                        // Caller thread claimed direct-wait; wait for completion publication
+                        // before releasing serial _completionQueue to subsequent CBs.
+                        [self _waitForCompletionStatePublished];
                         return;
                     }
                 }
@@ -30684,7 +30727,7 @@ static inline void nm_v2_a830_dec_active_uncommitted_lockfree(NMV2IoSurfaceRoot 
                        tailDirectLeaseId:0ULL];
             }
         }
-    } else if (hasAnyPresent && st && st->_completionQueue) {
+    } else if ((hasAnyPresent || hasPriorPendingOnQueue) && st && st->_completionQueue) {
         [st _dispatchCompletion:^{
             [self _completeWithWaitCode:commitRc
                            fenceRetired:allSubmittedFencesRetired
@@ -34201,6 +34244,10 @@ static inline uint32_t nm_v2_pack_sample_positions(const MTLSamplePosition *posi
     if (_hasCpuBlitInFlight) {
         _hasCpuBlitInFlight = NO;
         if (_queue) _queue->_pendingCpuBlitCount.fetch_sub(1u, std::memory_order_release);
+    }
+    if (_countedPendingCompletion) {
+        _countedPendingCompletion = NO;
+        if (_queue) _queue->_pendingCompletionCount.fetch_sub(1ULL, std::memory_order_release);
     }
 }
 @end
@@ -38243,10 +38290,12 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
     }
     const uint32_t wantGaMask = origPipe->_globalAddrBufMask | largeBufMask;
     const BOOL needTpgCheck = (!origPipe->_isTpgSpecialized &&
+        !origPipe->_isVftSpecialized && !origPipe->_needsVftSpec &&
         (origPipe->_pvtmemSizePerItem != 0u || wantNoSalu1x1Disp ||
          wantSubgroupW64Disp || wantSmallTpgDisp || wantWgsSpecDisp));
     NMV2ComputePipelineState *activePipe = origPipe;
     if (origPipe->_hasAirCompiled && origPipe->_function &&
+        !origPipe->_isVftSpecialized && !origPipe->_needsVftSpec &&
         (wantGaMask != origPipe->_globalAddrBufMask || rawUboCnt > 0u || needTpgCheck)) {
         const uint32_t reqW = (uint32_t)threadsPerThreadgroup.width;
         const uint32_t reqH = (uint32_t)threadsPerThreadgroup.height;
@@ -51525,6 +51574,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_linkedFunctionsDescriptor = linkedFunctions ? [linkedFunctions copy] : nil;
     pso->_preloadedLibraries = preloadedLibraries.count > 0 ? [preloadedLibraries copy] : nil;
     pso->_isTpgSpecialized = hasLocalOverride;
+    pso->_isVftSpecialized = hasVftBindings;
     pso->_globalAddrBufMask = globalAddrBufferMask;
     return nm_v2_publish_pipeline(st, cacheKey, pso);
 }
@@ -55643,6 +55693,53 @@ extern "C" uint64_t nm_v2_host_test_archive_hit_count(id<MTLBinaryArchive> arcOb
 
 extern "C" BOOL nm_v2_host_test_mip_table_range_valid(uint32_t descSlot, uint32_t slotCount) {
     return nm_v2_mip_table_range_valid(descSlot, slotCount) ? YES : NO;
+}
+
+extern "C" uint64_t nm_v2_host_test_queue_pending_completion_count(id<MTLCommandQueue> qObj) {
+    if (![(id)qObj isKindOfClass:[NMV2CommandQueue class]]) return UINT64_MAX;
+    return ((NMV2CommandQueue *)qObj)->_pendingCompletionCount.load(std::memory_order_acquire);
+}
+
+extern "C" BOOL nm_v2_host_test_vft_tpg_spec_and_simd32_width(id<MTLDevice> device) {
+    NMV2Function *fn = [[NMV2Function alloc] init];
+    fn->_device = device;
+    fn->_name = @"m31_vft_obj_probe";
+    fn->_functionType = MTLFunctionTypeKernel;
+
+    // 1. VFT-specialized PSO must never re-enter CS-TPG-SPEC and lose vftBindings / token_id.
+    NMV2ComputePipelineState *vftPso = [[NMV2ComputePipelineState alloc] init];
+    vftPso->_device = device;
+    vftPso->_function = fn;
+    vftPso->_hasAirCompiled = YES;
+    vftPso->_isVftSpecialized = YES;
+    vftPso->_shaderRes.token_id = 0x1234ULL;
+    vftPso->_instrlenBlocks = 4u;
+    if ([vftPso _eligibleForTpgSpecialization]) return NO;
+    NMV2ComputePipelineState *spec =
+        [vftPso _specializedPipelineForThreadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    if (spec != vftPso || spec->_needsVftSpec || spec->_shaderRes.token_id != 0x1234ULL) return NO;
+
+    // 2. Compute PSO using subgroups (non-SGM) must report threadExecutionWidth == 32;
+    //    non-subgroup PSO keeps hardware wave width (64 / 128).
+    NMV2ComputePipelineState *sgPso = [[NMV2ComputePipelineState alloc] init];
+    sgPso->_usesSubgroups = YES;
+    sgPso->_usesSimdgroupMatrix = NO;
+    sgPso->_threadsizeMode = 0u;
+    if (sgPso.threadExecutionWidth != 32u) return NO;
+
+    NMV2ComputePipelineState *plainW64 = [[NMV2ComputePipelineState alloc] init];
+    plainW64->_usesSubgroups = NO;
+    plainW64->_usesSimdgroupMatrix = NO;
+    plainW64->_threadsizeMode = 0u;
+    if (plainW64.threadExecutionWidth != 64u) return NO;
+
+    NMV2ComputePipelineState *plainW128 = [[NMV2ComputePipelineState alloc] init];
+    plainW128->_usesSubgroups = NO;
+    plainW128->_usesSimdgroupMatrix = NO;
+    plainW128->_threadsizeMode = 1u;
+    if (plainW128.threadExecutionWidth != 128u) return NO;
+
+    return YES;
 }
 
 #if NM_V2_HAS_AIR_COMPILER

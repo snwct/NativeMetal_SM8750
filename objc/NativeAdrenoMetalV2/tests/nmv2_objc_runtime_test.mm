@@ -164,6 +164,8 @@ extern "C" void nm_v2_host_test_set_archive_target(id<MTLBinaryArchive> arcObj,
                                                    const char *rev);
 extern "C" uint64_t nm_v2_host_test_archive_hit_count(id<MTLBinaryArchive> arcObj);
 extern "C" BOOL nm_v2_host_test_mip_table_range_valid(uint32_t descSlot, uint32_t slotCount);
+extern "C" uint64_t nm_v2_host_test_queue_pending_completion_count(id<MTLCommandQueue> qObj);
+extern "C" BOOL nm_v2_host_test_vft_tpg_spec_and_simd32_width(id<MTLDevice> device);
 #if !defined(NM_V2_NO_AIR_COMPILER)
 extern "C" BOOL nm_v2_host_test_populate_wrapped_mip_table_rejected(id<MTLDevice> device);
 #endif
@@ -8200,6 +8202,103 @@ static void test_metal32_log_state_shader_logging_and_binary_archive(id<MTLDevic
     }
 }
 
+static void test_qa_fifo_completion_and_vft_tpg_spec_guards(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. Bug #3 regression: multi-CB same-queue FIFO completion visibility.
+        //    Waiting ONLY on the last CB (including trailing empty CB and mixed
+        //    handlers/blits) MUST guarantee every earlier CB on the same queue has
+        //    already published status == MTLCommandBufferStatusCompleted (4) and
+        //    never leaves an earlier CB stuck at Scheduled (3).
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        assert(q != nil);
+        id<MTLBuffer> src = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> dst = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        assert(src != nil && dst != nil);
+
+        for (int iter = 0; iter < 40; ++iter) {
+            NSMutableArray<id<MTLCommandBuffer>> *cbs = [NSMutableArray arrayWithCapacity:8];
+            std::atomic<uint32_t> handlerCount{0u};
+            std::atomic<uint32_t> *pHandlerCount = &handlerCount;
+            for (int i = 0; i < 6; ++i) {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                assert(cb != nil);
+                if (i != 5) {
+                    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+                    [be copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:256];
+                    [be endEncoding];
+                }
+                if ((i & 1) == 0) {
+                    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull c) {
+                        assert(c.status == MTLCommandBufferStatusCompleted);
+                        pHandlerCount->fetch_add(1u, std::memory_order_release);
+                    }];
+                }
+                [cb commit];
+                [cbs addObject:cb];
+            }
+            // Wait ONLY on the trailing empty CB (iter even) or trailing work CB (iter odd).
+            id<MTLCommandBuffer> tail = [q commandBuffer];
+            assert(tail != nil);
+            if ((iter & 1) == 1) {
+                id<MTLBlitCommandEncoder> be = [tail blitCommandEncoder];
+                [be copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:256];
+                [be endEncoding];
+            }
+            [tail commit];
+            [cbs addObject:tail];
+
+            [tail waitUntilCompleted];
+            // Immediately upon [tail waitUntilCompleted] returning, EVERY earlier CB on
+            // the same queue MUST ALREADY report MTLCommandBufferStatusCompleted (4)!
+            for (NSUInteger idx = 0; idx < cbs.count; ++idx) {
+                assert(cbs[idx].status == MTLCommandBufferStatusCompleted);
+            }
+            // Drain earlier callback-queue handlers before checking handlerCount & queue counter.
+            for (NSUInteger idx = 0; idx < cbs.count; ++idx) {
+                [cbs[idx] waitUntilCompleted];
+            }
+            assert(handlerCount.load(std::memory_order_acquire) == 3u);
+            assert(nm_v2_host_test_queue_pending_completion_count(q) == 0ULL);
+        }
+
+        // Simultaneous direct-wait on cb0 + async cb1 + trailing empty cb2 on same queue.
+        for (int iter = 0; iter < 25; ++iter) {
+            id<MTLCommandBuffer> cb0 = [q commandBuffer];
+            id<MTLBlitCommandEncoder> b0 = [cb0 blitCommandEncoder];
+            [b0 copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:512];
+            [b0 endEncoding];
+            [cb0 commit];
+
+            id<MTLCommandBuffer> cb1 = [q commandBuffer];
+            id<MTLBlitCommandEncoder> b1 = [cb1 blitCommandEncoder];
+            [b1 copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:512];
+            [b1 endEncoding];
+            [cb1 commit];
+
+            id<MTLCommandBuffer> cb2 = [q commandBuffer];
+            [cb2 commit];
+
+            dispatch_group_t grp = dispatch_group_create();
+            dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                [cb0 waitUntilCompleted];
+                assert(cb0.status == MTLCommandBufferStatusCompleted);
+            });
+            [cb2 waitUntilCompleted];
+            assert(cb0.status == MTLCommandBufferStatusCompleted);
+            assert(cb1.status == MTLCommandBufferStatusCompleted);
+            assert(cb2.status == MTLCommandBufferStatusCompleted);
+            dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+            assert(nm_v2_host_test_queue_pending_completion_count(q) == 0ULL);
+        }
+
+        // 2. Bug #5 + Bug #2 regression: VFT-specialized PSO never enters CS-TPG-SPEC
+        //    and subgroup Compute PSO reports threadExecutionWidth == 32.
+        assert(nm_v2_host_test_vft_tpg_spec_and_simd32_width(dev) == YES);
+
+        printf("PASS: test_qa_fifo_completion_and_vft_tpg_spec_guards\n");
+    }
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -8279,6 +8378,7 @@ int main() {
         NMV2_RUN_TEST(test_metal3_raytracing_accel_and_encoder, dev);
         NMV2_RUN_TEST(test_metal31_arch_compute_stride_and_atomic_texture, dev);
         NMV2_RUN_TEST(test_metal32_log_state_shader_logging_and_binary_archive, dev);
+        NMV2_RUN_TEST(test_qa_fifo_completion_and_vft_tpg_spec_guards, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
