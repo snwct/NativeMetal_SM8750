@@ -166,6 +166,7 @@ extern "C" uint64_t nm_v2_host_test_archive_hit_count(id<MTLBinaryArchive> arcOb
 extern "C" BOOL nm_v2_host_test_mip_table_range_valid(uint32_t descSlot, uint32_t slotCount);
 extern "C" uint64_t nm_v2_host_test_queue_pending_completion_count(id<MTLCommandQueue> qObj);
 extern "C" BOOL nm_v2_host_test_vft_tpg_spec_and_simd32_width(id<MTLDevice> device);
+extern "C" BOOL nm_v2_host_test_qa_r2_compute_cache_key_max_tpg_and_log_table(id<MTLDevice> device);
 #if !defined(NM_V2_NO_AIR_COMPILER)
 extern "C" BOOL nm_v2_host_test_populate_wrapped_mip_table_rejected(id<MTLDevice> device);
 #endif
@@ -8294,6 +8295,10 @@ static void test_qa_fifo_completion_and_vft_tpg_spec_guards(id<MTLDevice> dev) {
         // 2. Bug #5 + Bug #2 regression: VFT-specialized PSO never enters CS-TPG-SPEC
         //    and subgroup Compute PSO reports threadExecutionWidth == 32.
         assert(nm_v2_host_test_vft_tpg_spec_and_simd32_width(dev) == YES);
+
+        // 3. QA Round-2 Bug #R2-3 regression: identical IR3 / _bitCodeHash with different
+        //    maxTotalThreadsPerThreadgroup (128 vs 0) or _logTableData MUST NOT alias in _pipelineCache.
+        assert(nm_v2_host_test_qa_r2_compute_cache_key_max_tpg_and_log_table(dev) == YES);
 
         printf("PASS: test_qa_fifo_completion_and_vft_tpg_spec_guards\n");
     }

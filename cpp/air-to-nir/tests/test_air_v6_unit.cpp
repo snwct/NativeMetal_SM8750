@@ -8254,8 +8254,8 @@ static bool test_v122_vs_vertex_input_float_vs_int_reflection(ir3_compiler *ir3)
         return false;
     }
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strstr(rev, "air-to-nir-v123-") == nullptr) {
-        std::fprintf(stderr, "[FAIL] v122 expected compiler revision tag air-to-nir-v123-*, got %s\n",
+    if (!rev || std::strstr(rev, "air-to-nir-v124-") == nullptr) {
+        std::fprintf(stderr, "[FAIL] v122 expected compiler revision tag air-to-nir-v124-*, got %s\n",
                      rev ? rev : "(null)");
         return false;
     }
@@ -9357,6 +9357,323 @@ bool test_v123_branchless_virtual_simd32_no_getlast_loops(struct ir3_compiler *i
                 res.ir3_bytes.size());
     return true;
 }
+
+// QA Round-2 regression (v124):
+// 1. Bug #R2-1: os_log format string via function-local ConstExprGep AND local InstKind::Gep
+//    with suffix byte offset MUST extract exact format strings (NEVER "<invalid format>").
+// 2. Bug #R2-2: GlobalAddr + Select stored through a LocalPtrSlot ([2 x ptr] alloca) MUST
+//    preserve its 64-bit global_va across load + loop PHI (NEVER collapse to raw base + 0).
+// 3. Bug #R2-2b: single-32-lane virtual simdgroup tpg=(32,1,1) with -INFINITY lanes in
+//    simd_max/simd_sum MUST compile cleanly on A830 with 0 getlast / 0 getone in main body.
+bool test_r2_qa_fixes_local_log_fmt_and_global_addr_alloca_and_simd_neginf(struct ir3_compiler *ir3) {
+    // 1. Bug #R2-1: function-local ConstExprGep + local InstKind::Gep format string extraction
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti8 = mb.t_int(8);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tp_i8c = mb.t_ptr(ti8, 2);
+        const uint32_t tp_void0 = mb.t_ptr(ti8, 0);
+
+        auto add_cstr_global = [&](const char *name, const char *s) -> std::pair<uint32_t, uint32_t> {
+            const size_t n = std::strlen(s) + 1u;
+            const uint32_t t_arr = mb.t_arr(ti8, n);
+            AirConstant c{};
+            c.kind = ValueKind::ConstDataSeq;
+            c.type_id = t_arr;
+            c.data.reserve(n);
+            for (size_t i = 0; i < n; ++i) c.data.push_back(static_cast<uint8_t>(s[i]));
+            const uint32_t cidx = static_cast<uint32_t>(mb.mod.constants.size());
+            mb.mod.constants.push_back(std::move(c));
+            const uint32_t cvid = static_cast<uint32_t>(mb.mod.values.size());
+            mb.mod.values.push_back(AirValueRef{ValueKind::ConstDataSeq, t_arr, cidx});
+            const uint32_t gvid = mb.add_global(name, t_arr, 2, cvid + 1u);
+            return {gvid, t_arr};
+        };
+
+        const auto g_sub = add_cstr_global("r2_sub", "com.nativemetal.r2");
+        const auto g_cat = add_cstr_global("r2_cat", "qa");
+        const auto g_fmt1 = add_cstr_global("r2_fmt1", "r2_local_fmt val=%d");
+        const auto g_fmt2 = add_cstr_global("r2_fmt2", "SKIP_r2_gep_fmt=%u");
+        const uint32_t c_zero_i32 = mb.add_const_int(ti32, 0);
+        const uint32_t c_five_i32 = mb.add_const_int(ti32, 5);
+        const uint32_t c_one_i32 = mb.add_const_int(ti32, 1);
+        const uint32_t c_four_i64 = mb.add_const_int(ti64, 4);
+        const uint32_t c_null_ptr = mb.add_const_null(tp_void0);
+
+        const uint32_t f_oslog = mb.add_func(
+            "air.os_log", mb.t_fn(tv, {tp_i8c, tp_i8c, ti32, tp_i8c, tp_void0, ti64, ti32}), true);
+        const uint32_t fidx = mb.add_func("r2_local_log_fmt_cs", mb.t_fn(tv, {ti32}), false);
+
+        mb.begin_func_body(fidx, 1);
+        const uint32_t tid_v = mb.mod.functions[fidx].arg_value_ids[0];
+
+        // Emit a FUNCTION-LOCAL ConstExprGep (exactly what macOS 27.3 MTLCompiler produces at
+        // os_log::log* call sites; val_id >= fn.local_value_base!).
+        auto add_local_gep_ce = [&](uint32_t base_gvid, uint32_t off_vid) -> uint32_t {
+            AirFunction &fn = mb.mod.functions[fidx];
+            AirConstant ce{};
+            ce.kind = ValueKind::ConstExprGep;
+            ce.type_id = tp_i8c;
+            ce.elems = {base_gvid, c_zero_i32, off_vid};
+            const uint32_t cidx = static_cast<uint32_t>(fn.local_constants.size());
+            const uint32_t loc_idx = static_cast<uint32_t>(fn.local_values.size());
+            const uint32_t vid = fn.local_value_base + loc_idx;
+            fn.local_values.push_back(AirValueRef{ValueKind::ConstExprGep, tp_i8c, cidx});
+            fn.inst_locs.push_back({0u, 0u});
+            fn.local_constants.push_back(std::move(ce));
+            return vid;
+        };
+        const uint32_t loc_fmt1 = add_local_gep_ce(g_fmt1.first, c_zero_i32);
+
+        // Also test a function-local InstKind::Gep into a string suffix (+5 skips "SKIP_").
+        AirInst gep_fmt2{};
+        gep_fmt2.kind = InstKind::Gep;
+        gep_fmt2.type_id = tp_i8c;
+        gep_fmt2.aux_type_id = g_fmt2.second;
+        gep_fmt2.operands = {g_fmt2.first, c_zero_i32, c_five_i32};
+        const uint32_t inst_fmt2 = mb.emit(fidx, 0, gep_fmt2);
+
+        AirInst lg1{}; lg1.kind = InstKind::Call; lg1.type_id = tv;
+        lg1.callee_val_id = mb.mod.functions[f_oslog].value_id;
+        lg1.operands = {g_sub.first, g_cat.first, c_one_i32, loc_fmt1, c_null_ptr, c_four_i64, tid_v};
+        (void)mb.emit(fidx, 0, lg1, false);
+
+        AirInst lg2{}; lg2.kind = InstKind::Call; lg2.type_id = tv;
+        lg2.callee_val_id = mb.mod.functions[f_oslog].value_id;
+        lg2.operands = {g_sub.first, g_cat.first, c_one_i32, inst_fmt2, c_null_ptr, c_four_i64, tid_v};
+        (void)mb.emit(fidx, 0, lg2, false);
+
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "r2_local_log_fmt_cs";
+        ep.inputs = { make_sys_arg(0, AirArgKind::ThreadPosInGrid) };
+
+        LoweringOptions opts{};
+        opts.bindless = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] r2_local_log_fmt_cs compile failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+        const std::string blob(reinterpret_cast<const char *>(res.meta.log_table_bytes.data()),
+                               res.meta.log_table_bytes.size());
+        if ((res.reflection.flags & NM_AIR_REFL_USES_LOGGING) == 0u ||
+            blob.find("r2_local_fmt val=%d") == std::string::npos ||
+            blob.find("r2_gep_fmt=%u") == std::string::npos ||
+            blob.find("<invalid format>") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] r2_local_log_fmt_cs log table mismatch (sz=%zu)\n", blob.size());
+            return false;
+        }
+    }
+
+    // 2. Bug #R2-2: GlobalAddr + Select stored in LocalPtrSlot ([2 x ptr] alloca, exact
+    //    pattern of ggml kernel_mul_mv_ext_f16_f32_r1_2 under >128 MiB scratch promotion).
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_f32d = mb.t_ptr(tf32, 1);
+        const uint32_t t_arr2_p = mb.t_arr(tp_f32d, 2);
+        const uint32_t tp_arr2_p = mb.t_ptr(t_arr2_p, 0);
+        const uint32_t tp_p_slot = mb.t_ptr(tp_f32d, 0);
+
+        const uint32_t fidx = mb.add_func("r2_global_addr_alloca_cs",
+                                          mb.t_fn(tv, {tp_f32d, tp_f32d, ti32}), false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c4 = mb.add_const_int(ti32, 4);
+        const uint32_t c8 = mb.add_const_int(ti32, 8);
+        const uint32_t c16 = mb.add_const_int(ti32, 16);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        const uint32_t src_p = args[0];
+        const uint32_t dst_p = args[1];
+        const uint32_t tid = args[2];
+
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_arr2_p; al.aux_type_id = t_arr2_p;
+        const uint32_t slot = mb.emit(fidx, 0, al);
+
+        AirInst cmp0{}; cmp0.kind = InstKind::Cmp; cmp0.opcode = 36; /* ult */ cmp0.type_id = ti1;
+        cmp0.operands = {tid, c8};
+        const uint32_t cond0 = mb.emit(fidx, 0, cmp0);
+
+        AirInst off0{}; off0.kind = InstKind::BinOp; off0.opcode = 0; /* add */ off0.type_id = ti32;
+        off0.operands = {tid, c4};
+        const uint32_t idx0 = mb.emit(fidx, 0, off0);
+        AirInst gp0{}; gp0.kind = InstKind::Gep; gp0.type_id = tp_f32d; gp0.aux_type_id = tf32;
+        gp0.operands = {src_p, idx0};
+        const uint32_t ptr0_true = mb.emit(fidx, 0, gp0);
+        AirInst sel0{}; sel0.kind = InstKind::Select; sel0.type_id = tp_f32d;
+        sel0.operands = {cond0, ptr0_true, src_p};
+        const uint32_t ptr0 = mb.emit(fidx, 0, sel0);
+
+        AirInst off1{}; off1.kind = InstKind::BinOp; off1.opcode = 0; /* add */ off1.type_id = ti32;
+        off1.operands = {tid, c16};
+        const uint32_t idx1 = mb.emit(fidx, 0, off1);
+        AirInst gp1{}; gp1.kind = InstKind::Gep; gp1.type_id = tp_f32d; gp1.aux_type_id = tf32;
+        gp1.operands = {src_p, idx1};
+        const uint32_t ptr1_true = mb.emit(fidx, 0, gp1);
+        AirInst sel1{}; sel1.kind = InstKind::Select; sel1.type_id = tp_f32d;
+        sel1.operands = {cond0, ptr1_true, src_p};
+        const uint32_t ptr1 = mb.emit(fidx, 0, sel1);
+
+        // Store both selected GlobalAddr pointers into [2 x ptr] LocalPtrSlot.
+        AirInst sgep0{}; sgep0.kind = InstKind::Gep; sgep0.type_id = tp_p_slot; sgep0.aux_type_id = t_arr2_p;
+        sgep0.operands = {slot, c0, c0};
+        const uint32_t sp0 = mb.emit(fidx, 0, sgep0);
+        AirInst sst0{}; sst0.kind = InstKind::Store; sst0.type_id = tv; sst0.operands = {sp0, ptr0};
+        mb.emit(fidx, 0, sst0, false);
+
+        AirInst sgep1{}; sgep1.kind = InstKind::Gep; sgep1.type_id = tp_p_slot; sgep1.aux_type_id = t_arr2_p;
+        sgep1.operands = {slot, c0, c1};
+        const uint32_t sp1 = mb.emit(fidx, 0, sgep1);
+        AirInst sst1{}; sst1.kind = InstKind::Store; sst1.type_id = tv; sst1.operands = {sp1, ptr1};
+        mb.emit(fidx, 0, sst1, false);
+
+        // Load back from [2 x ptr] LocalPtrSlot and dereference both!
+        AirInst sld0{}; sld0.kind = InstKind::Load; sld0.type_id = tp_f32d; sld0.operands = {sp0};
+        const uint32_t lp0 = mb.emit(fidx, 0, sld0);
+        AirInst sld1{}; sld1.kind = InstKind::Load; sld1.type_id = tp_f32d; sld1.operands = {sp1};
+        const uint32_t lp1 = mb.emit(fidx, 0, sld1);
+
+        AirInst vld0{}; vld0.kind = InstKind::Load; vld0.type_id = tf32; vld0.operands = {lp0};
+        const uint32_t v0 = mb.emit(fidx, 0, vld0);
+        AirInst vld1{}; vld1.kind = InstKind::Load; vld1.type_id = tf32; vld1.operands = {lp1};
+        const uint32_t v1 = mb.emit(fidx, 0, vld1);
+
+        AirInst sum{}; sum.kind = InstKind::BinOp; sum.opcode = 0; /* fadd */ sum.type_id = tf32;
+        sum.operands = {v0, v1};
+        const uint32_t res_v = mb.emit(fidx, 0, sum);
+
+        AirInst dgep{}; dgep.kind = InstKind::Gep; dgep.type_id = tp_f32d; dgep.aux_type_id = tf32;
+        dgep.operands = {dst_p, tid};
+        const uint32_t dp = mb.emit(fidx, 0, dgep);
+        AirInst dst{}; dst.kind = InstKind::Store; dst.type_id = tv; dst.operands = {dp, res_v};
+        mb.emit(fidx, 0, dst, false);
+
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "r2_global_addr_alloca_cs";
+        ep.inputs = {
+            make_buf_arg(0, 0, 1),
+            make_buf_arg(1, 1, 1),
+            make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+        };
+
+        LoweringOptions opts{};
+        opts.bindless = true;
+        opts.capture_nir = true;
+        opts.global_addr_buffer_mask = (1u << 0u) | (1u << 1u);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] r2_global_addr_alloca_cs compile failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+        // Before Bug #R2-2 fix, both loads collapsed to the same raw src_p+0 (CSE'd to 1 load, 0 bcsel!).
+        size_t lg_pos1 = res.nir_text.find("load_global");
+        size_t lg_pos2 = (lg_pos1 == std::string::npos)
+            ? std::string::npos : res.nir_text.find("load_global", lg_pos1 + 11u);
+        if (lg_pos1 == std::string::npos || lg_pos2 == std::string::npos ||
+            res.nir_text.find("bcsel") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] r2_global_addr_alloca_cs lost GlobalAddr Select in LocalPtrSlot!\n%s\n",
+                         res.nir_text.c_str());
+            return false;
+        }
+    }
+
+    // 3. Bug #R2-2b: single 32-lane virtual simdgroup tpg=(32,1,1) with -INFINITY lanes in simd_max/simd_sum
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_f32d = mb.t_ptr(tf32, 1);
+
+        const uint32_t f_smax = mb.add_func("air.simd_max.f32", mb.t_fn(tf32, {tf32}), true);
+        const uint32_t f_ssum = mb.add_func("air.simd_sum.f32", mb.t_fn(tf32, {tf32}), true);
+        const uint32_t fidx = mb.add_func("r2_simd32_neginf_cs", mb.t_fn(tv, {tp_f32d, tp_f32d, ti32}), false);
+        const uint32_t c16 = mb.add_const_int(ti32, 16);
+        const uint32_t c_ninf = mb.add_const_float(tf32, -__builtin_inff());
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst gp{}; gp.kind = InstKind::Gep; gp.type_id = tp_f32d; gp.aux_type_id = tf32;
+        gp.operands = {args[0], args[2]};
+        const uint32_t sp = mb.emit(fidx, 0, gp);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tf32; ld.operands = {sp};
+        const uint32_t v = mb.emit(fidx, 0, ld);
+        AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.opcode = 36; /* ult */ cmp.type_id = ti1;
+        cmp.operands = {args[2], c16};
+        const uint32_t lt16 = mb.emit(fidx, 0, cmp);
+        AirInst masked{}; masked.kind = InstKind::Select; masked.type_id = tf32;
+        masked.operands = {lt16, v, c_ninf};
+        const uint32_t mv = mb.emit(fidx, 0, masked);
+
+        AirInst cmax{}; cmax.kind = InstKind::Call; cmax.type_id = tf32;
+        cmax.callee_val_id = mb.mod.functions[f_smax].value_id; cmax.operands = {mv};
+        const uint32_t rmax = mb.emit(fidx, 0, cmax);
+
+        AirInst diff{}; diff.kind = InstKind::BinOp; diff.opcode = 2; /* fsub */ diff.type_id = tf32;
+        diff.operands = {mv, rmax};
+        const uint32_t dv = mb.emit(fidx, 0, diff);
+
+        AirInst csum{}; csum.kind = InstKind::Call; csum.type_id = tf32;
+        csum.callee_val_id = mb.mod.functions[f_ssum].value_id; csum.operands = {dv};
+        const uint32_t rsum = mb.emit(fidx, 0, csum);
+
+        AirInst dgp{}; dgp.kind = InstKind::Gep; dgp.type_id = tp_f32d; dgp.aux_type_id = tf32;
+        dgp.operands = {args[1], args[2]};
+        const uint32_t dp = mb.emit(fidx, 0, dgp);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {dp, rsum};
+        mb.emit(fidx, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "r2_simd32_neginf_cs";
+        ep.inputs = {
+            make_buf_arg(0, 0, 1),
+            make_buf_arg(1, 1, 1),
+            make_sys_arg(2, AirArgKind::ThreadIndexInThreadgroup),
+        };
+
+        LoweringOptions opts{};
+        opts.bindless = true;
+        opts.capture_disasm = true;
+        opts.local_size_override[0] = 32u;
+        opts.local_size_override[1] = 1u;
+        opts.local_size_override[2] = 1u;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            (res.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS) == 0u ||
+            res.disasm_text.find("getlast") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] r2_simd32_neginf_cs compile/audit failed: st=%d flags=0x%x\n",
+                         res.status, res.reflection.flags);
+            return false;
+        }
+    }
+
+    std::printf("[PASS] r2 QA fixes (local ConstExprGep/InstGep log fmt, GlobalAddr Select LocalPtrSlot, tpg=(32,1,1) -INF simd)\n");
+    return true;
+}
 #endif
 
 int main() {
@@ -9718,6 +10035,7 @@ int main() {
     if (!test_m3_p2_3_raytracing_ir3(ir3)) ++failures;
     if (!test_m32_logging_global_bindings_coherent_and_rt_direct(ir3)) ++failures;
     if (!test_v123_branchless_virtual_simd32_no_getlast_loops(ir3)) ++failures;
+    if (!test_r2_qa_fixes_local_log_fmt_and_global_addr_alloca_and_simd_neginf(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

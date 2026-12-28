@@ -13878,6 +13878,20 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
                                                   fromBinaryArchive:(BOOL)fromBinaryArchive
                                                         vftBindings:(const NMV2VftBindingList *)vftBindings
                                                               error:(NSError **)error;
+- (id<MTLComputePipelineState>)_newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                                    linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
+                                                 preloadedLibraries:(NSArray *)preloadedLibraries
+                                                              label:(NSString *)label
+                                                  localSizeOverride:(const uint32_t *)localSizeOverride
+                                               globalAddrBufferMask:(uint32_t)globalAddrBufferMask
+                                                       uboSpecCount:(uint32_t)uboSpecCount
+                                                       uboSpecSlots:(const uint32_t *)uboSpecSlots
+                                                     uboSpecOffsets:(const uint32_t *)uboSpecOffsets
+                                                      uboSpecValues:(const uint32_t *)uboSpecValues
+                                                  fromBinaryArchive:(BOOL)fromBinaryArchive
+                                                        vftBindings:(const NMV2VftBindingList *)vftBindings
+                                                   descriptorMaxTpg:(uint32_t)descriptorMaxTpg
+                                                              error:(NSError **)error;
 - (id<MTLRenderPipelineState>)_newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                                             options:(MTLPipelineOption)options
                                                       vsVftBindings:(const NMV2VftBindingList *)vsVftBindings
@@ -51211,6 +51225,36 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                   fromBinaryArchive:(BOOL)fromBinaryArchive
                                                         vftBindings:(const NMV2VftBindingList *)vftBindings
                                                               error:(NSError **)error {
+    return [self _newComputePipelineStateWithFunction:computeFunction
+                                      linkedFunctions:linkedFunctions
+                                   preloadedLibraries:preloadedLibraries
+                                                label:label
+                                    localSizeOverride:localSizeOverride
+                                 globalAddrBufferMask:globalAddrBufferMask
+                                         uboSpecCount:uboSpecCount
+                                         uboSpecSlots:uboSpecSlots
+                                       uboSpecOffsets:uboSpecOffsets
+                                        uboSpecValues:uboSpecValues
+                                    fromBinaryArchive:fromBinaryArchive
+                                          vftBindings:vftBindings
+                                     descriptorMaxTpg:0u
+                                                error:error];
+}
+
+- (id<MTLComputePipelineState>)_newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                                    linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
+                                                 preloadedLibraries:(NSArray *)preloadedLibraries
+                                                              label:(NSString *)label
+                                                  localSizeOverride:(const uint32_t *)localSizeOverride
+                                               globalAddrBufferMask:(uint32_t)globalAddrBufferMask
+                                                       uboSpecCount:(uint32_t)uboSpecCount
+                                                       uboSpecSlots:(const uint32_t *)uboSpecSlots
+                                                     uboSpecOffsets:(const uint32_t *)uboSpecOffsets
+                                                      uboSpecValues:(const uint32_t *)uboSpecValues
+                                                  fromBinaryArchive:(BOOL)fromBinaryArchive
+                                                        vftBindings:(const NMV2VftBindingList *)vftBindings
+                                                   descriptorMaxTpg:(uint32_t)descriptorMaxTpg
+                                                              error:(NSError **)error {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev) {
         if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"device unavailable");
@@ -51336,11 +51380,18 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         CC_SHA256_Final(layoutHash, &lctx);
     }
+    uint32_t effectiveMaxTpg = fn->_maxTotalThreadsPerThreadgroup;
+    if (descriptorMaxTpg > 0u) {
+        const uint32_t clampedDesc = std::min<uint32_t>(descriptorMaxTpg, 1024u);
+        if (effectiveMaxTpg == 0u || clampedDesc < effectiveMaxTpg) {
+            effectiveMaxTpg = clampedDesc;
+        }
+    }
     uint8_t specHash[32]{};
     {
         CC_SHA256_CTX ctx;
         CC_SHA256_Init(&ctx);
-        const uint32_t specWords[20] = {
+        const uint32_t specWords[21] = {
             fn->_constlenVec4s, fn->_fullRegs, fn->_halfRegs, fn->_branchstack,
             fn->_sharedSizeBytes, fn->_shaderFlags,
             fn->_pvtmemSizeBytes, fn->_pvtmemPerWave ? 1u : 0u,
@@ -51348,10 +51399,17 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             fn->_csNumWorkgroupsConstid, fn->_csMaxWaves, fn->_csHasBarrier ? 1u : 0u,
             fn->_immConstOffsetVec4,
             fn->_uboSlotMask, fn->_rwBufSlotMask, fn->_subgroupSize,
-            (fn->_usesArgbufSlots ? 1u : 0u) | (fn->_usesBufferVaTable ? 2u : 0u),
+            (fn->_usesArgbufSlots ? 1u : 0u) | (fn->_usesBufferVaTable ? 2u : 0u) |
+                (fn->_usesShaderLogging ? 4u : 0u),
             fn->_hasBindingReflection ? 1u : 0u,
+            effectiveMaxTpg,
         };
         CC_SHA256_Update(&ctx, specWords, (CC_LONG)sizeof(specWords));
+        const uint32_t logLen = (uint32_t)fn->_logTableData.length;
+        CC_SHA256_Update(&ctx, &logLen, (CC_LONG)sizeof(logLen));
+        if (logLen > 0u && fn->_logTableData.bytes) {
+            CC_SHA256_Update(&ctx, fn->_logTableData.bytes, (CC_LONG)logLen);
+        }
         const uint64_t rwTexMasks[2] = { fn->_rwTexSlotMaskLo, fn->_rwTexSlotMaskHi };
         CC_SHA256_Update(&ctx, rwTexMasks, (CC_LONG)sizeof(rwTexMasks));
         const uint32_t tgCnt = std::min(fn->_dynTgSlotCount, kNMV2MaxComputeBufferSlots);
@@ -51532,7 +51590,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_imageblockSampleBytes = fn->_imageblockSampleBytes;
     pso->_usesShaderLogging = fn->_usesShaderLogging;
     pso->_logTableData = fn->_logTableData;
-    pso->_maxTotalThreadsPerThreadgroupLimit = fn->_maxTotalThreadsPerThreadgroup;
+    pso->_maxTotalThreadsPerThreadgroupLimit = effectiveMaxTpg;
     pso->_mipWriteSlotCount = fn->_mipWriteSlotCount;
     pso->_mipWriteTexIndex = fn->_mipWriteTexIndex;
     pso->_mipWriteBaseSlot = fn->_mipWriteBaseSlot;
@@ -51688,6 +51746,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     }
 
     const uint32_t icbGaMask = descriptor.supportIndirectCommandBuffers ? 0x7FFFFFFFu : 0u;
+    const uint32_t descMaxTpg = (descriptor.maxTotalThreadsPerThreadgroup > 0u)
+        ? (uint32_t)std::min<NSUInteger>(descriptor.maxTotalThreadsPerThreadgroup, 1024u)
+        : 0u;
     id<MTLComputePipelineState> pso = [self _newComputePipelineStateWithFunction:effectiveFn
                                                                  linkedFunctions:descriptor.linkedFunctions
                                                               preloadedLibraries:descriptor.preloadedLibraries
@@ -51699,16 +51760,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                                   uboSpecOffsets:nullptr
                                                                    uboSpecValues:nullptr
                                                                fromBinaryArchive:fromArchive
+                                                                     vftBindings:nullptr
+                                                                descriptorMaxTpg:descMaxTpg
                                                                            error:error];
     if ([pso isKindOfClass:[NMV2ComputePipelineState class]]) {
         NMV2ComputePipelineState *cpso = (NMV2ComputePipelineState *)pso;
-        if (descriptor.maxTotalThreadsPerThreadgroup > 0u) {
-            const uint32_t descMax = (uint32_t)std::min<NSUInteger>(descriptor.maxTotalThreadsPerThreadgroup, 1024u);
-            if (cpso->_maxTotalThreadsPerThreadgroupLimit == 0u ||
-                descMax < cpso->_maxTotalThreadsPerThreadgroupLimit) {
-                cpso->_maxTotalThreadsPerThreadgroupLimit = descMax;
-            }
-        }
         const SEL svSel = sel_registerName("shaderValidation");
         if ([descriptor respondsToSelector:svSel]) {
             cpso->_requestedShaderValidation =
@@ -52464,6 +52520,18 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         CC_SHA256_Update(&ctx, &fsImmLen, (CC_LONG)sizeof(fsImmLen));
         if (fsImmLen > 0u && fsFn->_immWordsData.bytes) {
             CC_SHA256_Update(&ctx, fsFn->_immWordsData.bytes, (CC_LONG)fsImmLen);
+        }
+        const uint32_t logFlags[3] = {
+            (vsFn->_usesShaderLogging ? 1u : 0u) | (fsFn->_usesShaderLogging ? 2u : 0u),
+            (uint32_t)vsFn->_logTableData.length,
+            (uint32_t)fsFn->_logTableData.length,
+        };
+        CC_SHA256_Update(&ctx, logFlags, (CC_LONG)sizeof(logFlags));
+        if (logFlags[1] > 0u && vsFn->_logTableData.bytes) {
+            CC_SHA256_Update(&ctx, vsFn->_logTableData.bytes, (CC_LONG)logFlags[1]);
+        }
+        if (logFlags[2] > 0u && fsFn->_logTableData.bytes) {
+            CC_SHA256_Update(&ctx, fsFn->_logTableData.bytes, (CC_LONG)logFlags[2]);
         }
         CC_SHA256_Final(specHash, &ctx);
     }
@@ -55738,6 +55806,70 @@ extern "C" BOOL nm_v2_host_test_vft_tpg_spec_and_simd32_width(id<MTLDevice> devi
     plainW128->_usesSimdgroupMatrix = NO;
     plainW128->_threadsizeMode = 1u;
     if (plainW128.threadExecutionWidth != 128u) return NO;
+
+    return YES;
+}
+
+extern "C" BOOL nm_v2_host_test_qa_r2_compute_cache_key_max_tpg_and_log_table(id<MTLDevice> device) {
+    if (!nm_v2_state(device)) return NO;
+    auto makeFn = [&](uint32_t maxTpg, BOOL usesLog, NSData *logTable) -> NMV2Function * {
+        NMV2Function *fn = [[NMV2Function alloc] init];
+        fn->_device = device;
+        fn->_name = @"m32_math_r2_probe";
+        fn->_functionType = MTLFunctionTypeKernel;
+        const uint8_t dummyIr3[16] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+                                       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        fn->_ir3Bytecode = [NSData dataWithBytes:dummyIr3 length:sizeof(dummyIr3)];
+        fn->_instrlenBlocks = 1u;
+        for (int i = 0; i < 32; ++i) fn->_bitCodeHash[i] = (uint8_t)(0xA0u + (uint8_t)i);
+        fn->_maxTotalThreadsPerThreadgroup = maxTpg;
+        fn->_usesShaderLogging = usesLog;
+        fn->_logTableData = logTable;
+        return fn;
+    };
+
+    NMV2Function *fnRelaxed = makeFn(128u, NO, nil);
+    NMV2Function *fnFast = makeFn(0u, NO, nil);
+    NSData *logA = [NSData dataWithBytes:"LOGA" length:4];
+    NSData *logB = [NSData dataWithBytes:"LOGB" length:4];
+    NMV2Function *fnLogA = makeFn(0u, YES, logA);
+    NMV2Function *fnLogB = makeFn(0u, YES, logB);
+
+    NSError *err = nil;
+    id<MTLComputePipelineState> psoRelaxed = [device newComputePipelineStateWithFunction:fnRelaxed error:&err];
+    if (!psoRelaxed || err || psoRelaxed.maxTotalThreadsPerThreadgroup != 128u) return NO;
+
+    id<MTLComputePipelineState> psoFast = [device newComputePipelineStateWithFunction:fnFast error:&err];
+    if (!psoFast || err || psoFast == psoRelaxed || psoFast.maxTotalThreadsPerThreadgroup != 1024u) return NO;
+
+    // Also verify descriptor-level maxTotalThreadsPerThreadgroup does NOT pollute a subsequent
+    // descriptor with maxTotalThreadsPerThreadgroup == 0 sharing the same function!
+    MTLComputePipelineDescriptor *desc128 = [[MTLComputePipelineDescriptor alloc] init];
+    desc128.computeFunction = fnFast;
+    desc128.maxTotalThreadsPerThreadgroup = 128u;
+    id<MTLComputePipelineState> psoDesc128 = [device newComputePipelineStateWithDescriptor:desc128
+                                                                                   options:MTLPipelineOptionNone
+                                                                                reflection:nil
+                                                                                     error:&err];
+    if (!psoDesc128 || err || psoDesc128.maxTotalThreadsPerThreadgroup != 128u) return NO;
+
+    MTLComputePipelineDescriptor *descUnlim = [[MTLComputePipelineDescriptor alloc] init];
+    descUnlim.computeFunction = fnFast;
+    descUnlim.maxTotalThreadsPerThreadgroup = 0u;
+    id<MTLComputePipelineState> psoDescUnlim = [device newComputePipelineStateWithDescriptor:descUnlim
+                                                                                     options:MTLPipelineOptionNone
+                                                                                  reflection:nil
+                                                                                       error:&err];
+    if (!psoDescUnlim || err || psoDescUnlim == psoDesc128 ||
+        psoDescUnlim.maxTotalThreadsPerThreadgroup != 1024u) return NO;
+
+    id<MTLComputePipelineState> psoLogA = [device newComputePipelineStateWithFunction:fnLogA error:&err];
+    id<MTLComputePipelineState> psoLogB = [device newComputePipelineStateWithFunction:fnLogB error:&err];
+    if (!psoLogA || !psoLogB || psoLogA == psoFast || psoLogB == psoLogA) return NO;
+
+    // Identical fnRelaxed must still hit the pipeline cache.
+    id<MTLComputePipelineState> psoRelaxed2 = [device newComputePipelineStateWithFunction:fnRelaxed error:&err];
+    if (psoRelaxed2 != psoRelaxed) return NO;
 
     return YES;
 }

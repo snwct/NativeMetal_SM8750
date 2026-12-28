@@ -27,8 +27,11 @@
     std::vector<AirLogSiteEntry> log_sites_;
     bool uses_va_table_log_ = false;
 
-    // Extract a compile-time NUL-terminated C string from a module global / constant expression.
+    // Extract a compile-time NUL-terminated C string from a module global, constant expression,
+    // or function-local Cast/GEP instruction (real macOS 27.3 MTLCompiler emits ConstExprGep
+    // as a function-local constant at os_log::log* call sites!).
     bool log_extract_const_cstring(const AirModule &mod,
+                                   const AirFunction *fn,
                                    uint32_t val_id,
                                    std::string &out_str,
                                    bool &out_is_null,
@@ -37,9 +40,9 @@
         out_str.clear();
         out_is_null = false;
         out_sentinel = 0;
-        if (depth > 10u) return false;
+        if (depth > 12u) return false;
 
-        if (const AirConstant *c = mod.lookup_constant(nullptr, val_id)) {
+        if (const AirConstant *c = mod.lookup_constant(fn, val_id)) {
             if (c->kind == ValueKind::ConstNull || c->kind == ValueKind::ConstUndef ||
                 c->kind == ValueKind::ConstPoison) {
                 out_is_null = true;
@@ -52,7 +55,7 @@
             if ((c->kind == ValueKind::ConstExprCast || c->kind == ValueKind::ConstExprGep) && !c->elems.empty()) {
                 // ConstExprCast: IntToPtr (10), BitCast (11), AddrSpaceCast (12); ConstExprGep: elems[0] = base ptr
                 if (c->kind == ValueKind::ConstExprCast && c->opcode == 10u) { // IntToPtr
-                    if (const AirConstant *ic = mod.lookup_constant(nullptr, c->elems[0])) {
+                    if (const AirConstant *ic = mod.lookup_constant(fn, c->elems[0])) {
                         if (ic->kind == ValueKind::ConstInt) {
                             out_sentinel = static_cast<int64_t>(ic->int_val);
                             return true;
@@ -60,7 +63,20 @@
                     }
                     return false;
                 }
-                return log_extract_const_cstring(mod, c->elems[0], out_str, out_is_null, out_sentinel, depth + 1u);
+                const bool ok = log_extract_const_cstring(
+                    mod, fn, c->elems[0], out_str, out_is_null, out_sentinel, depth + 1u);
+                if (ok && c->kind == ValueKind::ConstExprGep && !out_is_null && out_sentinel == 0 &&
+                    c->elems.size() >= 2u) {
+                    // Apply trailing constant byte offset when GEP points into a string suffix.
+                    if (const AirConstant *offc = mod.lookup_constant(fn, c->elems.back())) {
+                        if (offc->kind == ValueKind::ConstInt && offc->int_val > 0u) {
+                            const size_t byte_off = static_cast<size_t>(offc->int_val);
+                            if (byte_off <= out_str.size()) out_str.erase(0u, byte_off);
+                            else out_str.clear();
+                        }
+                    }
+                }
+                return ok;
             }
             if (c->kind == ValueKind::ConstDataSeq) {
                 out_str.reserve(c->data.size());
@@ -74,7 +90,7 @@
             if (c->kind == ValueKind::ConstAggregate) {
                 out_str.reserve(c->elems.size());
                 for (uint32_t eid : c->elems) {
-                    const AirConstant *ec = mod.lookup_constant(nullptr, eid);
+                    const AirConstant *ec = mod.lookup_constant(fn, eid);
                     if (!ec || ec->kind != ValueKind::ConstInt) break;
                     const char ch = static_cast<char>(ec->int_val & 0xFFu);
                     if (ch == '\0') break;
@@ -84,15 +100,44 @@
             }
             return false;
         }
+        if (fn) {
+            if (const AirInst *li = fn->get_inst(val_id)) {
+                if ((li->kind == InstKind::Cast || li->kind == InstKind::Gep) && !li->operands.empty()) {
+                    if (li->kind == InstKind::Cast && li->opcode == 10u) { // IntToPtr
+                        if (const AirConstant *ic = mod.lookup_constant(fn, li->operands[0])) {
+                            if (ic->kind == ValueKind::ConstInt) {
+                                out_sentinel = static_cast<int64_t>(ic->int_val);
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    const bool ok = log_extract_const_cstring(
+                        mod, fn, li->operands[0], out_str, out_is_null, out_sentinel, depth + 1u);
+                    if (ok && li->kind == InstKind::Gep && !out_is_null && out_sentinel == 0 &&
+                        li->operands.size() >= 2u) {
+                        if (const AirConstant *offc = mod.lookup_constant(fn, li->operands.back())) {
+                            if (offc->kind == ValueKind::ConstInt && offc->int_val > 0u) {
+                                const size_t byte_off = static_cast<size_t>(offc->int_val);
+                                if (byte_off <= out_str.size()) out_str.erase(0u, byte_off);
+                                else out_str.clear();
+                            }
+                        }
+                    }
+                    return ok;
+                }
+            }
+        }
         if (const AirGlobalVar *gv = mod.lookup_global(val_id)) {
             if (gv->init_val_id == 0u) return false;
-            return log_extract_const_cstring(mod, gv->init_val_id - 1u, out_str, out_is_null, out_sentinel, depth + 1u);
+            return log_extract_const_cstring(mod, nullptr, gv->init_val_id - 1u, out_str, out_is_null, out_sentinel, depth + 1u);
         }
         return false;
     }
 
     // Resolve a `constant metal::os_log` struct pointer (operand 0 of os_log::log*).
     void log_extract_os_log_handle(const AirModule &mod,
+                                   const AirFunction *fn,
                                    uint32_t val_id,
                                    std::string &out_sub,
                                    std::string &out_cat,
@@ -100,13 +145,20 @@
         out_sub.clear();
         out_cat.clear();
         out_flags = 0u;
-        // Unwrap constexpr casts/GEPs to reach the AirGlobalVar.
+        // Unwrap constexpr or instruction-level casts/GEPs to reach the AirGlobalVar.
         uint32_t cur_id = val_id;
         for (uint32_t d = 0u; d < 8u; ++d) {
-            const AirConstant *c = mod.lookup_constant(nullptr, cur_id);
+            const AirConstant *c = mod.lookup_constant(fn, cur_id);
             if (c && (c->kind == ValueKind::ConstExprCast || c->kind == ValueKind::ConstExprGep) && !c->elems.empty()) {
                 cur_id = c->elems[0];
                 continue;
+            }
+            if (fn) {
+                const AirInst *li = fn->get_inst(cur_id);
+                if (li && (li->kind == InstKind::Cast || li->kind == InstKind::Gep) && !li->operands.empty()) {
+                    cur_id = li->operands[0];
+                    continue;
+                }
             }
             break;
         }
@@ -126,8 +178,8 @@
         bool sub_null = false, cat_null = false;
         int64_t sub_sent = 0, cat_sent = 0;
         std::string sub_s, cat_s;
-        const bool sub_ok = log_extract_const_cstring(mod, init->elems[0], sub_s, sub_null, sub_sent);
-        const bool cat_ok = log_extract_const_cstring(mod, init->elems[1], cat_s, cat_null, cat_sent);
+        const bool sub_ok = log_extract_const_cstring(mod, nullptr, init->elems[0], sub_s, sub_null, sub_sent);
+        const bool cat_ok = log_extract_const_cstring(mod, nullptr, init->elems[1], cat_s, cat_null, cat_sent);
         if (cat_sent == -2) {
             out_flags = NM_AIR_LOG_SITE_DISABLED;
             return;
@@ -494,10 +546,10 @@
         }
         std::string sub, cat, fmt;
         uint8_t sflags = 0u;
-        log_extract_os_log_handle(*cur_mod_, inst.operands[0], sub, cat, sflags);
+        log_extract_os_log_handle(*cur_mod_, cur_fn_, inst.operands[0], sub, cat, sflags);
         bool fmt_null = false;
         int64_t fmt_sent = 0;
-        if (!log_extract_const_cstring(*cur_mod_, inst.operands[fmt_idx], fmt, fmt_null, fmt_sent) || fmt_null) {
+        if (!log_extract_const_cstring(*cur_mod_, cur_fn_, inst.operands[fmt_idx], fmt, fmt_null, fmt_sent) || fmt_null) {
             fmt = "<invalid format>";
         }
         nir_def *dyn_type = (has_type_arg && cargs.size() > 1u) ? cargs[1].ssa : nullptr;
@@ -515,15 +567,15 @@
         bool sub_null = false, cat_null = false, fmt_null = false;
         int64_t sub_sent = 0, cat_sent = 0, fmt_sent = 0;
         uint8_t sflags = 0u;
-        if (log_extract_const_cstring(*cur_mod_, inst.operands[0], sub, sub_null, sub_sent) &&
+        if (log_extract_const_cstring(*cur_mod_, cur_fn_, inst.operands[0], sub, sub_null, sub_sent) &&
             !sub_null && sub_sent == 0) {
             sflags |= NM_AIR_LOG_SITE_HAS_SUBSYSTEM;
         }
-        if (log_extract_const_cstring(*cur_mod_, inst.operands[1], cat, cat_null, cat_sent)) {
+        if (log_extract_const_cstring(*cur_mod_, cur_fn_, inst.operands[1], cat, cat_null, cat_sent)) {
             if (cat_sent == -2) sflags |= NM_AIR_LOG_SITE_DISABLED;
             else if (!cat_null && cat_sent == 0) sflags |= NM_AIR_LOG_SITE_HAS_CATEGORY;
         }
-        if (!log_extract_const_cstring(*cur_mod_, inst.operands[3], fmt, fmt_null, fmt_sent) || fmt_null) {
+        if (!log_extract_const_cstring(*cur_mod_, cur_fn_, inst.operands[3], fmt, fmt_null, fmt_sent) || fmt_null) {
             fmt = "";
         }
         int32_t fixed_type = -1;
