@@ -8270,8 +8270,8 @@ static bool test_v122_vs_vertex_input_float_vs_int_reflection(ir3_compiler *ir3)
         return false;
     }
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strstr(rev, "air-to-nir-v127-") == nullptr) {
-        std::fprintf(stderr, "[FAIL] v122 expected compiler revision tag air-to-nir-v127-*, got %s\n",
+    if (!rev || std::strstr(rev, "air-to-nir-v128-") == nullptr) {
+        std::fprintf(stderr, "[FAIL] v122 expected compiler revision tag air-to-nir-v128-*, got %s\n",
                      rev ? rev : "(null)");
         return false;
     }
@@ -10786,6 +10786,104 @@ int main() {
                              r_ep.status, r_ep.reflection.flags, r_noep.reflection.flags, r_ep.disasm_text.c_str());
                 w1_ok = false;
             }
+        }
+        // Wave 2 P4a: Compute shader without CS driver params (fixed/specialized local_size, no
+        // num_workgroups/wgoffset/subgroups) lowers immediates via preamble (zero imm_words,
+        // 1 early-preamble), whereas a variable-local_size CS safely retains ST6_CONSTANTS.
+        if (w1_ok && ir3_a830) {
+            struct fd_dev_id id830_p4a{};
+            id830_p4a.chip_id = NM_AIR_CHIP_ADRENO_830;
+            struct fd_dev_info info830_cs = fd_dev_info(&id830_p4a);
+            info830_cs.props.has_early_preamble = true;
+            info830_cs.props.load_shader_consts_via_preamble = false;
+            struct fd_dev_info info830_pre = info830_cs;
+            info830_pre.props.load_shader_consts_via_preamble = true;
+            struct ir3_compiler_options opts830_p4a{};
+            opts830_p4a.disable_cache = true;
+            opts830_p4a.push_ubo_with_preamble = true;
+            opts830_p4a.bindless_fb_read_descriptor = -1;
+            opts830_p4a.bindless_fb_read_slot = -1;
+            opts830_p4a.storage_16bit = info830_cs.props.storage_16bit;
+            opts830_p4a.storage_8bit = false;
+            opts830_p4a.uche_trap_base = 0x0001fffffffff000ull;
+            struct ir3_compiler *ir3_a830_cs =
+                ir3_compiler_create(nullptr, &id830_p4a, &info830_cs, &opts830_p4a);
+            struct ir3_compiler *ir3_a830_pre =
+                ir3_compiler_create(nullptr, &id830_p4a, &info830_pre, &opts830_p4a);
+            if (!ir3_a830_cs || !ir3_a830_pre) {
+                std::fprintf(stderr, "[FAIL] v128 failed to create A830 P4a ir3_compilers\n");
+                w1_ok = false;
+            } else {
+                ModBuilder mb;
+                const uint32_t tv = mb.t_void();
+                const uint32_t ti32 = mb.t_int(32);
+                const uint32_t tf32 = mb.t_float();
+                const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+                const uint32_t tf_k = mb.t_fn(tv, {tp_dev, tp_dev, ti32});
+                const uint32_t fidx = mb.add_func("v128_a830_cs_preamble_imms", tf_k, false);
+                const uint32_t c_m = mb.add_const_float(tf32, 1.375123f);
+                const uint32_t c_a = mb.add_const_float(tf32, 0.271828f);
+                mb.begin_func_body(fidx, 1);
+                const auto &a = mb.mod.functions[fidx].arg_value_ids;
+                AirInst gi{}; gi.kind = InstKind::Gep; gi.type_id = tp_dev; gi.aux_type_id = tf32; gi.operands = {a[0], a[2]};
+                const uint32_t pi = mb.emit(fidx, 0, gi);
+                AirInst li{}; li.kind = InstKind::Load; li.type_id = tf32; li.operands = {pi}; li.alignment = 4;
+                const uint32_t xv = mb.emit(fidx, 0, li);
+                AirInst fmul{}; fmul.kind = InstKind::BinOp; fmul.type_id = tf32; fmul.opcode = 2; fmul.operands = {xv, c_m};
+                const uint32_t mv = mb.emit(fidx, 0, fmul);
+                AirInst fadd{}; fadd.kind = InstKind::BinOp; fadd.type_id = tf32; fadd.opcode = 0; fadd.operands = {mv, c_a};
+                const uint32_t yv = mb.emit(fidx, 0, fadd);
+                AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf32; go.operands = {a[1], a[2]};
+                const uint32_t po = mb.emit(fidx, 0, go);
+                AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, yv}; st.alignment = 4;
+                mb.emit(fidx, 0, st, false);
+                AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+                mb.emit(fidx, 0, ret, false);
+
+                AirEntryPointMeta ep{};
+                ep.stage = AirStage::Compute;
+                ep.func_val_id = mb.mod.functions[fidx].value_id;
+                ep.func_name = "v128_a830_cs_preamble_imms";
+                AirArgMeta b0 = make_buf_arg(0, 0, 1, 0, 4); b0.access = NM_AIR_ACCESS_READ;
+                AirArgMeta b1 = make_buf_arg(1, 1, 1, 0, 4); b1.access = NM_AIR_ACCESS_WRITE;
+                ep.inputs = {b0, b1, make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
+
+                LoweringOptions opts_spec{};
+                opts_spec.bindless = true;
+                opts_spec.capture_disasm = true;
+                opts_spec.local_size_override[0] = 256u;
+                opts_spec.local_size_override[1] = 1u;
+                opts_spec.local_size_override[2] = 1u;
+
+                LoweringOptions opts_var{};
+                opts_var.bindless = true;
+                opts_var.capture_disasm = true;
+
+                LoweringResult r_spec = compile_air_entry_to_ir3(
+                    ir3_a830_cs, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts_spec, nullptr, ir3_a830_pre, nullptr);
+                LoweringResult r_var = compile_air_entry_to_ir3(
+                    ir3_a830_cs, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts_var, nullptr, ir3_a830_pre, nullptr);
+
+                if (r_spec.status != NM_AIR_OK || r_var.status != NM_AIR_OK ||
+                    !r_spec.imm_words.empty() ||
+                    r_spec.disasm_text.find("stc.") == std::string::npos ||
+                    r_spec.reflection.cs_wgsize_constid != 0xFCu ||
+                    (r_spec.reflection.flags & NM_AIR_REFL_EARLY_PREAMBLE) == 0u ||
+                    r_var.imm_words.empty() ||
+                    r_var.reflection.cs_wgsize_constid == 0xFCu) {
+                    std::fprintf(stderr,
+                                 "[FAIL] v128 P4a CS preamble consts check failed: spec_st=%d spec_imm=%zu spec_wgs=0x%x spec_flags=0x%x var_st=%d var_imm=%zu var_wgs=0x%x\n",
+                                 r_spec.status, r_spec.imm_words.size(), r_spec.reflection.cs_wgsize_constid,
+                                 r_spec.reflection.flags, r_var.status, r_var.imm_words.size(),
+                                 r_var.reflection.cs_wgsize_constid);
+                    w1_ok = false;
+                } else {
+                    std::printf("[PASS] v128_a830_p4a_cs_preamble_consts: spec_imm=0 stc=1 wgs=0xFC early_preamble=1 vs var_imm=%zu wgs=0x%x\n",
+                                r_var.imm_words.size(), r_var.reflection.cs_wgsize_constid);
+                }
+            }
+            if (ir3_a830_cs) ir3_compiler_destroy(ir3_a830_cs);
+            if (ir3_a830_pre) ir3_compiler_destroy(ir3_a830_pre);
         }
         if (ir3_a830) ir3_compiler_destroy(ir3_a830);
         if (ir3_a830_noep) ir3_compiler_destroy(ir3_a830_noep);

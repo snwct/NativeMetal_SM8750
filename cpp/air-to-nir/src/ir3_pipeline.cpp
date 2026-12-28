@@ -11504,6 +11504,40 @@ bool lower_float_atomics_to_cas(nir_shader *nir) {
     return any_changed;
 }
 
+// Returns true if a finalized Compute NIR shader (or its post-finalize subgroup lowering in
+// ir3_nir_post_finalize) may read any IR3_DP_CS driver parameter. When false, Mesa's
+// ir3_nir_lower_driver_params_to_ubo() is a guaranteed no-op, so enabling
+// load_shader_consts_via_preamble safely lowers CS immediates into the shader preamble
+// without introducing a $driver_params UBO.
+bool cs_uses_driver_params(const nir_shader *nir, const LoweredReflectionMeta &meta) {
+    if (!nir || nir->info.stage != MESA_SHADER_COMPUTE) return true;
+    if (nir->info.workgroup_size_variable) return true;
+    if (meta.uses_subgroups || meta.uses_simdgroup_matrix) return true;
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                switch (intr->intrinsic) {
+                case nir_intrinsic_load_base_workgroup_id:
+                case nir_intrinsic_load_num_workgroups:
+                case nir_intrinsic_load_workgroup_size:
+                case nir_intrinsic_load_subgroup_size:
+                case nir_intrinsic_load_subgroup_id_shift_ir3:
+                case nir_intrinsic_load_work_dim:
+                case nir_intrinsic_load_subgroup_id:
+                case nir_intrinsic_load_num_subgroups:
+                case nir_intrinsic_load_subgroup_invocation:
+                    return true;
+                default:
+                    break;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 static LoweringResult compile_built_nir_to_ir3(struct ir3_compiler *compiler,
@@ -11511,7 +11545,9 @@ static LoweringResult compile_built_nir_to_ir3(struct ir3_compiler *compiler,
                                                uint32_t chip_id,
                                                const AirEntryPointMeta &entry,
                                                const LoweringOptions &opts,
-                                               NirBuildOutput built) {
+                                               NirBuildOutput built,
+                                               struct ir3_compiler *cs_preamble_compiler = nullptr,
+                                               struct ir3_compiler *cs_preamble_safe_compiler = nullptr) {
     LoweringResult res;
     if (built.status != NM_AIR_OK || !built.nir) {
         res.status = built.status != NM_AIR_OK ? built.status : NM_AIR_ERR_NIR_LOWERING_FAILED;
@@ -12017,12 +12053,38 @@ static LoweringResult compile_built_nir_to_ir3(struct ir3_compiler *compiler,
         !(res.meta.uses_subgroups && cs_wg_size > 64u);
     const bool eligible_occ_clone =
         eligible_w128_retry || eligible_cs_w8_occ_retry || eligible_cs_single_low_occ;
+    // P4a: For Compute shaders that do not consume any CS driver params (fixed/specialized
+    // local_size, no wgoffset/num_workgroups/subgroup driver params), switch to the
+    // load_shader_consts_via_preamble compiler so immediates are lowered into the early
+    // preamble (mov + stsc) instead of uploaded via ST6_CONSTANTS on every dispatch.
+    struct ir3_compiler *const base_cs_compiler = compiler;
+    if (entry.stage == AirStage::Compute &&
+        cs_preamble_compiler != nullptr &&
+        !compiler->info->props.load_shader_consts_via_preamble &&
+        cs_preamble_compiler->info->props.load_shader_consts_via_preamble &&
+        !cs_uses_driver_params(nir, res.meta) &&
+        (!pre_lsr_unroll_nir || !cs_uses_driver_params(pre_lsr_unroll_nir, res.meta)) &&
+        (!pre_licm_nir || !cs_uses_driver_params(pre_licm_nir, res.meta)) &&
+        (!pre_f2f32_phi_nir || !cs_uses_driver_params(pre_f2f32_phi_nir, res.meta)) &&
+        (!pre_hoist_nir || !cs_uses_driver_params(pre_hoist_nir, res.meta)) &&
+        (!pre_global_ir3_nir || !cs_uses_driver_params(pre_global_ir3_nir, res.meta))) {
+        compiler = cs_preamble_compiler;
+        if (cs_preamble_safe_compiler) {
+            safe_compiler = cs_preamble_safe_compiler;
+        }
+    }
+
     nir_shader *spill_retry_nir =
         eligible_single_on_spill ? nir_shader_clone(nullptr, nir) : nullptr;
     nir_shader *w128_retry_nir =
         eligible_occ_clone ? nir_shader_clone(nullptr, nir) : nullptr;
     nir_shader *safe_delay_nir =
         (safe_compiler && safe_compiler != compiler && compiler->gen == 7u && nir_uses_fp16)
+            ? nir_shader_clone(nullptr, nir)
+            : nullptr;
+    // Fail-closed safety clone in case Mesa ever creates a $driver_params UBO under cs_preamble_compiler.
+    nir_shader *cs_pre_guard_nir =
+        (compiler == cs_preamble_compiler && cs_preamble_compiler != nullptr)
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
 
@@ -12038,6 +12100,7 @@ static LoweringResult compile_built_nir_to_ir3(struct ir3_compiler *compiler,
         if (spill_retry_nir) ralloc_free(spill_retry_nir);
         if (w128_retry_nir) ralloc_free(w128_retry_nir);
         if (safe_delay_nir) ralloc_free(safe_delay_nir);
+        if (cs_pre_guard_nir) ralloc_free(cs_pre_guard_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_from_nir returned null";
         return res;
@@ -12047,6 +12110,24 @@ static LoweringResult compile_built_nir_to_ir3(struct ir3_compiler *compiler,
     struct ir3_shader_key key{};
     struct ir3_shader_variant *v =
         ir3_shader_get_variant(shader, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
+    if (v && cs_pre_guard_nir) {
+        const struct ir3_const_state *guard_cs = ir3_const_state(v);
+        if (guard_cs && guard_cs->driver_params_ubo.idx >= 0) {
+            ir3_shader_destroy(shader);
+            compiler = base_cs_compiler;
+            shader = ir3_shader_from_nir(compiler, cs_pre_guard_nir, &sh_opts);
+            cs_pre_guard_nir = nullptr;
+            v = shader ? ir3_shader_get_variant(shader, &key, want_binning, opts.capture_disasm, nullptr, nullptr)
+                       : nullptr;
+        } else {
+            ralloc_free(cs_pre_guard_nir);
+            cs_pre_guard_nir = nullptr;
+        }
+    }
+    if (cs_pre_guard_nir) {
+        ralloc_free(cs_pre_guard_nir);
+        cs_pre_guard_nir = nullptr;
+    }
     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
         ir3_shader_destroy(shader);
         if (pre_lsr_unroll_nir) ralloc_free(pre_lsr_unroll_nir);
@@ -13473,10 +13554,14 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                         const AirModule &mod,
                                         const AirEntryPointMeta &entry,
                                         const LoweringOptions &opts,
-                                        void *mesa_ir3_safe_compiler) {
+                                        void *mesa_ir3_safe_compiler,
+                                        void *mesa_ir3_cs_preamble_compiler,
+                                        void *mesa_ir3_cs_preamble_safe_compiler) {
 #ifndef NM_AIR_HAS_MESA
     (void)mesa_ir3_compiler;
     (void)mesa_ir3_safe_compiler;
+    (void)mesa_ir3_cs_preamble_compiler;
+    (void)mesa_ir3_cs_preamble_safe_compiler;
     (void)chip_id;
     (void)mod;
     (void)entry;
@@ -13488,6 +13573,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 #else
     auto *compiler = static_cast<struct ir3_compiler *>(mesa_ir3_compiler);
     auto *safe_compiler = static_cast<struct ir3_compiler *>(mesa_ir3_safe_compiler);
+    auto *cs_pre_compiler = static_cast<struct ir3_compiler *>(mesa_ir3_cs_preamble_compiler);
+    auto *cs_pre_safe_compiler = static_cast<struct ir3_compiler *>(mesa_ir3_cs_preamble_safe_compiler);
     if (!compiler) {
         LoweringResult res;
         res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
@@ -13499,7 +13586,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (eff_entry.stage == AirStage::Object || eff_entry.stage == AirStage::Mesh) {
         eff_entry.stage = AirStage::Compute;
     }
-    return compile_built_nir_to_ir3(compiler, safe_compiler, chip_id, eff_entry, opts, std::move(built));
+    return compile_built_nir_to_ir3(compiler, safe_compiler, chip_id, eff_entry, opts, std::move(built),
+                                    cs_pre_compiler, cs_pre_safe_compiler);
 #endif
 }
 

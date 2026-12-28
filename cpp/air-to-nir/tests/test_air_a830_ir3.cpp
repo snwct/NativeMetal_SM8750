@@ -1041,6 +1041,98 @@ bool test_live_float_atomics_cas_lowering(const ChipCompiler &c740,
     return true;
 }
 
+// 5. Wave 2 P4a: driver-param-free Compute Shader lowers immediates via preamble (zero imm_words,
+//    stc in early-preamble, wgsize_constid=0xFC), while variable local_size CS retains ST6_CONSTANTS.
+bool test_live_a830_cs_preamble_consts_and_pow2_spec(const ChipCompiler &c830_pre) {
+    struct fd_dev_id dev_id{};
+    dev_id.chip_id = NM_AIR_CHIP_ADRENO_830;
+    struct fd_dev_info info_cs = fd_dev_info(&dev_id);
+    info_cs.props.has_early_preamble = true;
+    info_cs.props.load_shader_consts_via_preamble = false;
+    struct ir3_compiler_options c_opts{};
+    c_opts.disable_cache = true;
+    c_opts.push_ubo_with_preamble = true;
+    c_opts.bindless_fb_read_descriptor = -1;
+    c_opts.bindless_fb_read_slot = -1;
+    c_opts.storage_16bit = info_cs.props.storage_16bit;
+    c_opts.storage_8bit = false;
+    c_opts.uche_trap_base = 0x0001fffffffff000ull;
+    struct ir3_compiler *ir3_cs = ir3_compiler_create(nullptr, &dev_id, &info_cs, &c_opts);
+    if (!check(ir3_cs != nullptr, "P4a base A830 CS compiler init")) return false;
+
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+    const uint32_t fidx = mb.add_func("a830_p4a_cs_preamble_imms", mb.t_fn(tv, {tp_dev, tp_dev, ti32}), false);
+    const uint32_t c_m = mb.add_const_float(tf32, 1.375123f);
+    const uint32_t c_a = mb.add_const_float(tf32, 0.271828f);
+    mb.begin_func_body(fidx, 1);
+    const auto &a = mb.mod.functions[fidx].arg_value_ids;
+    AirInst gi{}; gi.kind = InstKind::Gep; gi.type_id = tp_dev; gi.aux_type_id = tf32; gi.operands = {a[0], a[2]};
+    const uint32_t pi = mb.emit(fidx, 0, gi);
+    AirInst li{}; li.kind = InstKind::Load; li.type_id = tf32; li.operands = {pi}; li.alignment = 4;
+    const uint32_t xv = mb.emit(fidx, 0, li);
+    AirInst fmul{}; fmul.kind = InstKind::BinOp; fmul.type_id = tf32; fmul.opcode = 2; fmul.operands = {xv, c_m};
+    const uint32_t mv = mb.emit(fidx, 0, fmul);
+    AirInst fadd{}; fadd.kind = InstKind::BinOp; fadd.type_id = tf32; fadd.opcode = 0; fadd.operands = {mv, c_a};
+    const uint32_t yv = mb.emit(fidx, 0, fadd);
+    AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf32; go.operands = {a[1], a[2]};
+    const uint32_t po = mb.emit(fidx, 0, go);
+    AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, yv}; st.alignment = 4;
+    mb.emit(fidx, 0, st, false);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "a830_p4a_cs_preamble_imms";
+    ep.inputs = {
+        make_buf_arg(0, 0, 1, 1, 0, 4),
+        make_buf_arg(1, 1, 1, 2, 0, 4),
+        make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+    };
+
+    LoweringOptions opts_spec{};
+    opts_spec.bindless = true;
+    opts_spec.capture_disasm = true;
+    opts_spec.local_size_override[0] = 256u;
+    opts_spec.local_size_override[1] = 1u;
+    opts_spec.local_size_override[2] = 1u;
+
+    LoweringOptions opts_var{};
+    opts_var.bindless = true;
+    opts_var.capture_disasm = true;
+
+    LoweringResult r_spec = compile_air_entry_to_ir3(
+        ir3_cs, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts_spec, nullptr, c830_pre.ir3, nullptr);
+    LoweringResult r_var = compile_air_entry_to_ir3(
+        ir3_cs, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts_var, nullptr, c830_pre.ir3, nullptr);
+    ir3_compiler_destroy(ir3_cs);
+
+    if (!check(r_spec.status == NM_AIR_OK && r_var.status == NM_AIR_OK,
+               "P4a specialized + variable CS compile OK")) return false;
+    if (!check(r_spec.imm_words.empty() && r_spec.disasm_text.find("stc.") != std::string::npos &&
+               r_spec.disasm_text.find("shl.b") != std::string::npos &&
+               r_spec.disasm_text.find("mull.u") == std::string::npos &&
+               r_spec.reflection.cs_wgsize_constid == NM_AIR_INVALID_REGID &&
+               (r_spec.reflection.flags & NM_AIR_REFL_EARLY_PREAMBLE) != 0u,
+               "P4a specialized CS uses shl.b (0 mull.u), preamble stc (0 imm_words), early_preamble=1")) {
+        std::fprintf(stderr, "  spec disasm:\n%s\n", r_spec.disasm_text.c_str());
+        return false;
+    }
+    if (!check(!r_var.imm_words.empty() && r_var.reflection.cs_wgsize_constid != NM_AIR_INVALID_REGID,
+               "P4a variable local_size CS safely retains ST6_CONSTANTS + wgsize driver param")) {
+        std::fprintf(stderr, "  var imm=%zu wgs=0x%x\n", r_var.imm_words.size(), r_var.reflection.cs_wgsize_constid);
+        return false;
+    }
+    std::printf("[PASS] A830 P4a CS preamble consts + pow2 local_size (spec_imm=0 shl.b=1 mull.u=0 early_pre=1 vs var_imm=%zu wgs=0x%x)\n",
+                r_var.imm_words.size(), r_var.reflection.cs_wgsize_constid);
+    return true;
+}
+
 #endif // NM_AIR_HAS_MESA
 
 } // namespace
@@ -1083,6 +1175,7 @@ int main(int argc, char **argv) {
     if (!test_live_vs_fs_texture_sampler_and_link(c740, c750, c830, dump_dir)) ++failures;
     if (!test_live_pvtmem_spill_qctdd10982019_and_cache(c740, c750, c830, dump_dir)) ++failures;
     if (!test_live_float_atomics_cas_lowering(c740, c750, c830, dump_dir)) ++failures;
+    if (!test_live_a830_cs_preamble_consts_and_pow2_spec(c830)) ++failures;
 
     c740.destroy();
     c750.destroy();

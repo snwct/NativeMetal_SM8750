@@ -35,6 +35,14 @@ bool preamble_consts_disabled() {
     return sDisabled;
 }
 
+bool cs_preamble_consts_disabled() {
+    static const bool sDisabled = []() {
+        const char *e = std::getenv("NM_AIR_DISABLE_CS_PREAMBLE_CONSTS");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sDisabled;
+}
+
 bool early_preamble_disabled() {
     static const bool sDisabled = []() {
         const char *e = std::getenv("NM_AIR_DISABLE_EARLY_PREAMBLE");
@@ -648,10 +656,11 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        std::string tag = "air-to-nir-v127-a830-perf-w1-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v128-a830-perf-w2-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_on("NM_AIR_NO_DESC_SPECULATE")) tag += "-nodescspec";
+        if (cs_preamble_consts_disabled()) tag += "-nocspre";
         if (force_fine_deriv) tag += "-finederiv";
         if (no_par_imgblk) tag += "-noparimgblk";
         if (no_shfl_deriv) tag += "-noshflderiv";
@@ -2813,12 +2822,26 @@ static NmAirStatus nm_air_compile_impl(NmAirCompiler *compiler,
     void *ir3_safe_handle = use_gfx_preamble
         ? compiler->ir3_gfx_safe
         : (use_cs_nosalu ? compiler->ir3_nosalu_safe : compiler->ir3_safe);
+    // For Compute shaders that do not consume any CS driver params (e.g. fixed/specialized
+    // local_size and no num_workgroups / wgoffset), ir3_pipeline.cpp can safely switch to
+    // the load_shader_consts_via_preamble compiler so immediates lower into the preamble
+    // instead of requiring ST6_CONSTANTS uploads on every dispatch.
+    void *ir3_cs_pre_handle =
+        (entry->stage == nm::air::AirStage::Compute && !use_cs_nosalu &&
+         !cs_preamble_consts_disabled() && compiler->ir3_gfx != nullptr)
+            ? compiler->ir3_gfx
+            : nullptr;
+    void *ir3_cs_pre_safe_handle =
+        ir3_cs_pre_handle ? compiler->ir3_gfx_safe : nullptr;
 #else
     void *ir3_handle = nullptr;
     void *ir3_safe_handle = nullptr;
+    void *ir3_cs_pre_handle = nullptr;
+    void *ir3_cs_pre_safe_handle = nullptr;
 #endif
     nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
-        ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
+        ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle,
+        ir3_cs_pre_handle, ir3_cs_pre_safe_handle);
 
     if (res.status != NM_AIR_OK) {
         out_shader->error_detail_utf8 = dup_string(res.error_detail);

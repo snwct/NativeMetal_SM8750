@@ -208,7 +208,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                         const AirModule &mod,
                                         const AirEntryPointMeta &entry,
                                         const LoweringOptions &opts,
-                                        void *mesa_ir3_safe_compiler = nullptr);
+                                        void *mesa_ir3_safe_compiler = nullptr,
+                                        void *mesa_ir3_cs_preamble_compiler = nullptr,
+                                        void *mesa_ir3_cs_preamble_safe_compiler = nullptr);
 
 LoweringResult compile_mesh_passthrough_vs_to_ir3(void *mesa_ir3_compiler,
                                                   uint32_t chip_id,

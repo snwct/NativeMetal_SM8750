@@ -12242,6 +12242,7 @@ struct NMV2FastSpecEntry {
     BOOL _needsVftSpec;
     BOOL _meshHasObject;
     uint32_t _globalAddrBufMask;
+    uint32_t _pow2TpgSpecCount;
     uint32_t _idivUboCount;
     uint32_t _idivUboSlots[8];
     uint32_t _idivUboOffsets[8];
@@ -24545,9 +24546,30 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
     return nm_v2_new_visible_function_table(_device, descriptor);
 }
+static inline BOOL nm_v2_is_pow2_tpg(MTLSize tpg) {
+    const NSUInteger w = tpg.width, h = tpg.height, d = tpg.depth;
+    if (w == 0 || h == 0 || d == 0 || w > 1024 || h > 1024 || d > 1024) return NO;
+    const NSUInteger total = w * h * d;
+    if (total == 0 || total > 1024) return NO;
+    return ((w & (w - 1)) == 0) && ((h & (h - 1)) == 0) && ((d & (d - 1)) == 0);
+}
+
+static inline BOOL nm_v2_pow2_tpg_spec_enabled() {
+    static const BOOL sEnabled = []() -> BOOL {
+        const char *e = getenv("NM_V2_DISABLE_POW2_TPG_SPEC");
+        return (!e || e[0] == '\0' || e[0] == '0') ? YES : NO;
+    }();
+    return sEnabled;
+}
+
+static constexpr uint32_t kNMV2Pow2TpgMaxInstrlenBlocks = 64u;
+static constexpr uint32_t kNMV2Pow2TpgMaxSpecsPerPso = 4u;
+
 - (BOOL)_eligibleForTpgSpecialization {
     return (!_isTpgSpecialized && !_isVftSpecialized && !_needsVftSpec &&
-            (_pvtmemSizePerItem != 0u || _threadsizeMode == 1u || _needsWgsSpec) &&
+            (_pvtmemSizePerItem != 0u || _threadsizeMode == 1u || _needsWgsSpec ||
+             (nm_v2_pow2_tpg_spec_enabled() && _wgsizeConstid != 0xFCu &&
+              _instrlenBlocks <= kNMV2Pow2TpgMaxInstrlenBlocks)) &&
             _hasAirCompiled && _function != nil);
 }
 - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLSize)tpg {
@@ -24598,11 +24620,20 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
         (validTpg && !wantNoSalu1x1 && sEnableSmallTpgSpec && _threadsizeMode == 1u &&
          totalTpg <= 64 && !(_usesSubgroups && sDisableSubgroupTpgW64));
     const BOOL wantWgsSpec = (validTpg && sEnableWgsDivSpec && _needsWgsSpec);
-    const BOOL wantTpg =
-        (!sDisableTpgSpec && !_isTpgSpecialized && validTpg &&
-         (_pvtmemSizePerItem != 0u || wantNoSalu1x1 || wantSubgroupW64 || wantSmallTpg || wantWgsSpec));
     const BOOL needMaskSpec = (wantMask != _globalAddrBufMask);
     const BOOL needUboSpec = (!_isUboDivSpecialized && uboSpecCount > 0u && uboSpecKey != nil);
+    const BOOL isPow2Tpg = (validTpg && !wantNoSalu1x1 && nm_v2_is_pow2_tpg(tpg));
+    const BOOL wantPow2Tpg =
+        (isPow2Tpg && nm_v2_pow2_tpg_spec_enabled() && !_isTpgSpecialized &&
+         _wgsizeConstid != 0xFCu &&
+         (_instrlenBlocks <= kNMV2Pow2TpgMaxInstrlenBlocks || needMaskSpec || needUboSpec));
+    const BOOL pow2Only =
+        (wantPow2Tpg && !needMaskSpec && !needUboSpec && _pvtmemSizePerItem == 0u &&
+         !wantNoSalu1x1 && !wantSubgroupW64 && !wantSmallTpg && !wantWgsSpec);
+    const BOOL wantTpg =
+        (!sDisableTpgSpec && !_isTpgSpecialized && validTpg &&
+         (_pvtmemSizePerItem != 0u || wantNoSalu1x1 || wantSubgroupW64 ||
+          wantSmallTpg || wantWgsSpec || wantPow2Tpg));
     if (!wantTpg && !needMaskSpec && !needUboSpec) {
         return self;
     }
@@ -24626,6 +24657,9 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
                 : self;
         }
         if (dict.count >= cap) {
+            return self;
+        }
+        if (pow2Only && _pow2TpgSpecCount >= kNMV2Pow2TpgMaxSpecsPerPso) {
             return self;
         }
     }
@@ -24667,6 +24701,12 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
                                 (result->_threadsizeMode == 0u ||
                                  result->_instrlenBlocks < _instrlenBlocks ||
                                  result->_fullRegs < _fullRegs));
+            } else if (wantPow2Tpg) {
+                acceptResult = (result->_pvtmemSizePerItem == 0u &&
+                                result->_fullRegs <= _fullRegs &&
+                                (result->_instrlenBlocks < _instrlenBlocks ||
+                                 result->_wgsizeConstid == 0xFCu ||
+                                 result->_immWords.length < _immWords.length));
             }
         } else {
             acceptResult =
@@ -24705,6 +24745,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
                 : self;
         } else {
             dict[key] = acceptResult ? (id)result : (id)[NSNull null];
+            if (pow2Only) _pow2TpgSpecCount += 1u;
             newlyInserted = acceptResult;
         }
     }
@@ -38369,6 +38410,12 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
          origPipe->_threadsizeMode == 1u && dispTpgTotal > 0ULL && dispTpgTotal <= 64ULL);
     const BOOL wantWgsSpecDisp =
         sEnableWgsDivSpecDisp && origPipe->_needsWgsSpec && (dispTotalTgs >= 8ULL);
+    const BOOL wantPow2TpgDisp =
+        nm_v2_pow2_tpg_spec_enabled() && !origPipe->_isTpgSpecialized &&
+        origPipe->_wgsizeConstid != 0xFCu &&
+        origPipe->_instrlenBlocks <= kNMV2Pow2TpgMaxInstrlenBlocks &&
+        dispTotalTgs >= 16ULL && nm_v2_is_pow2_tpg(threadsPerThreadgroup) &&
+        origPipe->_pow2TpgSpecCount < kNMV2Pow2TpgMaxSpecsPerPso;
     uint32_t rawUboCnt = 0u;
     uint32_t uboSpecVals[8]{};
     if (sEnableUboDivSpec && origPipe->_hasAirCompiled && origPipe->_function &&
@@ -38414,7 +38461,7 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
     const BOOL needTpgCheck = (!origPipe->_isTpgSpecialized &&
         !origPipe->_isVftSpecialized && !origPipe->_needsVftSpec &&
         (origPipe->_pvtmemSizePerItem != 0u || wantNoSalu1x1Disp ||
-         wantSubgroupW64Disp || wantSmallTpgDisp || wantWgsSpecDisp));
+         wantSubgroupW64Disp || wantSmallTpgDisp || wantWgsSpecDisp || wantPow2TpgDisp));
     NMV2ComputePipelineState *activePipe = origPipe;
     if (origPipe->_hasAirCompiled && origPipe->_function &&
         !origPipe->_isVftSpecialized && !origPipe->_needsVftSpec &&
@@ -38441,7 +38488,11 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
         if (!hitFastLut) {
             uint32_t uboSpecCount = 0u;
             NSString *uboSpecKey = nil;
-            BOOL canCacheInLut = !(origPipe->_needsWgsSpec && dispTotalTgs < 8ULL);
+            BOOL canCacheInLut =
+                !(origPipe->_needsWgsSpec && dispTotalTgs < 8ULL) &&
+                !(!origPipe->_isTpgSpecialized && origPipe->_wgsizeConstid != 0xFCu &&
+                  origPipe->_instrlenBlocks <= kNMV2Pow2TpgMaxInstrlenBlocks &&
+                  dispTotalTgs < 16ULL && nm_v2_is_pow2_tpg(threadsPerThreadgroup));
             if (rawUboCnt > 0u) {
                 // Canonical (slot:offset=value) tuple key (slots/offsets already sorted & deduplicated).
                 char kbuf[256];
