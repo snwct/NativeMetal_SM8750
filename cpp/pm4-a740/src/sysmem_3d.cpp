@@ -558,6 +558,8 @@ enum a6xx_format map_vertex_format(uint32_t vfmt, bool &is_float_out, uint32_t &
         case NM_VTX_FMT_UINT4:             is_float_out = false; writemask_out = 0xFu; return FMT6_32_32_32_32_UINT;
         case NM_VTX_FMT_UINT1010102_NORM:  writemask_out = 0xFu; return FMT6_10_10_10_2_UNORM;
         case NM_VTX_FMT_INT1010102_NORM:   writemask_out = 0xFu; return FMT6_10_10_10_2_SNORM;
+        case NM_VTX_FMT_FLOAT_RG11B10:     writemask_out = 0x7u; return FMT6_11_11_10_FLOAT;
+        case NM_VTX_FMT_FLOAT_RGB9E5:      is_float_out = false; writemask_out = 0x1u; return FMT6_32_UINT;
         default:
             writemask_out = 0u;
             return FMT6_NONE;

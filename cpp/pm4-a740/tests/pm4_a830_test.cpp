@@ -5274,7 +5274,59 @@ void test_a830_vfd_int_to_float_convert() {
     emit_vfd_batch(bad_vi, NM_EMIT_ERR_INVALID_ARGUMENT, bad_out);
     nm_pm4_a740_result_free(&bad_out);
 
-    std::printf("PASS: test_a830_vfd_int_to_float_convert (UChar2/Short2 USCALED/SSCALED _float=1, UInt raw _float=0, 0x2000 rejected)\n");
+    // Metal 3.1 packed float vertex formats: RG11B10 -> FMT6_11_11_10_FLOAT (_float=1, wrmask=0x7),
+    // RGB9E5 -> raw FMT6_32_UINT (_float=0, wrmask=0x1) unpacked in VS NIR.
+    {
+        NmVertexInputPayload vi31{};
+        vi31.binding_count = 1u;
+        vi31.attr_count = 2u;
+        vi31.bindings[0].va = 0x151000000ULL;
+        vi31.bindings[0].size_bytes = 4096u;
+        vi31.bindings[0].stride = 8u;
+        vi31.attrs[0] = {0u, 0u, NM_VTX_FMT_FLOAT_RG11B10, NM_VTX_DST_REGID_FLOAT_CONVERT | (0x7u << 8u) | 0u};
+        vi31.attrs[1] = {0u, 4u, NM_VTX_FMT_FLOAT_RGB9E5, (0x1u << 8u) | 4u};
+        NmPm4SegmentedResult out31{};
+        emit_vfd_batch(vi31, NM_EMIT_OK, out31);
+        uint32_t fi0 = 0u, fi1 = 0u, d0 = 0u, d1 = 0u, seen = 0u;
+        for (uint32_t wi = 0u; wi < out31.word_count;) {
+            const uint32_t w = out31.words[wi];
+            const uint32_t type = w >> 28u;
+            if (type == 4u) {
+                const uint32_t reg0 = (w >> 8u) & 0x3FFFFu;
+                const uint32_t cnt = w & 0x7Fu;
+                for (uint32_t k = 0u; k < cnt && (wi + 1u + k) < out31.word_count; ++k) {
+                    const uint32_t reg = reg0 + k, val = out31.words[wi + 1u + k];
+                    if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(0)) { fi0 = val; seen |= 1u; }
+                    if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(1)) { fi1 = val; seen |= 2u; }
+                    if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(0)) { d0 = val; seen |= 4u; }
+                    if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(1)) { d1 = val; seen |= 8u; }
+                }
+                wi += 1u + cnt;
+            } else if (type == 7u) {
+                const uint32_t op = (w >> 16u) & 0x7Fu;
+                const uint32_t cnt = w & 0x7FFFu;
+                if (op == CP_CONTEXT_REG_BUNCH) {
+                    for (uint32_t k = 0u; k + 1u < cnt && (wi + 2u + k) < out31.word_count; k += 2u) {
+                        const uint32_t reg = out31.words[wi + 1u + k], val = out31.words[wi + 2u + k];
+                        if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(0)) { fi0 = val; seen |= 1u; }
+                        if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(1)) { fi1 = val; seen |= 2u; }
+                        if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(0)) { d0 = val; seen |= 4u; }
+                        if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(1)) { d1 = val; seen |= 8u; }
+                    }
+                }
+                wi += 1u + cnt;
+            } else {
+                ++wi;
+            }
+        }
+        assert(seen == 0xFu);
+        assert((fi0 & A6XX_VFD_FETCH_INSTR_INSTR_FLOAT) != 0u);
+        assert((fi1 & A6XX_VFD_FETCH_INSTR_INSTR_FLOAT) == 0u);
+        assert(d0 == static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(0, .writemask = 0x7u, .regid = 0u).value));
+        assert(d1 == static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(0, .writemask = 0x1u, .regid = 4u).value));
+    }
+
+    std::printf("PASS: test_a830_vfd_int_to_float_convert (UChar2/Short2 USCALED/SSCALED _float=1, UInt raw _float=0, 0x2000 rejected, RG11B10/RGB9E5 Metal 3.1)\n");
 }
 
 void test_a830_audit_p0_p1_regressions() {

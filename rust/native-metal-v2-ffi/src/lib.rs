@@ -6549,6 +6549,8 @@ fn map_vertex_format(v: u32) -> Option<VertexFormat> {
         49 => Some(VertexFormat::UChar4NormBgra),
         50 => Some(VertexFormat::UInt1010102Norm),
         51 => Some(VertexFormat::Int1010102Norm),
+        52 => Some(VertexFormat::FloatRg11B10),
+        53 => Some(VertexFormat::FloatRgb9E5),
         _ => None,
     }
 }
@@ -22863,6 +22865,13 @@ mod tests {
             NM_V2_OK
         );
         nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_metal31_packed_float_vertex_formats_mapped() {
+        assert_eq!(map_vertex_format(52), Some(VertexFormat::FloatRg11B10));
+        assert_eq!(map_vertex_format(53), Some(VertexFormat::FloatRgb9E5));
+        assert_eq!(map_vertex_format(54), None);
     }
 }
 
