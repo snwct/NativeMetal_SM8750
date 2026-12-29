@@ -2,6 +2,7 @@
 #ifndef NATIVEMETAL_NMV2_METAL4_BRIDGE_H
 #define NATIVEMETAL_NMV2_METAL4_BRIDGE_H
 
+#include <TargetConditionals.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <stddef.h>
@@ -16,6 +17,28 @@ NS_ASSUME_NONNULL_BEGIN
 // Narrow C Bridge Between Modular Metal 4 Subsystems and NativeAdrenoMetalV2.mm
 // (#107 modularity: keeps NMV2DeviceState / NMV2CommandBuffer internals private)
 // ============================================================================
+
+// Shared render-target barrier scope bit for NMV2RenderCommandEncoder and
+// NMV2Metal4RenderCommandEncoder. MTLBarrierScopeRenderTargets is API_UNAVAILABLE(ios),
+// so iOS preserves the same internal bit (1UL << 2) to keep full render-target
+// write-after-read synchronization (`nm_v2_batch_barrier(batch, 1u, 1u)`).
+#if TARGET_OS_OSX || TARGET_OS_MACCATALYST
+#ifdef __cplusplus
+static constexpr MTLBarrierScope kNMV2BarrierScopeRenderTargets = MTLBarrierScopeRenderTargets;
+static_assert(kNMV2BarrierScopeRenderTargets == (MTLBarrierScope)(1UL << 2),
+              "kNMV2BarrierScopeRenderTargets must equal MTLBarrierScopeRenderTargets (1UL << 2)");
+#else
+static const MTLBarrierScope kNMV2BarrierScopeRenderTargets = MTLBarrierScopeRenderTargets;
+_Static_assert(MTLBarrierScopeRenderTargets == (1UL << 2),
+               "kNMV2BarrierScopeRenderTargets must equal MTLBarrierScopeRenderTargets (1UL << 2)");
+#endif
+#else
+#ifdef __cplusplus
+static constexpr MTLBarrierScope kNMV2BarrierScopeRenderTargets = (MTLBarrierScope)(1UL << 2);
+#else
+static const MTLBarrierScope kNMV2BarrierScopeRenderTargets = (MTLBarrierScope)(1UL << 2);
+#endif
+#endif
 
 // Resolves a live GPU virtual address to its owning MTLBuffer and byte offset.
 id<MTLBuffer> _Nullable nm_v2_m4_lookup_buffer_for_gpu_va(

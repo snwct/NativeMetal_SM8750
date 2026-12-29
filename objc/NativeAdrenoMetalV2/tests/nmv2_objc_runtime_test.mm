@@ -14,6 +14,7 @@
 // print one `PASS:` line on success, and add it to main() with NMV2_RUN_TEST.
 // `NMV2_OBJC_TEST_FILTER=<substring>` runs only the tests whose function name contains <substring>.
 
+#include <TargetConditionals.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <OSLog/OSLog.h>
@@ -32,6 +33,7 @@
 #include "NativeMetalV2FFI.h"
 #import "../NativeMetalColorHelpers.h"
 #import "../NMV2CounterSampleBuffer.h"
+#import "../NMV2BorderColorTable.h"
 #import "../NMV2FunctionLinking.h"
 #import "../NMV2StagingPool.h"
 #import "../NMV2ResidencySet.h"
@@ -9876,6 +9878,225 @@ static void test_p5b_batched_direct_draws_and_setvertexbytes(id<MTLDevice> dev) 
         printf("PASS: test_p5b_batched_direct_draws_and_setvertexbytes\n");
     }
 }
+
+@interface NMV2TestCustomBorderSamplerDesc : NSObject
+@property (nonatomic) MTLPixelFormat pixelFormat;
+@property (nonatomic) uint32_t v0;
+@property (nonatomic) uint32_t v1;
+@property (nonatomic) uint32_t v2;
+@property (nonatomic) uint32_t v3;
+- (MTLSamplerBorderColor)borderColor;
+- (NSUInteger)borderColorSPI;
+- (uint32_t)customBorderColorValue_0;
+- (uint32_t)customBorderColorValue_1;
+- (uint32_t)customBorderColorValue_2;
+- (uint32_t)customBorderColorValue_3;
+@end
+
+@implementation NMV2TestCustomBorderSamplerDesc
+- (MTLSamplerBorderColor)borderColor { return MTLSamplerBorderColorTransparentBlack; }
+- (NSUInteger)borderColorSPI { return 3u; } // MTLSamplerBorderColorCustom
+- (uint32_t)customBorderColorValue_0 { return _v0; }
+- (uint32_t)customBorderColorValue_1 { return _v1; }
+- (uint32_t)customBorderColorValue_2 { return _v2; }
+- (uint32_t)customBorderColorValue_3 { return _v3; }
+@end
+
+@interface NMV2TestBarrierSpyRenderEncoder : NSObject
+@property (nonatomic, copy) NSString *label;
+@property (nonatomic) uint32_t barrierCount;
+@property (nonatomic) MTLBarrierScope lastScope;
+@property (nonatomic) MTLRenderStages lastAfter;
+@property (nonatomic) MTLRenderStages lastBefore;
+@property (nonatomic) BOOL ended;
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope
+                   afterStages:(MTLRenderStages)after
+                  beforeStages:(MTLRenderStages)before;
+- (void)endEncoding;
+@end
+
+@implementation NMV2TestBarrierSpyRenderEncoder
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope
+                   afterStages:(MTLRenderStages)after
+                  beforeStages:(MTLRenderStages)before {
+    _barrierCount++;
+    _lastScope = scope;
+    _lastAfter = after;
+    _lastBefore = before;
+}
+- (void)endEncoding { _ended = YES; }
+@end
+
+@interface NMV2TestBarrierSpyCommandBuffer : NSObject
+@property (nonatomic, strong) NMV2TestBarrierSpyRenderEncoder *spyEncoder;
+- (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc;
+@end
+
+@implementation NMV2TestBarrierSpyCommandBuffer
+- (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
+    (void)desc;
+    return (id)_spyEncoder;
+}
+@end
+
+static void test_ios_border_color_stencil_and_m4_rt_barrier(id<MTLDevice> dev) {
+    @autoreleasepool {
+        // 1. Border color integer classification for stencil formats (all platforms + macOS X24_Stencil8).
+        uint64_t ownerSentinel = 0xB0C057E1ULL;
+        NMV2TestCustomBorderSamplerDesc *mockDesc = [[NMV2TestCustomBorderSamplerDesc alloc] init];
+        // Small raw uint values: as IEEE-754 float they are subnormals (~1e-44) whose unorm16/unorm8
+        // encodings are 0, while integer packing preserves raw channel bits in ui16 (+16) and ui8 (+48).
+        mockDesc.v0 = 7u;
+        mockDesc.v1 = 11u;
+        mockDesc.v2 = 13u;
+        mockDesc.v3 = 17u;
+
+        const uint64_t expectedIntUi16 =
+            (uint64_t)7u | ((uint64_t)11u << 16u) | ((uint64_t)13u << 32u) | ((uint64_t)17u << 48u);
+        const uint32_t expectedIntUi8 =
+            7u | (11u << 8u) | (13u << 16u) | (17u << 24u);
+
+        NmA740SamplerDescParams pStencil8{};
+        mockDesc.pixelFormat = MTLPixelFormatStencil8;
+        id<MTLBuffer> bBuf = nmv2_border_color_configure_sampler(
+            &ownerSentinel, dev, (MTLSamplerDescriptor *)(id)mockDesc, &pStencil8);
+        assert(bBuf != nil && bBuf.contents != nullptr);
+        assert(pStencil8.border_color == NM_A740_BORDER_CUSTOM);
+        const uint8_t *slot0Bytes =
+            static_cast<const uint8_t *>(bBuf.contents) + (size_t)pStencil8.border_color_slot * 128u;
+        uint64_t packedUi16 = 0u;
+        uint32_t packedUi8 = 0u;
+        std::memcpy(&packedUi16, slot0Bytes + 16u, sizeof(packedUi16));
+        std::memcpy(&packedUi8, slot0Bytes + 48u, sizeof(packedUi8));
+        assert(packedUi16 == expectedIntUi16);
+        assert(packedUi8 == expectedIntUi8);
+
+        NmA740SamplerDescParams pX32{};
+        mockDesc.pixelFormat = MTLPixelFormatX32_Stencil8;
+        id<MTLBuffer> bBufX32 = nmv2_border_color_configure_sampler(
+            &ownerSentinel, dev, (MTLSamplerDescriptor *)(id)mockDesc, &pX32);
+        assert(bBufX32 == bBuf);
+        assert(pX32.border_color == NM_A740_BORDER_CUSTOM);
+        assert(pX32.border_color_slot == pStencil8.border_color_slot);
+
+#if TARGET_OS_OSX || TARGET_OS_MACCATALYST
+        NmA740SamplerDescParams pX24{};
+        mockDesc.pixelFormat = MTLPixelFormatX24_Stencil8;
+        id<MTLBuffer> bBufX24 = nmv2_border_color_configure_sampler(
+            &ownerSentinel, dev, (MTLSamplerDescriptor *)(id)mockDesc, &pX24);
+        assert(bBufX24 == bBuf);
+        assert(pX24.border_color == NM_A740_BORDER_CUSTOM);
+        assert(pX24.border_color_slot == pStencil8.border_color_slot);
+#endif
+
+        // Control: non-integer format with identical raw bits gets isInt=0 and a distinct slot.
+        NmA740SamplerDescParams pUnorm{};
+        mockDesc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLBuffer> bBufUnorm = nmv2_border_color_configure_sampler(
+            &ownerSentinel, dev, (MTLSamplerDescriptor *)(id)mockDesc, &pUnorm);
+        assert(bBufUnorm == bBuf);
+        assert(pUnorm.border_color == NM_A740_BORDER_CUSTOM);
+        assert(pUnorm.border_color_slot != pStencil8.border_color_slot);
+        const uint8_t *slotUnormBytes =
+            static_cast<const uint8_t *>(bBuf.contents) + (size_t)pUnorm.border_color_slot * 128u;
+        uint64_t unormUi16 = 0xDEADBEEFULL;
+        uint32_t unormUi8 = 0xDEADBEEFu;
+        std::memcpy(&unormUi16, slotUnormBytes + 16u, sizeof(unormUi16));
+        std::memcpy(&unormUi8, slotUnormBytes + 48u, sizeof(unormUi8));
+        assert(unormUi16 == 0u && unormUi8 == 0u);
+
+        nmv2_border_color_release_owner(&ownerSentinel);
+        assert(nmv2_border_color_get_buffer(&ownerSentinel) == nil);
+
+        // 2. Metal 4 render encoder barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:
+        //    must forward kNMV2BarrierScopeRenderTargets and take the full render-target barrier path.
+        assert(kNMV2BarrierScopeRenderTargets == (MTLBarrierScope)(1UL << 2));
+
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:16
+                                                                                     height:16
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> rt = [dev newTextureWithDescriptor:td];
+        assert(rt != nil);
+
+        NSError *err = nil;
+        MTL4CommandAllocatorDescriptor *allocDesc = [[MTL4CommandAllocatorDescriptor alloc] init];
+        id<MTL4CommandAllocator> allocator = [dev newCommandAllocatorWithDescriptor:allocDesc error:&err];
+        assert(allocator != nil && err == nil);
+        id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+        assert(cb4 != nil);
+
+        [cb4 beginCommandBufferWithAllocator:allocator];
+        MTL4RenderPassDescriptor *rpd4 = [[MTL4RenderPassDescriptor alloc] init];
+        rpd4.colorAttachments[0].texture = rt;
+        rpd4.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd4.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTL4RenderCommandEncoder> re4 =
+            [cb4 renderCommandEncoderWithDescriptor:rpd4 options:(MTL4RenderEncoderOptions)0];
+        assert(re4 != nil);
+        [re4 barrierAfterEncoderStages:MTLStageVertex
+                   beforeEncoderStages:MTLStageFragment
+                     visibilityOptions:MTL4VisibilityOptionNone];
+        [re4 endEncoding];
+        [cb4 endCommandBuffer];
+
+        // 2a. Spy replay verifies exact forwarded scope includes kNMV2BarrierScopeRenderTargets.
+        NMV2TestBarrierSpyRenderEncoder *spyRe = [[NMV2TestBarrierSpyRenderEncoder alloc] init];
+        NMV2TestBarrierSpyCommandBuffer *spyCb = [[NMV2TestBarrierSpyCommandBuffer alloc] init];
+        spyCb.spyEncoder = spyRe;
+        BOOL ok = nm_v2_m4_replay_command_buffers(dev, (id)spyCb, @[cb4], &err);
+        assert(ok && err == nil);
+        assert(spyRe.ended == YES);
+        assert(spyRe.barrierCount == 1u);
+        assert((spyRe.lastScope & kNMV2BarrierScopeRenderTargets) != 0);
+        assert(spyRe.lastScope == (MTLBarrierScopeBuffers | MTLBarrierScopeTextures | kNMV2BarrierScopeRenderTargets));
+        assert(spyRe.lastAfter == (MTLRenderStageVertex | MTLRenderStageFragment));
+        assert(spyRe.lastBefore == (MTLRenderStageVertex | MTLRenderStageFragment));
+
+        // 2b. Real NMV2RenderCommandEncoder replay verifies full nm_v2_batch_barrier(batch, 1, 1)
+        //     (inline_args == [0, 0, 0, 0, 0]) instead of degraded nm_v2_batch_barrier_scoped.
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLBuffer> probeBuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        assert(q != nil && probeBuf != nil);
+        id<MTLCommandBuffer> realCb = [q commandBuffer];
+        ok = nm_v2_m4_replay_command_buffers(dev, realCb, @[cb4], &err);
+        assert(ok && err == nil);
+        [realCb commit];
+        [realCb waitUntilCompleted];
+        assert(realCb.status == MTLCommandBufferStatusCompleted);
+
+        NmV2Device *rawDev = nullptr;
+        Ivar bbIvar = class_getInstanceVariable(object_getClass(probeBuf), "_backendBox");
+        assert(bbIvar != nullptr);
+        id bbObj = object_getIvar(probeBuf, bbIvar);
+        assert(bbObj != nil);
+        get_ivar_bytes(bbObj, "_dev", &rawDev, sizeof(rawDev));
+        assert(rawDev != nullptr);
+
+        std::vector<uint8_t> batchBuf(262144);
+        size_t batchLen = 0;
+        uint64_t batchGen = 0;
+        assert(nm_v2_host_test_copy_last_frozen_batch(
+                   rawDev, batchBuf.data(), batchBuf.size(), &batchLen, &batchGen) == NM_V2_OK);
+        const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(batchBuf.data());
+        const auto *cmds = reinterpret_cast<const NmCommandRecord *>(batchBuf.data() + hdr->commands_offset);
+        uint32_t fullRtBarriers = 0u;
+        for (uint32_t ci = 0; ci < hdr->command_count; ++ci) {
+            if (cmds[ci].opcode == NM_CMD_BARRIER && cmds[ci].pass_id != 0u) {
+                assert((cmds[ci].flags & (NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE)) ==
+                       (NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE));
+                assert(cmds[ci].inline_args[0] == 0ULL &&
+                       cmds[ci].inline_args[1] == 0ULL &&
+                       cmds[ci].inline_args[2] == 0ULL);
+                ++fullRtBarriers;
+            }
+        }
+        assert(fullRtBarriers == 1u);
+
+        printf("PASS: test_ios_border_color_stencil_and_m4_rt_barrier\n");
+    }
+}
 #pragma clang diagnostic pop
 
 int main() {
@@ -9968,6 +10189,7 @@ int main() {
         NMV2_RUN_TEST(test_metal4_capabilities_and_sampler_reduction_mode, dev);
         NMV2_RUN_TEST(test_staging_pool_and_a830_shared_rt_ubwc_upload, dev);
         NMV2_RUN_TEST(test_p5b_batched_direct_draws_and_setvertexbytes, dev);
+        NMV2_RUN_TEST(test_ios_border_color_stencil_and_m4_rt_barrier, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

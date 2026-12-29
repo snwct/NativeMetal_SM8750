@@ -2,6 +2,7 @@
 #import "NMV2BorderColorTable.h"
 #include "pm4_a740/pm4_a740_cabi.h"
 
+#include <TargetConditionals.h>
 #import <objc/message.h>
 #include <cstdint>
 #include <cstring>
@@ -51,7 +52,9 @@ static BOOL nmv2_pixel_format_is_integer(MTLPixelFormat fmt) {
         case MTLPixelFormatRGBA32Sint:
         case MTLPixelFormatStencil8:
         case MTLPixelFormatX32_Stencil8:
+#if TARGET_OS_OSX || TARGET_OS_MACCATALYST
         case MTLPixelFormatX24_Stencil8:
+#endif
             return YES;
         default:
             return NO;

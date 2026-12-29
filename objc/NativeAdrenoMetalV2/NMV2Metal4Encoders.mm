@@ -1182,7 +1182,7 @@ static void nmv2_m4_apply_render_snaps(id<MTLDevice> device,
     [self _addOp:^BOOL(id<MTLCommandBuffer> cb, id reObj, NSError **outErr) {
         (void)cb; (void)outErr;
         id<MTLRenderCommandEncoder> re = (id<MTLRenderCommandEncoder>)reObj;
-        [re memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets
+        [re memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures | kNMV2BarrierScopeRenderTargets
                        afterStages:MTLRenderStageVertex | MTLRenderStageFragment
                       beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
         return YES;

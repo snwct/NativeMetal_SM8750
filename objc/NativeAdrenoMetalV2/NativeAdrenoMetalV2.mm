@@ -40052,7 +40052,6 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
         // synchronizes framebuffer-fetch reads inside GMEM without flushing to DDR (flush_cache=2
         // -> fb_fetch_only=true). Non-RenderTargets (Buffers/Textures) barriers pass their exact
         // Vertex/Fragment stage masks so SP->SP hazards stay UCHE-coherent on A740!
-        static constexpr MTLBarrierScope kNMV2BarrierScopeRenderTargets = (MTLBarrierScope)(1UL << 2);
         const BOOL fbFetchOnly =
             (scope == kNMV2BarrierScopeRenderTargets) &&
             (after == MTLRenderStageFragment) &&
@@ -40111,13 +40110,11 @@ static inline void nm_v2_refresh_ycbcr_if_needed(__unsafe_unretained NMV2Texture
             }
         }
     }
-    static constexpr MTLBarrierScope kNMV2BarrierScopeRenderTargets = (MTLBarrierScope)(1UL << 2);
     [self memoryBarrierWithScope:(allColorAttachments ? kNMV2BarrierScopeRenderTargets : MTLBarrierScopeBuffers)
                      afterStages:after
                     beforeStages:before];
 }
 - (void)textureBarrier {
-    static constexpr MTLBarrierScope kNMV2BarrierScopeRenderTargets = (MTLBarrierScope)(1UL << 2);
     [self memoryBarrierWithScope:kNMV2BarrierScopeRenderTargets
                      afterStages:MTLRenderStageFragment
                     beforeStages:MTLRenderStageFragment];
@@ -44355,7 +44352,6 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
 }
 - (void)textureBarrier {
-    static constexpr MTLBarrierScope kNMV2BarrierScopeRenderTargets = (MTLBarrierScope)(1UL << 2);
     [self _push:^(NMV2RenderCommandEncoder *e) {
         [e memoryBarrierWithScope:kNMV2BarrierScopeRenderTargets
                       afterStages:MTLRenderStageFragment
